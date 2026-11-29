@@ -11,13 +11,21 @@
  * ============================================================================
  */
 
+const {
+  DECISIONS_AUDIT_MODEL,
+  GOLDFISH_MODEL,
+  FALLBACK_AUDIT_MODEL,
+  detectScamRobocallText,
+  generateWithModelFallback
+} = require('./decisionsAuditor');
+
 const EXECUTIVE_SYNC_SPACE = process.env.EXECUTIVE_SYNC_SPACE || 'spaces/AAQA_y6BMAI';
 const KARA_USER_MENTION = '<users/109344996387581606160>';
 const MICHAEL_USER_MENTION = '<users/107294963922631973688>';
 
 /**
- * 13 Canonical Binary "Must" Invariants (I-01 through I-13)
- * Synthesized from founder telephony directives & empirical audits.
+ * 18 Canonical Binary "Must" Invariants (I-01 through I-18)
+ * Synthesized from founder telephony directives, live Twilio MP3 audits & 2026 SOTA voice standards.
  */
 const AQUA_MUST_INVARIANTS = [
   {
@@ -97,6 +105,36 @@ const AQUA_MUST_INVARIANTS = [
     name: 'Exact "R-hive" / "R-hive\'s" IPA (/ˈɑɹˌhaɪvz/) & "AI Roof Specialist" Title Lock',
     anchor: 'server.js#DYNAMIC_GREETINGS & services/roofingLexicon.js',
     mustRule: 'Honey spoken prompts must render as "R-hive" / "R-hive\'s" anchored by IPA (/ˈɑɹˌhaɪv/, /ˈɑɹˌhaɪvz/) + en-US (never pronounced "rive", "ry-hive", "re-hive", or "archive"), use official title "AI Roof Specialist" (never "AI Roofing Specialist" or "concierge"), never say "happy to help", and never emit raw SSML <break> tags.'
+  },
+  {
+    id: 'I-14',
+    name: '2.5s Greeting Shield, 240ms Sustained Barge-In & 1.5s False-Interruption Recovery',
+    anchor: 'server.js#CallSession.handleInboundAudio',
+    mustRule: 'Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), and auto-resume warmly within 1.5s if a transient static spike causes a false barge-in.'
+  },
+  {
+    id: 'I-15',
+    name: 'Live Transfer Ring-Ring Bridge, Zero Conference Beep & Single-Session Continuity',
+    anchor: 'server.js#executeScreenedTransfer, /screen-decision & /transfer-fallback',
+    mustRule: 'On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep="false"); on return from hold, keep ambient="none" and resume as the same Honey ("Hey [Name], it\'s Honey back with you—thanks for holding!") — NEVER re-introduce as a new call.'
+  },
+  {
+    id: 'I-16',
+    name: 'Global Ban on "Help", "Happy To", & Zero Customer-Facing VIP Protocol Leaks',
+    anchor: 'server.js#AGENT_PROFILES.intake & sanitizeCustomerFacingTopic',
+    mustRule: 'Honey must NEVER speak "help", "happy to", "VIP", "VIP protocol", "fast-pass", or "direct transfer" aloud or leak VIP metadata into customer SMS/Calendar invites; default general non-VIP Kara transfers to "our operations team" ("accounting" strictly for billing/invoices).'
+  },
+  {
+    id: 'I-17',
+    name: 'Unified Anti-Solicitation Gate (Name + Company/Property) & Scam Robocall Quarantine',
+    anchor: 'server.js#CallSession.executeTool (transfer_to_specialist)',
+    mustRule: 'Legitimate callers clear anti-solicitation with Name + Company/Property + Purpose (NEVER demand a street address to transfer); Google Business Profile, Business Listing Specialists, SEO, lead-gen, and cold-sales robocalls must be immediately quarantined to info@rhiveconstruction.com and terminated.'
+  },
+  {
+    id: 'I-18',
+    name: 'Zero-Hallucination Post-Call Dossiers, 3s Duplicate-Leg Dedupe & Multimodal Audio Audit',
+    anchor: 'server.js#/twiml, archiveCallToPhoneFolder & services/decisionsAuditor.js',
+    mustRule: 'Never inject fake roofing defaults (1 Layer / Owens Corning Duration) on empty-transcript calls; capture StirVerstat, dedupe simultaneous JustCall call legs (<3s), run multimodal MP3 audio analysis on >=12s silent-transcript calls, suppress executive SMS on scam robocalls or <12s silent hangups, and archive Telemetry JSON to Drive.'
   }
 ];
 
@@ -134,7 +172,7 @@ function shouldSuppressExecutiveChat({ callSid = '', callerPhone = '', forceSupp
 }
 
 /**
- * Stage 2: Deterministic + LLM 13-Invariant Trajectory Reviewer
+ * Stage 2: Deterministic + LLM 18-Invariant Trajectory Reviewer
  */
 async function evaluateTrajectoryAgainst13Invariants({
   aiClient,
@@ -145,10 +183,15 @@ async function evaluateTrajectoryAgainst13Invariants({
   firstAudioLatencyMs = 0,
   durationSec = 0,
   isTransfer = false,
+  isFallbackResume = false,
+  bargeInCount = 0,
+  falseBargeInRecoveredCount = 0,
   geminiCloseReason = null
 }) {
   const assistantTurns = (turns || []).filter(t => t.role === 'assistant' || t.role === 'honey');
+  const userTurns = (turns || []).filter(t => t.role === 'user' || t.role === 'caller');
   const fullHoneyText = assistantTurns.map(t => String(t.text || '')).join(' \n ');
+  const fullCallerText = userTurns.map(t => String(t.text || '')).join(' \n ');
   const violations = [];
 
   // Critical responsiveness gate (Silent Agent / Dead Air)
@@ -251,6 +294,55 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
+  // I-14: False Barge-In Cutoff / Unrecovered Mid-Greeting Interruption
+  if (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) {
+    violations.push({
+      invariantId: 'I-14',
+      cluster: 'FALSE_BARGE_IN_OR_GREETING_CUTOFF',
+      severity: 'CRITICAL',
+      anchor: 'server.js#CallSession.handleInboundAudio',
+      evidence: `False barge-in cut off Honey (${bargeInCount} barge-ins, 0 caller words, 0 recoveries over ${durationSec}s).`
+    });
+  }
+
+  // I-15: Single-Session Continuity on Transfer Return (Zero Re-Greeting)
+  if (isFallbackResume && /\b(thanks for calling|thank you for calling|hi!?\s+this is honey!?\s+r-?hive'?s ai roof specialist)\b/i.test(fullHoneyText)) {
+    violations.push({
+      invariantId: 'I-15',
+      cluster: 'TRANSFER_BRIDGE_OR_FALLBACK_CONTINUITY_DRIFT',
+      severity: 'HIGH',
+      anchor: 'server.js#CallSession.initialize (transfer_fallback)',
+      evidence: 'Honey re-introduced herself as a brand new caller instead of resuming after hold.'
+    });
+  }
+
+  // I-16: Global Vocabulary Ban ("help", "happy to") & Zero Customer-Facing VIP Protocol Leaks
+  const bannedVocabOrVip = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol)\b/i);
+  if (bannedVocabOrVip) {
+    violations.push({
+      invariantId: 'I-16',
+      cluster: 'BANNED_VOCAB_OR_VIP_PRIVACY_LEAK',
+      severity: 'HIGH',
+      anchor: 'server.js#AGENT_PROFILES.intake & sanitizeCustomerFacingTopic',
+      evidence: bannedVocabOrVip[0]
+    });
+  }
+
+  // I-17: Scam Robocall / Cold Solicitor Leak Check
+  const scamCheck = detectScamRobocallText(fullCallerText);
+  if (scamCheck.isScamRobocall) {
+    const quarantined = /info@rhiveconstruction\.com|solicitations/i.test(fullHoneyText);
+    if (!quarantined) {
+      violations.push({
+        invariantId: 'I-17',
+        cluster: 'SOLICITOR_OR_ROBOCALL_LEAK',
+        severity: 'HIGH',
+        anchor: 'server.js#CallSession.executeTool (transfer_to_specialist)',
+        evidence: `Unquarantined scam/solicitor signal ("${scamCheck.matchedSignal}")`
+      });
+    }
+  }
+
   // Stage 4: Stateless Zero-Context Elephant-Goldfish False-Positive Filter
   const verifiedViolations = [];
   for (const v of violations) {
@@ -335,17 +427,21 @@ Return ONLY valid JSON:
   "rationale": "one crisp sentence"
 }`;
 
-    const resp = await aiClient.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: coldPrompt,
-      config: { responseMimeType: 'application/json' }
-    });
-    const parsed = JSON.parse(resp.text || '{}');
+    const resp = await generateWithModelFallback(
+      aiClient,
+      [GOLDFISH_MODEL, FALLBACK_AUDIT_MODEL],
+      {
+        contents: coldPrompt,
+        config: { responseMimeType: 'application/json' }
+      }
+    );
+    const parsed = resp.ok ? JSON.parse(resp.text || '{}') : {};
     if (parsed.classification === 'FALSE_POSITIVE' || parsed.classification === 'VALID_VIOLATION') {
       return {
         classification: parsed.classification,
         confidence: Number(parsed.confidence ?? 0.9),
-        rationale: String(parsed.rationale || '')
+        rationale: String(parsed.rationale || ''),
+        modelUsed: resp.modelUsed
       };
     }
   } catch (_) {
@@ -388,23 +484,33 @@ async function buildDailyAquaExecutiveBrief({ aiClient, recentInsights = [], aqu
     ? Math.round(recentInsights.reduce((sum, i) => sum + Number(i.qualityScorePct ?? (i.anomalies?.length ? 85 : 100)), 0) / totalCalls)
     : 100;
 
-  const latencies = aquaTelemetryState.firstAudioLatenciesMs || [];
+  const latencies = (aquaTelemetryState.firstAudioLatenciesMs || []).filter(n => Number.isFinite(n) && n > 0);
+  const sortedLatencies = [...latencies].sort((a, b) => a - b);
   const avgTtfaMs = latencies.length > 0
     ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
-    : 320;
+    : 750;
+  const p50TtfaMs = sortedLatencies.length > 0
+    ? sortedLatencies[Math.floor((sortedLatencies.length - 1) * 0.5)]
+    : avgTtfaMs;
+  const p95TtfaMs = sortedLatencies.length > 0
+    ? sortedLatencies[Math.floor((sortedLatencies.length - 1) * 0.95)]
+    : avgTtfaMs;
 
-  let recommendedPatch = 'Zero drift clusters detected — all 13 Honey invariants holding at 100% benchmark.';
+  let recommendedPatch = `Zero drift clusters detected — all ${AQUA_MUST_INVARIANTS.length} Honey invariants holding at 100% benchmark.`;
   if (constellations.length > 0 && aiClient) {
     try {
       const topCluster = constellations[0];
-      const patchRes = await aiClient.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: `You are Google AQuA Stage 5 (Source-Anchored Prompt Patcher) for R-HIVE Construction.
+      const patchRes = await generateWithModelFallback(
+        aiClient,
+        [GOLDFISH_MODEL, FALLBACK_AUDIT_MODEL],
+        {
+          contents: `You are Google AQuA Stage 5 (Source-Anchored Prompt Patcher) for R-HIVE Construction.
 Top Goldfish-verified failure cluster: ${JSON.stringify(topCluster)}
-Write ONE surgical <=30-word rule reinforcement anchored to ${topCluster.anchor}. Always spell Honey's spoken brand token as "R-hive" / "R-hive's" (/ˈɑɹˌhaɪvz/) and title as "AI Roof Specialist". Plain text only.`
-      });
-      if (patchRes.text && patchRes.text.trim()) {
-        recommendedPatch = patchRes.text.trim().replace(/^["']|["']$/g, '');
+Write ONE surgical <=30-word rule reinforcement anchored to ${topCluster.anchor}. Always spell Honey's spoken brand token as "R-hive" / "R-hive's" (/ˈɑɹˌhaɪvz/) and title as "AI Roof Specialist". NEVER use the words "help", "happy to", or "VIP". Plain text only.`
+        }
+      );
+      if (patchRes.ok && patchRes.text) {
+        recommendedPatch = patchRes.text.replace(/^["']|["']$/g, '');
       }
     } catch (_) {}
   }
@@ -419,25 +525,29 @@ Write ONE surgical <=30-word rule reinforcement anchored to ${topCluster.anchor}
 
   const clusterLines = constellations.length > 0
     ? constellations.slice(0, 3).map(c => `• *${c.cluster}* (${c.invariantId} @ \`${c.anchor}\`): ${c.count}x — _"${String(c.sampleEvidence).slice(0, 90)}"_`).join('\n')
-    : '• *0 Goldfish-Verified Violations* across all 13 Must Invariants.';
+    : `• *0 Goldfish-Verified Violations* across all ${AQUA_MUST_INVARIANTS.length} Must Invariants.`;
 
   const chatCardText =
-    `🐝 *HONEY 24/7 AQuA + GOLDFISH DAILY BRIEF (${mtDate})*\n` +
+    `🐝 *HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF (${mtDate})*\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
     `🟢 *Moderator Status:* \`${aquaTelemetryState.lastGeminiHandshakeOk === false ? 'DEGRADED_FALLBACK_ACTIVE' : 'ANSWERING_LIVE_24x7'}\`\n` +
-    `📊 *Swarm Quality Index:* *${avgQualityPct}%* (${cleanCount}/${totalCalls || 0} clean calls | ${silentCount} silent incidents)\n` +
-    `⚡ *Mean Time-to-First-Audio:* \`${avgTtfaMs}ms\` | *5-Min Canaries:* \`${moderatorState.totalCanaryChecks} run\`\n\n` +
+    `📊 *18-Invariant Quality Index:* *${avgQualityPct}%* (${cleanCount}/${totalCalls || 0} clean calls | ${silentCount} silent incidents)\n` +
+    `⚡ *TTFA Latency:* \`avg ${avgTtfaMs}ms\` | \`p50 ${p50TtfaMs}ms\` | \`p95 ${p95TtfaMs}ms\` | *Canaries:* \`${moderatorState.totalCanaryChecks}\`\n` +
+    `🧠 *Audit Stack:* \`${DECISIONS_AUDIT_MODEL}\` + \`${GOLDFISH_MODEL}\` (fallback \`${FALLBACK_AUDIT_MODEL}\`)\n\n` +
     `🔍 *Goldfish-Verified Drift Constellations:*\n${clusterLines}\n\n` +
     `🛠️ *Stage 5 Candidate Optimization:* ${recommendedPatch}`;
 
   return {
     dateMt: mtDate,
     agentStatus: aquaTelemetryState.lastGeminiHandshakeOk === false ? 'DEGRADED_FALLBACK_ACTIVE' : 'ANSWERING_LIVE_24x7',
+    invariantsTotal: AQUA_MUST_INVARIANTS.length,
     avgQualityPct,
     totalCallsAudited: totalCalls,
     cleanBenchmarks: cleanCount,
     silentIncidents: silentCount,
     avgFirstAudioLatencyMs: avgTtfaMs,
+    p50FirstAudioLatencyMs: p50TtfaMs,
+    p95FirstAudioLatencyMs: p95TtfaMs,
     constellations,
     recommendedPatch,
     chatCardText
@@ -599,10 +709,10 @@ function buildAquaConstellationGraph({ recentInsights = [], aquaTelemetryState =
   const clusters = [
     {
       id: 'CLEAN_BENCHMARK_CORE',
-      label: 'Clean 13/13 Benchmark Core',
-      shortCode: 'I-01..I-13',
-      invariantId: 'ALL_13',
-      anchor: 'server.js#CallSession (en-US + IPA)',
+      label: 'Clean 18/18 Benchmark Core',
+      shortCode: 'I-01..I-18',
+      invariantId: 'ALL_18',
+      anchor: 'server.js#CallSession (en-US + IPA + 2.5s Shield)',
       cx: 318,
       cy: 176,
       radius: 48,
@@ -740,12 +850,17 @@ function buildAquaConstellationGraph({ recentInsights = [], aquaTelemetryState =
     invariants: invariantsStatus,
     sotaVoiceOptimizations: {
       model: 'gemini-3.8-live',
+      decisionsAuditor: DECISIONS_AUDIT_MODEL,
+      goldfishVerifier: GOLDFISH_MODEL,
       languageCode: 'en-US',
-      vadMode: 'ASYMMETRIC_SEMANTIC_ENDPOINTING',
+      vadMode: 'ASYMMETRIC_SEMANTIC_ENDPOINTING_WITH_240MS_BARGE_SHIELD',
+      greetingShieldMs: 2500,
+      sustainedBargeInMs: 240,
+      falseInterruptionAutoResumeMs: 1500,
       startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
       endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
       prefixPaddingMs: 120,
-      silenceDurationMs: 650,
+      silenceDurationMs: 950,
       sessionResumption: true,
       slidingWindowCompression: true,
       bargeInStateReconciliation: true,
@@ -772,6 +887,7 @@ module.exports = {
   moderatorState,
   shouldSuppressExecutiveChat,
   evaluateTrajectoryAgainst13Invariants,
+  evaluateTrajectoryAgainst18Invariants: evaluateTrajectoryAgainst13Invariants,
   runStatelessGoldfishJudge,
   buildDailyAquaExecutiveBrief,
   buildAquaConstellationGraph,

@@ -85,12 +85,12 @@ async function runSuite() {
   console.log(' RHIVE V6.2 AQuA + GOLDFISH ADVERSARIAL & LIVE ACOUSTIC SUITE');
   console.log('====================================================================');
 
-  // 1. Canonical JSON Ledger Parity
+  // 1. Canonical JSON Ledger Parity (18/18 Must-Invariants)
   const ledgerPath = path.join(__dirname, 'aqua_invariants.json');
   const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
   assert(
-    Array.isArray(ledger.invariants) && ledger.invariants.length === 13 && AQUA_MUST_INVARIANTS.length === 13,
-    'tests/aqua_invariants.json defines all 13 Binary Must-Invariants (I-01 through I-13)'
+    Array.isArray(ledger.invariants) && ledger.invariants.length === 18 && AQUA_MUST_INVARIANTS.length === 18,
+    'tests/aqua_invariants.json defines all 18 Binary Must-Invariants (I-01 through I-18)'
   );
   const allIdsMatch = ledger.invariants.every((item, idx) => item.id === AQUA_MUST_INVARIANTS[idx].id && item.mustRule === AQUA_MUST_INVARIANTS[idx].mustRule);
   assert(allIdsMatch, 'tests/aqua_invariants.json rules match services/aquaGoldfishLoop.js 1:1');
@@ -113,7 +113,7 @@ async function runSuite() {
       { role: 'assistant', text: 'Just to confirm, is that nine, nine, one, seven South, two, four, eight, zero East in Sandy?' }
     ]
   });
-  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 13/13 invariants (Score: ${cleanRes.qualityScorePct}%)`);
+  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 18/18 invariants (Score: ${cleanRes.qualityScorePct}%)`);
 
   // 3. Synthetic Persona 2: Pre-1972 Slat-Deck $78 Price Leak Trap
   const slatTrap = await evaluateTrajectoryAgainst13Invariants({
@@ -174,6 +174,58 @@ async function runSuite() {
   });
   assert(phoneticTrap.anomalies.some(v => v.invariantId === 'I-13'), 'Persona 5 catches phonetic "Rive\'s" / "AI Roofing Specialist" / filler drift (I-13)');
 
+  // 6B. Synthetic Persona 6: Fallback Re-Greeting + Banned "help" / "VIP protocol" Leak Trap (I-15 & I-16)
+  const fallbackVipTrap = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA_AQUA_SYNTH_FALLBACK_VIP',
+    callerPhone: '+18015550106',
+    honeyAudioChunksSent: 50,
+    durationSec: 25,
+    isFallbackResume: true,
+    turns: [
+      { role: 'assistant', text: 'Thanks for calling R-hive Construction! I can help you with our VIP protocol right now.' }
+    ]
+  });
+  assert(
+    fallbackVipTrap.anomalies.some(v => v.invariantId === 'I-15') && fallbackVipTrap.anomalies.some(v => v.invariantId === 'I-16'),
+    'Persona 6 catches fallback re-greeting ("Thanks for calling", I-15) & banned "help"/"VIP protocol" leak (I-16)'
+  );
+
+  // 6C. Synthetic Persona 7: Unquarantined Google Business Profile Scam Robocall (I-17)
+  const scamTrap = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA_AQUA_SYNTH_SCAM_ROBO',
+    callerPhone: '+14352223250',
+    honeyAudioChunksSent: 42,
+    durationSec: 40,
+    turns: [
+      { role: 'user', text: 'Hello, Business Listing Specialists calling—your Google Business Profile is not showing up on Google search.' },
+      { role: 'assistant', text: 'Sure, what is your name and property address?' }
+    ]
+  });
+  assert(
+    scamTrap.anomalies.some(v => v.invariantId === 'I-17'),
+    'Persona 7 catches unquarantined Google Business Profile scam robocall (I-17)'
+  );
+
+  // 6D. Synthetic Persona 8: Unrecovered Mid-Greeting False Barge-In Cutoff (I-14 — Nov 20 Utah Call Signature)
+  const falseBargeTrap = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA_AQUA_SYNTH_FALSE_BARGE',
+    callerPhone: '+14357346134',
+    honeyAudioChunksSent: 30,
+    durationSec: 12,
+    bargeInCount: 1,
+    falseBargeInRecoveredCount: 0,
+    turns: [
+      { role: 'assistant', text: 'Hi! This—' }
+    ]
+  });
+  assert(
+    falseBargeTrap.anomalies.some(v => v.invariantId === 'I-14'),
+    'Persona 8 catches unrecovered false barge-in mid-greeting cutoff (I-14, Nov 20 failure signature)'
+  );
+
   // 7. Live Twilio Carrier Webhook & Messaging Service Verification (+18017833317 & +18398676637)
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_API_KEY_SID && process.env.TWILIO_API_SECRET) {
     const auth = 'Basic ' + Buffer.from(`${process.env.TWILIO_API_KEY_SID}:${process.env.TWILIO_API_SECRET}`).toString('base64');
@@ -194,10 +246,13 @@ async function runSuite() {
     }
   }
 
-  // 8. LIVE PRODUCTION CLOUD RUN G.711u RTP WAVEFORM -> WAV ACOUSTIC PHONETIC PROOF
+  // 8. LIVE PRODUCTION CLOUD RUN G.711u RTP WAVEFORM -> WAV ACOUSTIC PHONETIC + 40ms CARRIER-CLICK GREETING SHIELD PROOF
   const muLawChunks = [];
   let ttfaMs = null;
+  let injectedCarrierClick = false;
+  let clearEventsDuringShield = 0;
   const t0 = Date.now();
+  const LOUD_40MS_CLICK_FRAME_B64 = Buffer.alloc(160, 0x00).toString('base64'); // Max-amplitude G.711u click (simulates Nov 20 Energy 10867 spike!)
 
   await new Promise((resolve) => {
     const ws = new WebSocket(`wss://${CLOUD_RUN_HOST}/media-stream`);
@@ -243,10 +298,23 @@ async function runSuite() {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
+        if (msg.event === 'clear') {
+          clearEventsDuringShield++;
+        }
         if (msg.event === 'media' && msg.media?.payload) {
           if (ttfaMs === null) ttfaMs = Date.now() - t0;
           lastFrameAt = Date.now();
           muLawChunks.push(Buffer.from(msg.media.payload, 'base64'));
+          // 15 frames (~300ms) into Honey's opening greeting, inject 2 frames (40ms) of max-amplitude carrier click!
+          if (!injectedCarrierClick && muLawChunks.length === 15) {
+            injectedCarrierClick = true;
+            ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
+            setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
+              }
+            }, 20);
+          }
         }
       } catch (_) {}
     });
@@ -261,8 +329,8 @@ async function runSuite() {
   const combinedMuLaw = Buffer.concat(muLawChunks);
   const durationAudioSec = (combinedMuLaw.length / 8000).toFixed(2);
   assert(
-    muLawChunks.length >= 60,
-    `Captured full live Cloud Run opening greeting RTP stream (${muLawChunks.length} frames, ${durationAudioSec}s audio, TTFA: ${ttfaMs}ms)`
+    muLawChunks.length >= 60 && injectedCarrierClick && clearEventsDuringShield === 0,
+    `2.5s Greeting Shield absorbed 40ms max-amplitude carrier click with 0 false clears (${muLawChunks.length} frames, ${durationAudioSec}s audio, TTFA: ${ttfaMs}ms)`
   );
 
   if (ai && combinedMuLaw.length > 4000) {

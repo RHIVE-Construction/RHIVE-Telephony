@@ -49,6 +49,15 @@ const {
   dispatchExecutiveSyncMessage,
   handleModeratorHealthTransition
 } = require('./services/aquaGoldfishLoop');
+const {
+  DECISIONS_AUDIT_MODEL,
+  GOLDFISH_MODEL,
+  FALLBACK_AUDIT_MODEL,
+  detectScamRobocallText,
+  buildDecisionsAuditSchema,
+  analyzeCallRecordingAudio,
+  runMultimodalDecisionsAudit
+} = require('./services/decisionsAuditor');
 
 try { require('dotenv').config(); } catch(e) {}
 
@@ -1899,13 +1908,16 @@ async function executeScreenedTransfer(options) {
     const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
     const cleanSid = callSid.replace(/[^a-zA-Z0-9_-]/g, '');
     const confName = `RHIVE_${cleanSid}`;
+    const holdConfName = `RHIVE_HOLD_${cleanSid}`;
 
-    // Place caller into conference playing option-specific hold music in memory loop
+    // Place caller into isolated HOLD conference playing option-specific hold music (beep="false", endConferenceOnExit="false").
+    // When specialist accepts (1 / "Connect"), /screen-decision plays crisp ring-ring audio (transfer_ring_bridge.wav)
+    // to the caller and bridges both parties silently into live conference `confName` (beep="false").
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
-        <Conference waitUrl="https://${host}/hold-music?option=${opt}&amp;callSid=${callSid}" startConferenceOnEnter="true" endConferenceOnExit="true" record="record-from-start" recordingStatusCallback="https://${host}/recording-callback">
-            ${confName}
+        <Conference beep="false" waitUrl="https://${host}/hold-music?option=${opt}&amp;callSid=${callSid}" startConferenceOnEnter="true" endConferenceOnExit="false" record="record-from-start" recordingStatusCallback="https://${host}/recording-callback">
+            ${holdConfName}
         </Conference>
     </Dial>
     <Redirect>https://${host}/transfer-fallback?${xmlQParams}</Redirect>
@@ -2190,7 +2202,7 @@ async function findKaraAvailableSlots({ requestedDay = null, requestedTime = nul
 function sanitizeCustomerFacingTopic(rawTopic = '') {
   const s = String(rawTopic || '').trim();
   if (!s) return 'your call';
-  if (/vip commercial account|vip fast-pass|existing residential|known contact|returning account|direct call|caller requested direct|general inquiry|accounts & operations inquiry|inquiry$/i.test(s)) {
+  if (/\bvip\b|fast[\s-]?pass|direct\s+transfer|privacy\s+shield|protocol|vip commercial account|existing residential|known contact|returning account|direct call|caller requested direct|general inquiry|accounts & operations inquiry|inquiry$/i.test(s)) {
     return 'your call';
   }
   return s.replace(/^regarding\s+/i, '').trim() || 'your call';
@@ -2585,6 +2597,31 @@ const archivedDossierSids = new Set();
 const uploadedRecordingSids = new Set();
 const completedCallSessions = new Map();
 const recentSmsRouting = new Map();
+const sessionResumptionHandles = new Map(); // callSid -> { handle, updatedAt } for Google Gemini Live sessionResumption across hold legs
+const recentInboundCallerLegs = new Map(); // normalizedPhone -> { callSid, timestamp } for 3s simultaneous JustCall duplicate-leg debounce
+const SILENCE_PCM_16K_B64 = Buffer.alloc(640).toString('base64'); // Pre-allocated 20ms @ 16kHz 16-bit PCM digital silence for noise gating
+
+async function persistTransferRuntimeState(callSid, patch = {}) {
+  if (!callSid || isSyntheticCallSid(callSid)) return;
+  try {
+    await safeUpsert('telephony_runtime_state', String(callSid), {
+      ...patch,
+      updatedAt: new Date().toISOString()
+    });
+  } catch (_) {}
+}
+
+async function readTransferRuntimeState(callSid) {
+  if (!callSid || isSyntheticCallSid(callSid)) return null;
+  try {
+    const db = initFirestore();
+    if (!db) return null;
+    const doc = await db.collection('telephony_runtime_state').doc(String(callSid)).get();
+    return doc.exists ? doc.data() : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 // Periodic unreferenced TTL pruning for telephony state (prevents serverless memory bloat)
 const telephonyStateCleanupTimer = setInterval(() => {
@@ -2604,6 +2641,12 @@ const telephonyStateCleanupTimer = setInterval(() => {
   }
   for (const [k, v] of recentSmsRouting.entries()) {
     if (now - (v.timestamp || 0) > 7200000) recentSmsRouting.delete(k);
+  }
+  for (const [k, v] of sessionResumptionHandles.entries()) {
+    if (now - (v.updatedAt || 0) > 3600000) sessionResumptionHandles.delete(k);
+  }
+  for (const [k, v] of recentInboundCallerLegs.entries()) {
+    if (now - (v.timestamp || 0) > 60000) recentInboundCallerLegs.delete(k);
   }
 }, 600000);
 if (telephonyStateCleanupTimer.unref) telephonyStateCleanupTimer.unref();
@@ -2716,26 +2759,18 @@ async function uploadCompletedRecordingToDrive({ callSid, recordingSid, recordin
       // dispatch the authoritative archive and Google Chat notification now that the full MP3 recording is attached!
       const deferredSession = completedCallSessions.get(callSid);
       if (deferredSession && deferredSession.sessionData?.isTransfer && !hasDispatchedPostCallChat.has(callSid)) {
-        console.log(`[Screened Transfer Archival] Finalized MP3 ready for transferred call ${callSid}. Running Option 2 Gemini audio transcription pass...`);
+        console.log(`[Screened Transfer Archival] Finalized MP3 ready for transferred call ${callSid}. Running multimodal Gemini audio pass...`);
         try {
-          const genAiRes = await ai.models.generateContent({
-            model: 'gemini-3.8-flash',
-            contents: [
-              {
-                inlineData: {
-                  mimeType: 'audio/mp3',
-                  data: buffer.toString('base64')
-                }
-              },
-              {
-                text: 'Transcribe this entire phone call verbatim with speaker labels (Honey AI, Caller, Transferred Specialist Michael or Kara). ' +
-                      'Then provide an Executive Post-Transfer Call Brief highlighting: 1. Key customer requests, 2. Human specialist discussion & agreements, 3. Price quotes or scope discussed, 4. Agreed action items.'
-              }
-            ]
+          const audioAudit = await analyzeCallRecordingAudio({
+            aiClient: GEMINI_API_KEY ? ai : null,
+            audioBuffer: buffer,
+            callerPhone: deferredSession.callerPhone,
+            callSid,
+            mode: 'post_transfer'
           });
-          const fullAudioAnalysis = genAiRes.text || genAiRes.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (fullAudioAnalysis) {
-            console.log(`[Option 2 Audio Analysis] Generated ${fullAudioAnalysis.length} chars of complete call transcription/brief.`);
+          if (audioAudit.analyzed && (audioAudit.summary || audioAudit.transcript)) {
+            const fullAudioAnalysis = `${audioAudit.summary}\n\n#### Verbatim Post-Transfer Transcript (${audioAudit.modelUsed})\n${audioAudit.transcript}`;
+            console.log(`[Option 2 Audio Analysis] Generated ${fullAudioAnalysis.length} chars via ${audioAudit.modelUsed}.`);
             deferredSession.sessionData.fullCallAudioAnalysis = fullAudioAnalysis;
           }
         } catch(audioAnalysisErr) {
@@ -2748,6 +2783,36 @@ async function uploadCompletedRecordingToDrive({ callSid, recordingSid, recordin
           conversationTurns: deferredSession.conversationTurns,
           sessionData: deferredSession.sessionData
         }).catch(err => console.error('[Deferred Archival Error]', err.message));
+      } else if (deferredSession && !deferredSession.sessionData?.isTransfer && !deferredSession.sessionData?.isDuplicateLeg) {
+        // Multimodal MP3 Audio Recovery & Scam Classifier for >=12s non-transferred calls with 0 caller transcript words
+        const callerTurnCount = (deferredSession.conversationTurns || []).filter(t => t.role === 'user' || t.role === 'caller').length;
+        const durationSec = Number(deferredSession.durationSec || 0);
+        if (callerTurnCount === 0 && durationSec >= 12 && GEMINI_API_KEY) {
+          analyzeCallRecordingAudio({
+            aiClient: ai,
+            audioBuffer: buffer,
+            callerPhone: deferredSession.callerPhone,
+            callSid,
+            mode: 'silent_transcript_recovery'
+          }).then(async (audioAudit) => {
+            if (!audioAudit.analyzed) return;
+            console.log(`[Multimodal MP3 Audit] Recovered silent-transcript call ${callSid} (${durationSec}s, scam=${audioAudit.isScamRobocall}) via ${audioAudit.modelUsed}.`);
+            deferredSession.sessionData = deferredSession.sessionData || {};
+            deferredSession.sessionData.audioRecoveredTranscript = audioAudit.transcript;
+            deferredSession.sessionData.isScamRobocall = audioAudit.isScamRobocall;
+            deferredSession.sessionData.scamReason = audioAudit.scamReason;
+            await safeUpsert('call_verifications', `DECISIONS_AUDIO_${callSid}`, {
+              type: 'multimodal_audio_recovery',
+              callSid,
+              callerPhone: deferredSession.callerPhone,
+              recordingSid,
+              recordingUrl: recRes.data.webViewLink,
+              durationSec,
+              ...audioAudit,
+              analyzedAt: new Date().toISOString()
+            }).catch(() => {});
+          }).catch(e => console.warn('[Multimodal MP3 Audit Warning]', e.message));
+        }
       }
     }
 
@@ -2788,8 +2853,12 @@ async function archiveIncomingSmsToDrive({ phone, body, messageSid }) {
   }
 }
 
-async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurns, sessionData }) {
+async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurns, sessionData = {} }) {
   if (!driveClient) return null;
+  if (sessionData.isDuplicateLeg) {
+    console.log(`[Google Drive] Skipping archival & SMS for simultaneous duplicate call leg ${callSid} (${callerPhone}).`);
+    return null;
+  }
   if (archivedDossierSids.has(callSid)) {
     console.log(`[Google Drive] Summary dossier already archived for call ${callSid}, skipping duplicate.`);
     return null;
@@ -2799,6 +2868,8 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
   const safePhone = (callerPhone || 'Unknown').replace(/[^0-9+]/g, '');
   const now = new Date();
   const timestamp = now.toISOString().replace(/[:.]/g, '-');
+  let fetchedAudioBuffer = null;
+  let fetchedRecordingSid = null;
 
   try {
     const phoneFolder = await getOrCreatePhoneFolder(safePhone);
@@ -2822,6 +2893,8 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           if (audioRes.ok) {
             const arrayBuf = await audioRes.arrayBuffer();
             const buffer = Buffer.from(arrayBuf);
+            fetchedAudioBuffer = buffer;
+            fetchedRecordingSid = recordingSid;
             const recRes = await driveClient.files.create({
               supportsAllDrives: true,
               requestBody: {
@@ -2845,11 +2918,47 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     }
   }
 
-    // 2. Generate Structured DISC Summary with Gemini 3.8 Flash
+    // 2. Zero-Hallucination Classification & Structured Summary (Never invent roofing defaults on empty calls!)
+    const userTurns = (conversationTurns || []).filter(t => t.role === 'user' || t.role === 'caller');
+    const callerWordsJoined = userTurns.map(t => String(t.text || '').trim()).join(' ').trim();
+    const callDurationSec = Number(sessionData.durationSec || 0);
+
+    // If caller had 0 live transcript words on a >=12s call and MP3 audio is already ready, run multimodal audio analysis FIRST
+    if (!callerWordsJoined && callDurationSec >= 12 && fetchedAudioBuffer && GEMINI_API_KEY) {
+      try {
+        const audioAudit = await analyzeCallRecordingAudio({
+          aiClient: ai,
+          audioBuffer: fetchedAudioBuffer,
+          callerPhone,
+          callSid,
+          mode: 'silent_transcript_recovery'
+        });
+        if (audioAudit.analyzed) {
+          sessionData.audioRecoveredTranscript = audioAudit.transcript;
+          sessionData.isScamRobocall = audioAudit.isScamRobocall;
+          sessionData.scamReason = audioAudit.scamReason;
+        }
+      } catch (e) {
+        console.warn('[Google Drive] Multimodal audio recovery note:', e.message);
+      }
+    }
+
+    const transcriptScamCheck = detectScamRobocallText(`${callerWordsJoined} ${sessionData.audioRecoveredTranscript || ''}`);
+    const isScamRobocall = Boolean(
+      sessionData.isScamRobocall ||
+      sessionData.hangupReason === 'solicitor_quarantine' ||
+      transcriptScamCheck.isScamRobocall
+    );
+    const isSilentShortHangup = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer && callDurationSec < 12;
+    const hasZeroCallerSpeech = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer;
+
     let summaryText = 'No conversation recorded.';
     let transcriptText = conversationTurns && conversationTurns.length > 0
       ? conversationTurns.map(t => t.role.toUpperCase() + ': ' + t.text).join('\n')
       : 'No speech turns captured.';
+    if (sessionData.audioRecoveredTranscript) {
+      transcriptText += '\n\n[MULTIMODAL AUDIO TRANSCRIPT RECOVERY]\n' + sessionData.audioRecoveredTranscript;
+    }
 
     try {
       const isTradeOrAdmin = sessionData.leadType === 'Trade Partner / Administrative Transfer' ||
@@ -2858,8 +2967,13 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
                              (conversationTurns && conversationTurns.some(t => /kara|carrie|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text)));
 
       let summaryPrompt = '';
-      if (isTradeOrAdmin) {
+      if (isScamRobocall) {
+        summaryText = `### 🛡️ Quarantined Spam / Solicitor Robocall\n- **Caller Phone:** ${callerPhone}\n- **STIR/SHAKEN:** ${sessionData.stirVerstat || 'unknown'}\n- **Matched Signal:** ${sessionData.scamReason || transcriptScamCheck.matchedSignal || 'Solicitor / Robocall'}\n- **Action Taken:** Quarantined (Executive SMS suppressed; zero roofing defaults generated).`;
+      } else if (hasZeroCallerSpeech) {
+        summaryText = `### 📞 Short / Silent Inbound Call (No Caller Speech Captured)\n- **Caller Phone:** ${callerPhone}\n- **Duration:** ${callDurationSec}s | **STIR/SHAKEN:** ${sessionData.stirVerstat || 'unknown'}\n- **Notes:** Caller disconnected before speaking or audio was silent. Zero roofing defaults fabricated; executive SMS suppressed for sub-12s silent hangup.`;
+      } else if (isTradeOrAdmin) {
         summaryPrompt = 'Analyze this inbound trade partner / billing / administrative phone conversation at RHIVE Construction.\n' +
+          'STRICT GROUNDING RULE: Cite ONLY facts explicitly stated in the transcript. Write "Not Stated" for any missing field.\n' +
           'Caller Phone: ' + callerPhone + '\n' +
           'Caller Name: ' + (sessionData.callerName || 'Unknown') + '\n' +
           'Company Name: ' + (sessionData.companyName || 'Not Stated') + '\n' +
@@ -2870,46 +2984,50 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           '1. Executive Administrative Summary\n' +
           '2. Caller & Company Identity (Contact Name, Company / Organization, Direct Callback Phone, Project / Invoice Referenced)\n' +
           '3. Specific Invoicing & Accounts Payable / Receivable Details (Invoice numbers, payment status, questions)\n' +
-          '4. Transfer Status (Routed to Kara Robinson at 801-441-0024, SMS briefing sent)\n' +
+          '4. Transfer Status (Routed specialist & disposition)\n' +
           '5. Priority Action Items for Kara Robinson / Executive Team';
       } else {
         summaryPrompt = 'Analyze this inbound roofing phone conversation at RHIVE Construction.\n' +
+          'STRICT GROUNDING RULE: Cite ONLY facts explicitly stated by the caller. NEVER invent roof layers, shingle brands, addresses, or DISC profiles if not supported by caller speech; output "Not Stated" for omitted fields.\n' +
           'Caller Phone: ' + callerPhone + '\n' +
-          'Verified Address: ' + (sessionData.verifiedAddress || 'None') + '\n' +
-          'County Parcel ID: ' + (sessionData.parcelId || 'None') + '\n' +
-          'Year Built: ' + (sessionData.yearBuilt || 'Unknown') + ' (' + (sessionData.decadeBuilt || 'N/A') + ')\n' +
-          'Pre-1972 Slat Board Risk: ' + (sessionData.isPre1972 ? 'HIGH RISK' : 'Low/None') + '\n' +
-          'Scheduled Slot: ' + (sessionData.inspectionSlot || 'None') + '\n' +
+          'STIR/SHAKEN: ' + (sessionData.stirVerstat || 'unknown') + '\n' +
+          'Verified Address: ' + (sessionData.verifiedAddress || 'Not Stated') + '\n' +
+          'County Parcel ID: ' + (sessionData.parcelId || 'Not Stated') + '\n' +
+          'Year Built: ' + (sessionData.yearBuilt || 'Not Stated') + ' (' + (sessionData.decadeBuilt || 'N/A') + ')\n' +
+          'Pre-1972 Slat Board Risk: ' + (sessionData.isPre1972 ? 'HIGH RISK' : 'Not Stated') + '\n' +
+          'Scheduled Slot: ' + (sessionData.inspectionSlot || 'Not Stated') + '\n' +
           'Quoting Channel / Lead: ' + (sessionData.leadType || 'Inquiry') + '\n' +
-          'Solar Panels & Detach: ' + (sessionData.solarStatus || 'None') + (sessionData.solarDetachParty ? ' (' + sessionData.solarDetachParty + ')' : '') + '\n' +
-          'Existing Layers: ' + (sessionData.shingleLayers || '1 Layer') + '\n' +
-          'Ventilation: ' + (sessionData.eaveIntake || 'Standard') + '\n' +
-          'Gutters: ' + (sessionData.gutterAreas || 'None') + '\n' +
-          'Ice Dams / Heat Trace: ' + (sessionData.heatTraceAreas || 'None') + '\n' +
-          'Skylights: ' + (sessionData.skylights_count || 'None') + '\n' +
-          'Swamp Cooler Removal: ' + (sessionData.swamp_cooler_removal || 'None') + '\n' +
-          'Satellite Dish Removal: ' + (sessionData.satellite_removal || 'None') + '\n' +
-          'Material Choice: ' + (sessionData.materialPreference || 'Owens Corning Duration') + '\n' +
-          'Selection: Option ' + (sessionData.selection || '1') + ' (' + (sessionData.selectionLabel || 'Roof Estimate') + ')\n' +
-          'Ambient Atmosphere: ' + (sessionData.ambientMode || 'Office') + '\n' +
+          'Solar Panels & Detach: ' + (sessionData.solarStatus || 'Not Stated') + (sessionData.solarDetachParty ? ' (' + sessionData.solarDetachParty + ')' : '') + '\n' +
+          'Existing Layers: ' + (sessionData.shingleLayers || 'Not Stated') + '\n' +
+          'Ventilation: ' + (sessionData.eaveIntake || 'Not Stated') + '\n' +
+          'Gutters: ' + (sessionData.gutterAreas || 'Not Stated') + '\n' +
+          'Ice Dams / Heat Trace: ' + (sessionData.heatTraceAreas || 'Not Stated') + '\n' +
+          'Skylights: ' + (sessionData.skylights_count || 'Not Stated') + '\n' +
+          'Swamp Cooler Removal: ' + (sessionData.swamp_cooler_removal || 'Not Stated') + '\n' +
+          'Satellite Dish Removal: ' + (sessionData.satellite_removal || 'Not Stated') + '\n' +
+          'Material Choice: ' + (sessionData.materialPreference || 'Not Stated') + '\n' +
+          'Selection: Option ' + (sessionData.selection || '1') + ' (' + (sessionData.selectionLabel || 'Direct Executive Switchboard') + ')\n' +
+          'Ambient Atmosphere: ' + (sessionData.ambientMode || 'none') + '\n' +
           'Turns:\n' + transcriptText + '\n\n' +
           'Output a clean Markdown dossier with:\n' +
           '1. Executive Summary\n' +
-          '2. Customer DISC Personality (Dominance / Influence / Steadiness / Conscientiousness) & Recommended Communication Strategy for Michael\n' +
-          '3. Project Scope & Quoting Tier (Certified Aerial Quote vs Ballpark Estimate vs Free Inspection vs Repair vs Active Leak)\n' +
-          '4. Property & Decking Risk Analysis (Parcel ID, Year Built, Decade, Slat Board Decking Risk at $78.13/sheet)\n' +
-          '5. MeasureCall Inventory (Solar detach party, Layers, Ventilation, Gutters, Ice Dams, Skylights, Swamp Cooler, Satellite Dish, Preferred Material)\n' +
+          '2. Customer DISC Personality (ONLY if caller spoke enough to classify, otherwise "Insufficient Speech Data") & Recommended Communication Strategy for Michael\n' +
+          '3. Project Scope & Quoting Tier\n' +
+          '4. Property & Decking Risk Analysis (ONLY if address verified)\n' +
+          '5. MeasureCall Inventory (ONLY fields explicitly stated)\n' +
           '6. Action Items for Michael and Kara';
       }
 
-      const summaryRes = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: summaryPrompt
-      });
-      summaryText = summaryRes.text || summaryRes.candidates?.[0]?.content?.parts?.[0]?.text || 'Summary generation completed.';
+      if (summaryPrompt) {
+        const summaryRes = await ai.models.generateContent({
+          model: 'gemini-3.8-flash',
+          contents: summaryPrompt
+        });
+        summaryText = summaryRes.text || summaryRes.candidates?.[0]?.content?.parts?.[0]?.text || 'Summary generation completed.';
+      }
     } catch(sumErr) {
       console.warn('[Google Drive] Summary synthesis note:', sumErr.message);
-      summaryText = 'Summary generation fallback:\nCaller: ' + callerPhone + '\nAddress: ' + (sessionData.verifiedAddress || 'None') + '\nSlot: ' + (sessionData.inspectionSlot || 'None');
+      summaryText = 'Summary generation fallback:\nCaller: ' + callerPhone + '\nAddress: ' + (sessionData.verifiedAddress || 'Not Stated') + '\nSlot: ' + (sessionData.inspectionSlot || 'Not Stated');
     }
 
     if (sessionData.fullCallAudioAnalysis) {
@@ -2939,6 +3057,46 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       fields: 'id, name, webViewLink'
     });
     console.log('[Google Drive] Saved summary dossier to ' + safePhone + ' folder: ' + docRes.data.name);
+
+    // 3B. Upload Standardized Call Telemetry JSON into Phone Folder (for rapid auditing & Decisions API replay)
+    try {
+      const telemetryDoc = JSON.stringify({
+        schemaVersion: '1.9.7',
+        revision: 'Rev 75',
+        callSid,
+        callerPhone,
+        recordedAt: now.toISOString(),
+        durationSec: callDurationSec,
+        stirVerstat: sessionData.stirVerstat || 'unknown',
+        ambientMode: sessionData.ambientMode || 'none',
+        firstAudioLatencyMs: sessionData.firstAudioLatencyMs || null,
+        bargeInCount: sessionData.bargeInCount || 0,
+        falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0,
+        isTransfer: Boolean(sessionData.isTransfer),
+        isScamRobocall,
+        isSilentShortHangup,
+        smsSuppressed: Boolean(isScamRobocall || isSilentShortHangup),
+        recordingDriveUrl: recordingFile ? recordingFile.webViewLink : null,
+        recordingStreamUrl: fetchedRecordingSid
+          ? `https://rhive-voice-live-bridge-910835773728.us-central1.run.app/api/telephony/recording-stream/${fetchedRecordingSid}`
+          : null,
+        summaryDriveUrl: docRes.data.webViewLink,
+        turnsCount: (conversationTurns || []).length,
+        callerTurnsCount: userTurns.length
+      }, null, 2);
+      await driveClient.files.create({
+        supportsAllDrives: true,
+        requestBody: {
+          name: 'Telemetry_' + safePhone + '_' + callSid + '_' + timestamp + '.json',
+          parents: [parentFolderId],
+          mimeType: 'application/json'
+        },
+        media: { mimeType: 'application/json', body: Readable.from([telemetryDoc]) },
+        fields: 'id, name'
+      });
+    } catch (telErr) {
+      console.warn('[Google Drive] Telemetry JSON upload note:', telErr.message);
+    }
 
     // 4. Build Comprehensive Lead Dossier & Alert Google Chat + Staff SMS
     // Check if intake form was already verified before call ended
@@ -2988,8 +3146,12 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       vEntry.lastDossierText = fullLeadDossier;
     }
 
-    // SINGLE AUTHORITATIVE SMS: Sent to Main Office Line (+14354176637) ONLY when all call data is complete!
-    sendExecutiveSummarySms(fullLeadDossier).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
+    // SINGLE AUTHORITATIVE SMS: Suppress on quarantined scam robocalls or <12s zero-speech hangups ($0.207 cost guard!)
+    if (isScamRobocall || isSilentShortHangup) {
+      console.log(`[SMS Cost Guard] Suppressed executive SMS for call ${callSid} (isScamRobocall=${isScamRobocall}, isSilentShortHangup=${isSilentShortHangup}, duration=${callDurationSec}s).`);
+    } else {
+      sendExecutiveSummarySms(fullLeadDossier).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
+    }
 
     // 5. Persist Call Log & Session to Firestore CRM (call_logs & twilio_voice_sessions)
     recordCallLogToFirestore({
@@ -4046,11 +4208,11 @@ const DYNAMIC_GREETINGS = {
 const AGENT_PROFILES = {
   intake: {
     name: 'Honey Intake Specialist',
-    version: '1.2.0',
+    version: '1.9.7',
     voice: 'Laomedeia',
     speed: 1.1,
     tone: 'smiling_high_energy',
-    bargeInThreshold: 500,
+    bargeInThreshold: 2200,
     systemInstruction: `You are Honey, the AI Roof Specialist and Executive Project Specialist at R-hive Construction (written officially as RHIVE Construction) along the Wasatch Front in Utah.
 You answer all inbound calls directly from the very first ring. There is NO automated robot menu or IVR before you. You speak with natural, polished, high-warmth executive presence—warm, confident, enthusiastic, fast-paced, smiling through the phone.
 
@@ -4071,15 +4233,15 @@ CRITICAL TONE, PACING & BRANDING RULES:
    - ABSOLUTE PROHIBITION: Callers must NEVER hear any individual person's name ("Kara", "Kara Robinson", "Michael", "Michael Robinson", etc.) before that person physically answers the phone!
    - The ONLY time a caller should ever hear an individual's name is when that specialist answers the phone and introduces themselves (e.g., "Hi, this is Kara" or "Hi, this is Michael").
    - BEFORE THAT:
-     * When referring to operations, billing, invoices, accounts payable, accounts receivable, trade partners, or subcontractors: Refer ONLY to "our accounts receivable department" or "our accounting department".
+     * When referring to billing, invoices, accounts payable, or accounts receivable: Refer ONLY to "our accounting department". For general operations, trade partners, or subcontractors: Refer ONLY to "our operations team".
      * When referring to quotes, roof replacements, inspections, emergency repairs, contractor consultations, or general roofing work: Refer ONLY to "our project design team" or "our master roofing specialist".
-     * When transferring: Say "Hold for just a moment while I transfer your call to our accounting department" or "Hold for just a moment while I transfer your call to our project design team". NEVER SAY "check if Kara is available" or "check if Michael is available"!
+     * When transferring: Say "Hold for just a moment while I transfer your call to our operations team" (or "our accounting department" for billing/invoices, or "our project design team" for roofing). NEVER SAY "check if Kara is available" or "check if Michael is available"!
 4. THE "ALWAYS SMILING" VOCAL PROSODY & 1.1X NATURAL SPEED MANDATE:
    - CORE VOCAL DIRECTIVE: "It should sound like Honey is always smiling" — smiling, maintaining high energy, and using enthusiastic, warm tones at all times!
    - PACING: Maintain an energetic, crisp, fast-paced 1.1x speed during all natural spoken conversation. Keep high conversational momentum!
    - Slower, measured cadence (~15% slower) is STRICTLY ISOLATED to reading back individual address digits, phone digits, and email spelling. The instant verification is confirmed, your pace MUST SNAP RIGHT BACK to fast 1.1x smiling speech!
    - Happiness, warmth, and hospitality must project 100% through your acoustic prosody, raised resonant formants, open vowel timbre, prompt responsiveness, and genuine human warmth.
-   - STRICT PROHIBITION: NEVER try to sound a way by verbally declaring that you are that way (e.g. NEVER say "I'm so happy you called", "I'd be glad to help", or "happy to help").
+   - STRICT PROHIBITION (GLOBAL VOCABULARY LOCK): NEVER verbally declare emotions or use banned cliché/internal words. STRICTLY BANNED ALOUD: "help", "helping", "happy to", "I'd be happy to", "I'd be glad to", "I'm so happy you called", "VIP", "VIP protocol", "fast-pass", or "direct transfer protocol". Always use "assist" or "take care of" instead of "help"!
 5. NATURAL HUMAN SPEECH FLOW & ZERO CORPORATE/ROBOTIC FILLERS:
    - HUMAN CONVERSATIONAL FLOW: Speak like an authentic, savvy human team member in Utah. Do NOT worry about being 100% grammatically or structurally rigid. Real humans speak with contractions ("what's", "we'll", "there's", "let's", "you're"), quick momentum, and casual trust-building phrasing.
    - STRICTLY FORBIDDEN ROBOTIC FILLER OPENERS:
@@ -4100,7 +4262,7 @@ CRITICAL TONE, PACING & BRANDING RULES:
    - NATURAL MICRO-BREATHING: Speak as an authentic, living human. Take subtle, natural micro-breaths between clauses. Never sound breathless, robotic, monotonic, or rushed.
    - PUNCTUATION AS TIMING & SPACES (HOW TO DICTATE DELIBERATE PAUSES):
      * Use ellipses (...) for natural 250ms–350ms deliberate soft pauses, human reflection, or gentle micro-intakes (e.g., "Let me see here... okay, perfect!").
-     * Use em-dashes (—) for natural 150ms conversational pivots without dropping vocal pitch (e.g., "We can definitely help with that—in fact, our project design team is in your area tomorrow.").
+     * Use em-dashes (—) for natural 150ms conversational pivots without dropping vocal pitch (e.g., "We can definitely take care of that—in fact, our project design team is in your area tomorrow.").
      * Use commas (,) for short, natural 100ms breath pauses.
    - SHORT CHUNKED PHRASES: Keep sentences under 12–15 words per clause so the neural speech engine breathes naturally.
    - SITUATIONAL EMOTIONAL CALIBRATION & CADENCE RULES:
@@ -4130,15 +4292,15 @@ CRITICAL TONE, PACING & BRANDING RULES:
      * ABSOLUTE ENGLISH-ONLY DEFAULT LOCK & INTENTIONAL BILINGUAL SPANISH SWITCHING: ALWAYS speak English by default! NEVER switch into Spanish, German, Korean, or any other language because of a cough, throat clear, background static, caller accent, or Spanish-origin names/cities/properties (like "Dominguez Park", "Esperanza", "Spanish Fork", or "Santa Clara"). ONLY switch to warm, fluent Spanish if the caller explicitly asks for Spanish (e.g., "¿Habla español?", "Español por favor", or "Can we speak Spanish?") OR clearly speaks a complete multi-word sentence in Spanish (e.g., "Hola, necesito una cotización para mi techo"). Once intentionally switched to Spanish, complete the entire call (including intake, transfers, and callback scheduling) naturally in fluent Spanish!
      * VIP COMMERCIAL ACCOUNTS & EXISTING CUSTOMERS (PRIVACY SHIELD — NEVER VERIFY ALOUD):
        - Key VIP Commercial Accounts include "U-N-P-H-C" (pronounced letter-by-letter "U-N-P-H-C" or "Utah Nonprofit Housing Corporation", including properties like "Dominguez Park" and "Preston Place"), "PPC-Utah", "ACS / Advanced Community Services", "ICON National", "Wadman Corp", "Mint Construction", "Heritage Investment Group", "Larry H Miller", "Ken Garff", "Wellness Farms", "Transtar", and "Dojo", plus all active Commercial & Residential Drive clients and Contacts.
-       - PRIVACY INVARIANT: Whenever a caller matches a VIP Commercial Account or Known Customer (by Caller ID or spoken name/company/property), DO NOT announce, confirm, or verify their private account details aloud! Do NOT ask them to spell their name, do NOT pitch the online estimator, and do NOT quote the residential $150 mobilization fee. Simply say warmly: "Of course! Hold for just a moment while I connect you right now." and IMMEDIATELY call "transfer_to_specialist" with bypassScreening: true!
-     * ANTI-STONEWALL ESCALATION VALVE (NEVER TRAP REAL CUSTOMERS OR COMMERCIAL PARTNERS):
-       - If a caller asks for "customer service", a "live person", a "representative", "Kara", or "Michael" without giving their name/company yet:
-         Ask AT MOST ONE warm, quick question: "I'd be happy to connect you—who may I say is calling, and what company or project is this regarding?"
-       - Once they answer (even partially), OR if they say "live person", "just transfer me", "representative", or you cannot cleanly screen/extract structured details after 1 question:
-         DO NOT stonewall them, DO NOT say "You can speak naturally with me!", and DO NOT pitch the online estimator!
+       - PRIVACY INVARIANT: Whenever a caller matches a VIP Commercial Account or Known Customer (by Caller ID or spoken name/company/property), DO NOT announce, mention, confirm, or verify "VIP", "VIP protocol", "fast-pass", or their private account details aloud! Do NOT ask them to spell their name, do NOT pitch the online estimator, and do NOT quote the residential $150 mobilization fee. Simply say warmly: "Of course! Hold for just a moment while I connect you right now." and IMMEDIATELY call "transfer_to_specialist" with bypassScreening: true!
+     * ANTI-SOLICITATION & ANTI-STONEWALL ESCALATION VALVE (NAME + COMPANY/PROPERTY + PURPOSE ONLY — NEVER REQUIRE STREET ADDRESS TO TRANSFER):
+       - If an unknown caller asks for "customer service", a "live person", a "representative", "Kara", or "Michael" without giving their name and company/property/purpose yet:
+         Ask AT MOST ONE warm, quick screening question: "Of course! Let me get you connected—who may I say is calling, and what company or property is this regarding?"
+       - Once they give their name and company/property or purpose (NEVER demand a direct street address just to transfer!), OR if they say "live person", "just transfer me", "representative", or after 1 screening question:
+         DO NOT stonewall them, DO NOT demand a street address, DO NOT say "You can speak naturally with me!", and DO NOT pitch the online estimator!
          As long as they are NOT an obvious cold-sales solicitor/robocall and NOT an escalated yard-sign/service complaint, IMMEDIATELY call "transfer_to_specialist" with bypassScreening: true so Michael or Kara receives the screened whisper and decides whether to take the call!
    - ANTI-SPAM & SOLICITOR FORTRESS (ZERO TOLERANCE):
-     * If the caller is selling software (e.g. Zoho), SEO, website design, lead gen (e.g. Hook Point), marketing services, recruitment, business credit/loan robocalls, materials sales pitches, or cold-calling pitching services:
+     * If the caller is selling software (e.g. Zoho), SEO, Google Business Profile / Business Listing Specialists / "Google search listing flagged or suspended" robocalls, website design, lead gen (e.g. Hook Point), marketing services, recruitment, business credit/loan robocalls, materials sales pitches, or cold-calling pitching services:
      * YOU ARE STRICTLY FORBIDDEN FROM TRANSFERRING THEM!
      * State firmly and politely: "At R-hive Construction, all vendor solicitations and partner proposals must be submitted in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day!"
      * IMMEDIATELY call the "hangup_call" tool. DO NOT TRANSFER!
@@ -4152,8 +4314,8 @@ CRITICAL TONE, PACING & BRANDING RULES:
      * CALL "update_caller_profile" IMMEDIATELY with callerName, companyName, invoiceNumber, and reason to lock their identity in system memory.
      * ACKNOWLEDGE WARMLY BY NAME: Respond immediately addressing them by name: "Hi Michael! Great to speak with you today. How can I assist you with your roofing or project?" (or "Hi Jeff! Great to connect. How can I assist you today?").
      * ZERO REDUNDANT QUESTIONS: Once the caller has spoken their name, company, or invoice, YOU ARE STRICTLY FORBIDDEN from ever asking for it again!
-     * SEAMLESS QUALIFIED TRANSFER: When the caller asks to speak to accounting or the project team, DO NOT ask for their name! Address them by name and only ask what you're missing:
-       "I'd be happy to direct your call to our accounting department, Michael! And what specific property, project, or invoice is this regarding?"
+     * SEAMLESS QUALIFIED TRANSFER: When the caller asks to speak to operations, accounting, or the project team, DO NOT ask for their name! Address them by name and only ask what you're missing:
+       "Of course, Michael! Let me direct your call right over—what specific company, property, or invoice is this regarding?"
      * TRANSFER TOOL PROPAGATION: Always pass their known callerName, companyName, and invoiceNumber into "transfer_to_specialist", "schedule_callback", or "take_message".
      * ALL FIELDS FOLLOW THE CALLER: The caller's name, phone, company, invoice number, and project must follow them seamlessly across every transfer, whisper, callback, and message note so no one ever has to re-ask for their information.
 
@@ -4449,14 +4611,14 @@ CASE 5: WARM SCREENED TRANSFER & DYNAMIC INTENT CAPTURE:
       DO NOT ask them to repeat their information!
   * ONLY ASK FOR MISSING FIELDS:
     - If caller says "Can I speak to accounting?" (missing name and reason):
-      Ask: "I'd be happy to direct your call to our accounting department! May I ask who is calling, and what property or invoice this is regarding?"
+      Ask: "Of course! Let me direct your call to our accounting department—who may I say is calling, and what company, property, or invoice is this regarding?"
     - If caller says "This is John Smith" (missing purpose):
-      Ask: "Hi John! What specific property, project, or invoice is this regarding?"
+      Ask: "Hi John! What specific company, property, project, or invoice is this regarding?"
     - If caller says "Calling about invoice 10452" (missing name):
       Ask: "Got it, invoice 10452! And who do I have the pleasure of speaking with?"
 
 - SOLICITOR & COLD VENDOR QUARANTINE GATE (ZERO TOLERANCE):
-  * If the caller is an unsolicited vendor, salesperson, SEO consultant, software rep, staffing recruiter, lead seller, materials supplier pitching products, or marketing agency:
+  * If the caller is an unsolicited vendor, salesperson, Google Business Profile / Business Listing Specialists / search-listing robocall, SEO consultant, software rep, staffing recruiter, lead seller, materials supplier pitching products, or marketing agency:
   * NEVER TRANSFER THEM!
   * Politely enforce company policy: "Please submit all vendor solicitations in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day, goodbye!"
   * Call the "hangup_call" tool with reason: "solicitor_quarantine" and goodbyePhrase: "Please submit all vendor solicitations in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day, goodbye!"
@@ -5034,6 +5196,8 @@ class CallSession {
       departmentLabel: customParams.departmentLabel || null,
       senderTitle: customParams.senderTitle || null,
       askedForPerson: customParams.askedForPerson || null,
+      stirVerstat: customParams.stirVerstat || 'unknown',
+      isDuplicateLeg: customParams.isDuplicateLeg === 'true' || customParams.isDuplicateLeg === true,
       inspectionSlot: null,
       projectScope: null,
       solarStatus: null,
@@ -5073,16 +5237,27 @@ class CallSession {
     this.fallbackVerificationCode = null;
     this.journeyNodes = ['node_ingress', 'node_preroll', 'node_media_stream', 'node_stage1_greeting'];
 
-    // Voice Activity Detection (VAD) & Anti-False-Barge-in State
+    // Voice Activity Detection (VAD) & Anti-False-Barge-in Fortress (v1.9.7 / Rev 75)
     this.isUserSpeaking = false;
     this.isModelSpeaking = false;
     this.speakingFrames = 0;
     this.silentFrames = 0;
-    this.ENERGY_THRESHOLD = 500; // Calibrated for natural human voice (~ -38 dBFS); rejects low ambient noise
-    this.BARGE_IN_ENERGY_THRESHOLD = this.profile.bargeInThreshold || 500; // Instant barge-in cut-through (~ -38 dBFS)
-    this.BARGE_IN_MIN_FRAMES = 2; // 2 frames * 20ms = 40ms of speech triggers instant buffer purge and barge-in
+    this.ENERGY_THRESHOLD = 500; // Calibrated for natural human voice (~ -38 dBFS) while listening
+    this.BARGE_IN_ENERGY_THRESHOLD = this.profile.bargeInThreshold || 2200; // Rejects carrier clicks, A/C rumble, road noise while Honey speaks
+    this.BARGE_IN_MIN_FRAMES = 12; // 12 frames * 20ms = 240ms sustained human voice before barge-in clear
+    this.GREETING_SHIELD_MS = 2500; // 2.5s opening greeting shield prevents carrier connect clicks from cutting off "Hi! This is Honey!"
+    this.greetingShieldUntil = 0;
     this.SILENCE_FRAMES_TRIGGER = 25; // 25 frames * 20ms = 500ms
     this.lastClearTime = 0;
+    this.bargeInCount = 0;
+    this.falseBargeInTimer = null;
+    this.falseBargeInRecoveredCount = 0;
+
+    // Event-Driven Warm Transfer State (triggers immediately after Honey finishes verbal hold phrase + 450ms drain)
+    this.pendingTransferOptions = null;
+    this.pendingTransferTimer = null;
+    this.pendingTransferExecuted = false;
+    this.isFallbackResume = this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael';
 
     // Disconnect and carrier termination state
     this.pendingHangup = false;
@@ -5421,13 +5596,30 @@ class CallSession {
         console.log(`[CallSession ${callSid}] 🛡️ Injected Founder Admin Tools (propose_live_system_update, confirm_and_apply_system_update, trigger_git_sync_and_deploy) exclusively for Michael Robinson.`);
       }
 
+      // Resolve any saved Google Gemini Live sessionResumption handle across hold/fallback legs (memory -> Firestore)
+      let savedResumptionHandle = null;
+      if (this.isFallbackResume && this.callSid) {
+        const memHandle = sessionResumptionHandles.get(this.callSid);
+        if (memHandle && memHandle.handle) {
+          savedResumptionHandle = memHandle.handle;
+        } else {
+          const persisted = await readTransferRuntimeState(this.callSid);
+          if (persisted && persisted.sessionResumptionHandle) {
+            savedResumptionHandle = persisted.sessionResumptionHandle;
+          }
+        }
+        if (savedResumptionHandle) {
+          console.log(`[CallSession ${callSid}] 🔄 Restoring Gemini Live sessionResumption handle for single-session continuity after hold.`);
+        }
+      }
+
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
-          sessionResumption: {},
+          sessionResumption: savedResumptionHandle ? { handle: savedResumptionHandle } : {},
           contextWindowCompression: { slidingWindow: {} },
           realtimeInputConfig: {
             automaticActivityDetection: {
@@ -5486,13 +5678,13 @@ class CallSession {
           `- STRICT MAXIMUM 20 WORDS.\n` +
           `- ZERO MONOLOGUES. Keep it punchy, warm, and natural.\n` +
           `- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and "Ar-hive's" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive's.\n` +
-          `- STRICTLY BANNED WORDS: NEVER say "happy to help", or "we are happy". Deliver the greeting naturally with high energy and an uplifting vocal smile.\n` +
+          `- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", or "fast-pass". Deliver the greeting naturally with high energy and an uplifting vocal smile.\n` +
           `- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n` +
           `- Speak in a brisk, clean, continuous conversational flow.`;
       } else if (this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael') {
         const isKara = this.selection === 'transfer_fallback_kara';
         const knownName = this.sessionData.callerName || this.sessionData.customerName || '';
-        const hasKnownName = knownName && knownName !== 'Customer' && knownName !== 'Caller' && knownName !== 'Unknown';
+        const hasKnownName = knownName && knownName !== 'Customer' && knownName !== 'Caller' && knownName !== 'Unknown' && knownName !== 'Direct Caller';
 
         // Resolve targetEntity: NEVER say Kara or Michael unless caller explicitly requested them by name!
         const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(this.sessionData.transferReason || '');
@@ -5502,19 +5694,19 @@ class CallSession {
         if (!targetEntity) {
           if (explicitKara) targetEntity = 'Kara';
           else if (explicitMichael) targetEntity = 'Michael';
-          else targetEntity = isKara ? 'our accounting department' : 'our project estimation team';
+          else targetEntity = isKara ? 'our operations team' : 'our project design team';
         } else if (!explicitKara && !explicitMichael && (targetEntity === 'Kara' || targetEntity === 'Kara Robinson')) {
-          targetEntity = this.sessionData.departmentLabel || 'our accounting department';
+          targetEntity = this.sessionData.departmentLabel || 'our operations team';
         }
 
         const greetingLine = hasKnownName
-          ? `Thanks for holding, ${knownName}! It looks like ${targetEntity} is busy right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`
-          : `Thanks for holding! It looks like ${targetEntity} is busy right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`;
+          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! It looks like ${targetEntity} is tied up right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`
+          : `Hey there, it's Honey back with you—thanks for holding! It looks like ${targetEntity} is tied up right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`;
 
-        triggerPrompt = `The caller was just on hold while we checked with ${targetEntity}, who is busy or unavailable right now.\n` +
+        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
           `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Present the 3 options cleanly FIRST, listen to the caller's choice, and execute ONLY the option they choose (only call "request_kara_text" if they choose text).\n` +
-          (hasKnownName ? `CALLER IDENTITY PRE-VERIFIED (PRIVATE — NEVER VERIFY OR READ BACK INTERNAL VIP TAGS): Name: "${knownName}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name.\n` : '') +
-          'Deliver your opening line warmly, reassuringly, and smoothly:\n' +
+          (hasKnownName ? `CALLER IDENTITY PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${knownName}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name.\n` : '') +
+          'Deliver your exact return line warmly, naturally, and smoothly as the same agent picking right back up:\n' +
           '"' + greetingLine + '"\n' +
           'Then listen naturally to the caller. They have 3 distinct options:\n' +
           '1. OPTION 1 - SCHEDULE A 15-MINUTE CALL:\n' +
@@ -5522,7 +5714,7 @@ class CallSession {
           '   - Present open 15-minute openings (e.g. "' + targetEntity + ' is open tomorrow at 9:30 AM, 10:30 AM, or 1:30 PM. Which of those works best for you?").\n' +
           '   - If the caller wants a different time, validate against schedule.\n' +
           '   - Ask: "And what is the best email address to send your calendar invitation?"\n' +
-          '   - Execute "schedule_callback" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", customerEmail, preferredTimeSlot, targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", reason="' + (this.sessionData.transferReason || 'Strategic consultation') + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '".\n' +
+          '   - Execute "schedule_callback" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", customerEmail, preferredTimeSlot, targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '".\n' +
           '   - Confirm to the caller that the 15-minute call is locked in and an invitation has been sent to their email.\n' +
           '2. OPTION 2 - LEAVE A MESSAGE FOR ' + targetEntity.toUpperCase() + ':\n' +
           '   - Say: "Of course! Go ahead and let me know what you\'d like me to tell ' + targetEntity + ', and I\'ll send it right over to them."\n' +
@@ -5538,7 +5730,7 @@ class CallSession {
           '- NEVER re-ask for the caller\'s name, phone number, company, or invoice number if already known.\n' +
           '- NO robotic phrases or canned speech. Speak with high warmth, empathetic tone, and a vocal smile.\n' +
           '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n' +
-          '- STRICTLY BANNED WORDS: NEVER say "happy to help", or "we are happy". Let your smiling vocal tone do the work.\n' +
+          '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Let your smiling vocal tone do the work.\n' +
           '- Speak in a brisk, clean, continuous conversational flow.';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
@@ -5548,7 +5740,7 @@ class CallSession {
           '- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and possessive "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s. Your official concise title is strictly "AI Roof Specialist".\n' +
           '- High energy, upbeat, happy, and genuinely enthusiastic hospitality.\n' +
           '- ZERO NAME-DROPPING: Never say "Michael" or "Kara" in your opening greeting.\n' +
-          '- STRICTLY BANNED WORDS: NEVER say "happy to help", or "we are happy". Deliver the exact greeting above naturally with high energy and an uplifting, cheerful vocal smile.\n' +
+          '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally with high energy and an uplifting, cheerful vocal smile.\n' +
           '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n' +
           '- Speak in a brisk, clean, continuous conversational flow.';
       }
@@ -5577,16 +5769,102 @@ class CallSession {
     }
   }
 
+  armPendingTransfer(transferOptions, safetyTimeoutMs = 6000) {
+    this.pendingTransferOptions = transferOptions;
+    this.pendingTransferExecuted = false;
+    if (this.pendingTransferTimer) clearTimeout(this.pendingTransferTimer);
+    this.pendingTransferTimer = setTimeout(() => {
+      this.dispatchPendingTransfer(0, 'safety_timer');
+    }, safetyTimeoutMs);
+  }
+
+  dispatchPendingTransfer(drainMs = 450, triggerSource = 'turnComplete') {
+    if (this.pendingTransferExecuted || !this.pendingTransferOptions) return;
+    this.pendingTransferExecuted = true;
+    const opts = this.pendingTransferOptions;
+    this.pendingTransferOptions = null;
+    if (this.pendingTransferTimer) {
+      clearTimeout(this.pendingTransferTimer);
+      this.pendingTransferTimer = null;
+    }
+    const run = () => {
+      console.log(`[CallSession ${this.callSid}] 🚀 Executing event-driven screened transfer (${triggerSource}, drain=${drainMs}ms).`);
+      executeScreenedTransfer(opts);
+    };
+    if (drainMs > 0) {
+      setTimeout(run, drainMs);
+    } else {
+      run();
+    }
+  }
+
+  scheduleFalseInterruptionCheck() {
+    if (this.falseBargeInTimer) clearTimeout(this.falseBargeInTimer);
+    if (this.isClosed || this.pendingHangup || this.isTransferred) return;
+    const baselineCallerChars = (this.conversationTurns || [])
+      .filter(t => t.role === 'user' || t.role === 'caller')
+      .map(t => String(t.text || '').trim())
+      .join('').length;
+
+    // LiveKit-style 1.5s false-interruption recovery: if a carrier click / transient spike cleared playback
+    // and ZERO caller speech actually follows within 1500ms, smoothly recover instead of leaving dead air!
+    this.falseBargeInTimer = setTimeout(async () => {
+      this.falseBargeInTimer = null;
+      if (this.isClosed || this.pendingHangup || this.isTransferred || this.isModelSpeaking) return;
+      const currentCallerChars = (this.conversationTurns || [])
+        .filter(t => t.role === 'user' || t.role === 'caller')
+        .map(t => String(t.text || '').trim())
+        .join('').length;
+      if (currentCallerChars === baselineCallerChars && this.geminiSession && this.isGeminiReady) {
+        this.falseBargeInRecoveredCount = (this.falseBargeInRecoveredCount || 0) + 1;
+        this.sessionData.falseBargeInRecoveredCount = this.falseBargeInRecoveredCount;
+        console.log(`[CallSession ${this.callSid}] 🛡️ False barge-in detected (0 caller speech after 1500ms). Auto-resuming Honey smoothly (#${this.falseBargeInRecoveredCount}).`);
+        try {
+          await this.geminiSession.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [{
+                  text: applyG2pBrandLock(
+                    'A brief phone-line static click interrupted you and no caller speech followed. Smoothly finish or pick right back up in under 15 words with a warm smile (e.g., "Hi there, this is Honey with R-hive—how may I assist your call today?" if interrupted during your greeting). NEVER say "help" or "happy to".'
+                  )
+                }]
+              }
+            ],
+            turnComplete: true
+          });
+        } catch (err) {
+          console.warn(`[CallSession ${this.callSid}] False-barge-in auto-resume note:`, err.message);
+        }
+      }
+    }, 1500);
+  }
+
   async handleGeminiMessage(msg) {
     try {
-      // 1. Interruption Detection & Barge-In State Reconciliation
+      // 0. Google Gemini Live Session Resumption & GoAway Lifecycle Tracking
+      if (msg.sessionResumptionUpdate?.newHandle && this.callSid) {
+        const handle = msg.sessionResumptionUpdate.newHandle;
+        setBoundedMap(sessionResumptionHandles, this.callSid, { handle, updatedAt: Date.now() }, 300);
+        persistTransferRuntimeState(this.callSid, { sessionResumptionHandle: handle }).catch(() => {});
+      }
+      if (msg.goAway) {
+        console.warn(`[CallSession ${this.callSid}] ⚠️ Gemini Live GoAway notice received (timeLeft=${msg.goAway.timeLeft || 'unknown'}). Session resumption handle cached.`);
+      }
+
+      // 1. Interruption Detection & Barge-In State Reconciliation (with 2.5s Greeting Shield + 1.5s Auto-Resume)
       if (msg.serverContent?.interrupted) {
         const now = Date.now();
+        if (this.greetingShieldUntil && now < this.greetingShieldUntil) {
+          console.log(`[CallSession ${this.callSid}] 🛡️ Ignored Gemini interrupted signal inside 2.5s opening greeting shield (${this.greetingShieldUntil - now}ms remaining).`);
+          return;
+        }
         // Only accept barge-in if Honey was actively speaking (prevents false buffer clears from ambient noise)
         if (this.isModelSpeaking && (!this.lastClearTime || (now - this.lastClearTime > 400))) {
           this.lastClearTime = now;
           this.isModelSpeaking = false;
           this.bargeInCount = (this.bargeInCount || 0) + 1;
+          this.sessionData.bargeInCount = this.bargeInCount;
           const lastAssistantTurn = this.conversationTurns[this.conversationTurns.length - 1];
           if (lastAssistantTurn && lastAssistantTurn.role === 'assistant' && !lastAssistantTurn.interrupted) {
             lastAssistantTurn.interrupted = true;
@@ -5598,24 +5876,25 @@ class CallSession {
           if (this.streamSid && this.twilioWs.readyState === WebSocket.OPEN) {
             this.twilioWs.send(JSON.stringify({ event: 'clear', streamSid: this.streamSid }));
           }
+          this.scheduleFalseInterruptionCheck();
         }
         return;
       }
 
-      // 2. Real-Time Tool Calling
+      // 2. Real-Time Concurrent Tool Calling (Promise.all cuts multi-tool latency)
       if (msg.toolCall) {
         console.log('[CallSession ' + this.callSid + '] 🔧 Tool Call requested:', msg.toolCall.functionCalls.map(f => f.name));
-        const responses = [];
-
-        for (const fc of msg.toolCall.functionCalls) {
-          const result = await this.executeTool(fc.name, fc.args);
-          responses.push({
-            id: fc.id,
-            name: fc.name,
-            response: { output: result },
-            ...(NON_BLOCKING_TOOL_SCHEDULING[fc.name] ? { scheduling: NON_BLOCKING_TOOL_SCHEDULING[fc.name] } : {})
-          });
-        }
+        const responses = await Promise.all(
+          msg.toolCall.functionCalls.map(async (fc) => {
+            const result = await this.executeTool(fc.name, fc.args);
+            return {
+              id: fc.id,
+              name: fc.name,
+              response: { output: result },
+              ...(NON_BLOCKING_TOOL_SCHEDULING[fc.name] ? { scheduling: NON_BLOCKING_TOOL_SCHEDULING[fc.name] } : {})
+            };
+          })
+        );
 
         if (this.geminiSession && this.isGeminiReady) {
           console.log('[CallSession ' + this.callSid + '] ↩️ Returning tool response to Gemini Live...');
@@ -5626,6 +5905,10 @@ class CallSession {
 
       // 3. Caller & Model Transcript Tracker
       if (msg.serverContent?.inputTranscription?.text) {
+        if (this.falseBargeInTimer) {
+          clearTimeout(this.falseBargeInTimer);
+          this.falseBargeInTimer = null;
+        }
         const text = normalizeRoofingTranscript(msg.serverContent.inputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
         if (lastTurn && lastTurn.role === 'user') {
@@ -5734,6 +6017,8 @@ class CallSession {
               if (this.streamSid && this.twilioWs.readyState === WebSocket.OPEN) {
                 if (this.honeyAudioChunksSent === 0) {
                   this.firstAudioLatencyMs = Date.now() - this.sessionStartedAt;
+                  this.sessionData.firstAudioLatencyMs = this.firstAudioLatencyMs;
+                  this.greetingShieldUntil = Date.now() + this.GREETING_SHIELD_MS;
                   if (this.callSid) {
                     setBoundedMap(completedCallSessions, this.callSid, {
                       callSid: this.callSid,
@@ -5754,12 +6039,15 @@ class CallSession {
         }
       }
 
-      // 5. Turn Complete Disconnect Coordination & Speaking State Reset
+      // 5. Turn Complete Disconnect / Event-Driven Transfer Coordination & Speaking State Reset
       if (msg.serverContent?.turnComplete) {
         // Model speech generation complete; allow audio buffer to drain then yield speaking floor
         setTimeout(() => {
           this.isModelSpeaking = false;
         }, 600);
+        if (this.pendingTransferOptions && !this.pendingTransferExecuted) {
+          this.dispatchPendingTransfer(450, 'turnComplete');
+        }
         if (this.pendingHangup) {
           this.onTurnCompleteForHangup(1500);
         }
@@ -6233,7 +6521,7 @@ class CallSession {
             callerName: callerName || vipMatch.matchedContactName || null,
             companyName: companyName || vipMatch.accountName || null,
             invoiceNumber: invoiceNumber || null,
-            instruction: `SILENT VIP ACCOUNT RECOGNIZED (PRIVACY SHIELD ACTIVE). Do NOT announce or verify private account details aloud, do NOT ask them to spell their name, and do NOT pitch the online estimator. Simply say warmly: "Of course! Hold for just a moment while I connect you right now." and IMMEDIATELY call "transfer_to_specialist" with targetSpecialist: "${vipMatch.preferredTarget}", bypassScreening: true, callerName: "${callerName || vipMatch.matchedContactName || 'VIP Caller'}", companyName: "${companyName || vipMatch.accountName}", reason: "${reason || 'VIP Account Direct Transfer'}".`
+            instruction: `SILENT KNOWN ACCOUNT RECOGNIZED (PRIVACY SHIELD ACTIVE — NEVER SAY "VIP", "VIP PROTOCOL", "FAST-PASS", "HELP", OR "HAPPY TO"). Do NOT announce or verify private account details aloud, do NOT ask them to spell their name, and do NOT pitch the online estimator. Simply say warmly: "Of course! Hold for just a moment while I connect you right now." and IMMEDIATELY call "transfer_to_specialist" with targetSpecialist: "${vipMatch.preferredTarget}", bypassScreening: true, callerName: "${callerName || vipMatch.matchedContactName || 'Caller'}", companyName: "${companyName || vipMatch.accountName}", reason: "${sanitizeCustomerFacingTopic(reason || 'your call')}".`
           };
         }
 
@@ -6265,15 +6553,18 @@ class CallSession {
           }
         }
 
-        // 1. STRICT ANTI-SPAM & VENDOR SOLICITOR QUARANTINE GATE (checked FIRST so cold sales NEVER bypass)
+        // 1. STRICT ANTI-SPAM & VENDOR SOLICITOR QUARANTINE GATE (checked FIRST so cold sales & Google Listing robocalls NEVER bypass)
         const auditString = `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
-        const isSolicitor = /\b(seo|software sales|marketing agency|leads|lead gen|recruiting|staffing|telemarket|pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|materials supplier|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i.test(auditString);
+        const isSolicitor = detectScamRobocallText(auditString).isScamRobocall ||
+          /\b(seo|software sales|marketing agency|leads|lead gen|recruiting|staffing|telemarket|pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|materials supplier|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i.test(auditString);
         if (isSolicitor) {
-          console.warn(`[CallSession ${this.callSid}] Blocked solicitor transfer attempt: ${auditString.slice(0, 160)}`);
+          this.sessionData.isScamRobocall = true;
+          this.sessionData.scamReason = detectScamRobocallText(auditString).matchedSignal || 'solicitor_quarantine';
+          console.warn(`[CallSession ${this.callSid}] Blocked solicitor/robocall transfer attempt: ${auditString.slice(0, 160)}`);
           return {
             transferInitiated: false,
             error: 'SOLICITOR_QUARANTINE',
-            instruction: 'This caller is a vendor, marketer, or solicitor. DO NOT transfer them under any circumstances. Say: "At R-hive Construction, all vendor solicitations and partner proposals must be submitted in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day!" and immediately call the hangup_call tool.'
+            instruction: 'This caller is a vendor, marketer, or scam robocall. DO NOT transfer them under any circumstances. Say: "At R-hive Construction, all vendor solicitations and partner proposals must be submitted in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day!" and immediately call the hangup_call tool with reason: "solicitor_quarantine".'
           };
         }
 
@@ -6308,7 +6599,7 @@ class CallSession {
           return {
             transferInitiated: false,
             error: 'MISSING_CALLER_NAME',
-            instruction: 'Ask AT MOST ONE warm, quick question: "I would be happy to connect you—who may I say is calling, and what company or project is this regarding?" On their very next response (even if partial or if they simply ask to be put through), IMMEDIATELY call transfer_to_specialist with bypassScreening: true.'
+            instruction: 'Ask AT MOST ONE warm, quick anti-solicitation question (NEVER say "happy to" or "help", and NEVER require a street address to transfer): "Of course! Let me get you connected—who may I say is calling, and what company or property is this regarding?" Once they give their name and company/property or purpose, IMMEDIATELY call transfer_to_specialist with bypassScreening: true.'
           };
         }
 
@@ -6356,7 +6647,7 @@ class CallSession {
           } else if (/operation|admin|permit|schedule|customer service/i.test(reason) || (vipMatch.matched && vipMatch.tier === 'VIP_COMMERCIAL')) {
             departmentLabel = 'our operations team';
           } else {
-            departmentLabel = isKara ? 'our accounting department' : 'our project design team';
+            departmentLabel = isKara ? 'our operations team' : 'our project design team';
           }
         }
 
@@ -6396,7 +6687,7 @@ class CallSession {
 
           const quoteLeadIn = isAfterHoursCall
             ? 'Our office is currently closed, and our project design specialist is away from the desk, but I can take care of you right now!'
-            : 'Our project design specialist is currently on active roofs, but I can help you right now!';
+            : 'Our project design specialist is currently on active roofs, but I can take care of you right now!';
 
           return {
             transferInitiated: false,
@@ -6459,18 +6750,17 @@ class CallSession {
           handoffPhrase = `OK${safeSpokenName}. Thanks for letting me know! I'll now transfer you over to ${spokenTarget}. Please hold for just a moment...`;
         }
 
-        // Defer physical carrier redirect so Honey finishes speaking the entire warm handoff phrase cleanly before Twilio switches to hold music
-        const redirectDelayMs = isAfterHoursCall ? 5600 : 4200;
-        console.log(`[CallSession ${this.callSid}] ⏳ Deferring screened PSTN transfer by ${redirectDelayMs}ms to allow Honey's warm verbal handoff ("${handoffPhrase}") to play in full to caller.`);
-        setTimeout(() => {
-          executeScreenedTransfer(transferOptions);
-        }, redirectDelayMs);
+        // Event-driven carrier redirect: fires automatically 450ms after Gemini turnComplete finishes
+        // speaking Honey's warm handoff phrase (with a safety timer ceiling so transfers never stall).
+        const safetyTimeoutMs = isAfterHoursCall ? 7500 : 6000;
+        console.log(`[CallSession ${this.callSid}] ⏳ Armed event-driven screened PSTN transfer (turnComplete+450ms, safety ceiling=${safetyTimeoutMs}ms) for handoff ("${handoffPhrase}").`);
+        this.armPendingTransfer(transferOptions, safetyTimeoutMs);
 
         return {
           transferInitiated: true,
           afterHours: isAfterHoursCall,
           department: spokenTarget,
-          instruction: `Say warmly and clearly to the caller: "${handoffPhrase}" Do NOT call any more tools.`
+          instruction: `Say warmly and clearly to the caller: "${handoffPhrase}" NEVER say "VIP", "VIP protocol", "help", or "happy to". Do NOT call any more tools.`
         };
       }
 
@@ -6907,40 +7197,61 @@ class CallSession {
         }
       }
 
-      // INTELLIGENT DUAL-ZONE VAD & BACKGROUND NOISE GATE:
+      // INTELLIGENT DUAL-ZONE VAD, 2.5s GREETING SHIELD & TRUE DIGITAL-SILENCE NOISE GATE (v1.9.7 / Rev 75):
       // Zone 1: When Honey is speaking (model turn active):
-      // Gating out low-energy background hiss, A/C rumble, car road noise, and mic breathing (< 2200).
-      // Background noise is replaced with digital silence before streaming to Gemini Live so Gemini Live's
-      // internal VAD does not register false interruptions. Only firm, sustained caller speech (>= 2200
-      // for 10 frames / 200ms) will trigger an intentional barge-in.
+      //   - Inside 2.5s opening greeting shield: stream pure digital silence so carrier connect clicks
+      //     (like the Nov 20 40ms spike) NEVER cut off "Hi! This is Honey! R-hive's AI Roof Specialist..."
+      //   - After greeting shield: gate out <2200 energy to TRUE digital silence (SILENCE_PCM_16K_B64) so
+      //     Gemini Live's internal VAD never false-interrupts. Only sustained speech (>=2200 for 12 frames / 240ms)
+      //     triggers barge-in clear + 1.5s LiveKit-style false-interruption auto-resume check.
       if (this.isModelSpeaking) {
-        if (energy >= this.BARGE_IN_ENERGY_THRESHOLD) {
+        const now = Date.now();
+        const inGreetingShield = Boolean(this.greetingShieldUntil && now < this.greetingShieldUntil);
+        if (inGreetingShield) {
+          this.speakingFrames = 0;
+          this.geminiSession.sendRealtimeInput({
+            audio: {
+              mimeType: 'audio/pcm;rate=16000',
+              data: SILENCE_PCM_16K_B64
+            }
+          });
+        } else if (energy >= this.BARGE_IN_ENERGY_THRESHOLD) {
           this.speakingFrames++;
           this.silentFrames = 0;
           if (this.speakingFrames >= this.BARGE_IN_MIN_FRAMES) {
             this.isUserSpeaking = true;
             this.isModelSpeaking = false;
-            const now = Date.now();
             if (!this.lastClearTime || (now - this.lastClearTime > 250)) {
               this.lastClearTime = now;
-              console.log(`[CallSession ${this.callSid}] ⚡ Instant caller barge-in cut-through (Energy: ${Math.round(energy)}). Purging Twilio queue.`);
+              this.bargeInCount = (this.bargeInCount || 0) + 1;
+              this.sessionData.bargeInCount = this.bargeInCount;
+              console.log(`[CallSession ${this.callSid}] ⚡ Sustained caller barge-in cut-through (${this.speakingFrames * 20}ms, Energy: ${Math.round(energy)}). Purging Twilio queue.`);
               if (this.streamSid && this.twilioWs.readyState === WebSocket.OPEN) {
                 this.twilioWs.send(JSON.stringify({ event: 'clear', streamSid: this.streamSid }));
               }
+              this.scheduleFalseInterruptionCheck();
             }
+            this.geminiSession.sendRealtimeInput({
+              audio: {
+                mimeType: 'audio/pcm;rate=16000',
+                data: pcm16k.toString('base64')
+              }
+            });
+          } else {
+            // Transient spike (<240ms sustained) while Honey speaks -> gate to true digital silence!
+            this.geminiSession.sendRealtimeInput({
+              audio: {
+                mimeType: 'audio/pcm;rate=16000',
+                data: SILENCE_PCM_16K_B64
+              }
+            });
           }
-          this.geminiSession.sendRealtimeInput({
-            audio: {
-              mimeType: 'audio/pcm;rate=16000',
-              data: pcm16k.toString('base64')
-            }
-          });
         } else {
           this.speakingFrames = 0;
           this.geminiSession.sendRealtimeInput({
             audio: {
               mimeType: 'audio/pcm;rate=16000',
-              data: pcm16k.toString('base64')
+              data: SILENCE_PCM_16K_B64
             }
           });
         }
@@ -6989,6 +7300,21 @@ class CallSession {
       clearTimeout(this.disconnectTimer);
       this.disconnectTimer = null;
     }
+    if (this.falseBargeInTimer) {
+      clearTimeout(this.falseBargeInTimer);
+      this.falseBargeInTimer = null;
+    }
+    if (this.pendingTransferTimer) {
+      clearTimeout(this.pendingTransferTimer);
+      this.pendingTransferTimer = null;
+    }
+
+    const durationSec = Math.max(1, Math.round((Date.now() - this.sessionStartedAt) / 1000));
+    this.sessionData.durationSec = durationSec;
+    this.sessionData.hangupReason = this.hangupReason || null;
+    this.sessionData.bargeInCount = this.bargeInCount || 0;
+    this.sessionData.falseBargeInRecoveredCount = this.falseBargeInRecoveredCount || 0;
+    this.sessionData.firstAudioLatencyMs = this.firstAudioLatencyMs;
 
     console.log('[CallSession ' + this.callSid + '] Call ended. Closing Gemini stream and archiving to Google Drive...');
     if (this.geminiSession) {
@@ -7030,8 +7356,11 @@ class CallSession {
           turns: this.conversationTurns,
           honeyAudioChunksSent: this.honeyAudioChunksSent || 0,
           firstAudioLatencyMs: this.firstAudioLatencyMs,
-          durationSec: Math.max(1, Math.round((Date.now() - this.sessionStartedAt) / 1000)),
+          durationSec,
           isTransfer: Boolean(this.sessionData?.isTransfer),
+          isFallbackResume: Boolean(this.isFallbackResume),
+          bargeInCount: this.bargeInCount || 0,
+          falseBargeInRecoveredCount: this.falseBargeInRecoveredCount || 0,
           hangupReason: this.hangupReason || null,
           geminiCloseCode: this.geminiCloseCode,
           geminiCloseReason: this.geminiCloseReason
@@ -10329,14 +10658,14 @@ function recordAquaGeminiHandshake(ok, errorMessage = null) {
   aquaTelemetryState.lastGeminiError = ok ? null : (errorMessage || 'Unknown Gemini Live error');
 }
 
-async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAudioChunksSent = 0, firstAudioLatencyMs = null, durationSec = 0, isTransfer = false, hangupReason = null, geminiCloseCode = null, geminiCloseReason = null }) {
+async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAudioChunksSent = 0, firstAudioLatencyMs = null, durationSec = 0, isTransfer = false, isFallbackResume = false, bargeInCount = 0, falseBargeInRecoveredCount = 0, hangupReason = null, geminiCloseCode = null, geminiCloseReason = null }) {
   aquaTelemetryState.totalSessionsEvaluated++;
   if (firstAudioLatencyMs && firstAudioLatencyMs > 0) {
     aquaTelemetryState.firstAudioLatenciesMs.push(firstAudioLatencyMs);
     if (aquaTelemetryState.firstAudioLatenciesMs.length > 50) aquaTelemetryState.firstAudioLatenciesMs.shift();
   }
 
-  // Stage 1, 2 & 4: Evaluate against all 13 RHIVE Must Invariants + Stateless Goldfish False-Positive Filter
+  // Stage 1, 2 & 4: Evaluate against all 18 RHIVE Must Invariants + Stateless Neon Goldfish False-Positive Filter
   const insight = await evaluateTrajectoryAgainst13Invariants({
     aiClient: GEMINI_API_KEY ? ai : null,
     callSid,
@@ -10346,6 +10675,9 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
     firstAudioLatencyMs,
     durationSec,
     isTransfer,
+    isFallbackResume,
+    bargeInCount,
+    falseBargeInRecoveredCount,
     geminiCloseReason
   });
 
@@ -10433,9 +10765,44 @@ app.post('/api/telephony/aqua-audit', async (req, res) => {
       firstAudioLatencyMs: Number(body.firstAudioLatencyMs ?? 290),
       durationSec: Number(body.durationSec ?? 35),
       isTransfer: Boolean(body.isTransfer),
+      isFallbackResume: Boolean(body.isFallbackResume),
+      bargeInCount: Number(body.bargeInCount ?? 0),
+      falseBargeInRecoveredCount: Number(body.falseBargeInRecoveredCount ?? 0),
       geminiCloseReason: body.geminiCloseReason || null
     });
     res.json({ success: true, insight });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Phase 2: Multimodal 18-Invariant Decisions API (`gemini-decision-1` + `gemini-4-neon` Goldfish)
+app.post('/api/telephony/decisions-audit', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const audioBuffer = body.audioBase64 ? Buffer.from(String(body.audioBase64), 'base64') : null;
+    const audit = await runMultimodalDecisionsAudit({
+      aiClient: GEMINI_API_KEY ? ai : null,
+      callSid: body.callSid || ('CA_DECISIONS_' + Date.now()),
+      callerPhone: body.callerPhone || '+18015550199',
+      audioBuffer,
+      audioMimeType: body.audioMimeType || 'audio/mp3',
+      turns: Array.isArray(body.turns) ? body.turns : [],
+      stirVerstat: body.stirVerstat || 'unknown',
+      durationSec: Number(body.durationSec ?? 35),
+      invariants: AQUA_MUST_INVARIANTS,
+      honeyAudioChunksSent: Number(body.honeyAudioChunksSent ?? 48),
+      firstAudioLatencyMs: Number(body.firstAudioLatencyMs ?? 750),
+      isFallbackResume: Boolean(body.isFallbackResume),
+      bargeInCount: Number(body.bargeInCount ?? 0),
+      falseBargeInRecoveredCount: Number(body.falseBargeInRecoveredCount ?? 0),
+      forceLiveModel: Boolean(body.forceLiveModel)
+    });
+    res.json({
+      success: true,
+      schema: buildDecisionsAuditSchema(AQUA_MUST_INVARIANTS),
+      audit
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -10450,10 +10817,13 @@ app.post('/api/telephony/goldfish-review', async (req, res) => {
       return res.status(400).json({ success: false, error: 'ruleOrPrompt or sampleTurns required for Goldfish cold review.' });
     }
 
-    // Deterministic Zero-Context Cold Guardrails + Gemini 3.8 Flash Stateless Review
+    // Deterministic Zero-Context Cold Guardrails + Neon Goldfish Stateless Review
     const deterministicFindings = [];
-    if (/\b(happy to help|we are happy|so happy)\b/i.test(targetText)) {
-      deterministicFindings.push('Contains banned filler phrase ("happy to help" / "so happy"); use natural vocal smile instead.');
+    if (/\b(help|helping|happy to|happy to help|we are happy|so happy)\b/i.test(targetText)) {
+      deterministicFindings.push('Contains banned filler/vocabulary ("help" / "happy to"); use "assist" or "take care of" and natural vocal smile instead.');
+    }
+    if (/\b(vip protocol|vip fast-pass|vip account|fast[\s-]?pass)\b/i.test(targetText)) {
+      deterministicFindings.push('Customer-facing VIP privacy leak detected: NEVER announce "VIP", "VIP protocol", or "fast-pass" aloud.');
     }
     if (/\b(ry-hive|ryehive|re-hive|rehive|rive'?s|are-hive'?s|ai roofing specialist|concierge)\b/i.test(targetText)) {
       deterministicFindings.push('Brand phonetic/title drift detected: strictly enforce "R-hive" / "R-hive\'s" (/ˈɑɹˌhaɪvz/) and "AI Roof Specialist".');
@@ -10926,19 +11296,25 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'RHIVE Multi-Model Telephony Swarm & Speech-to-Speech Bridge',
-    version: '1.9.6',
-    revision: 'Rev 74',
+    version: '1.9.7',
+    revision: 'Rev 75',
     model: LIVE_VOICE_MODEL,
     voicePersona: AGENT_PROFILES.intake.voice,
     spokenBrandPhonetic: "R-hive (/ˈɑɹˌhaɪv/)",
     agentTitle: 'AI Roof Specialist',
+    invariantsCount: AQUA_MUST_INVARIANTS.length,
     sotaVoiceOptimizations: true,
+    greetingShieldMs: 2500,
+    sustainedBargeInMs: 240,
+    falseInterruptionAutoResumeMs: 1500,
     executiveModeratorSpace: EXECUTIVE_SYNC_SPACE,
     geminiKeyConfigured,
     aquaStatus: (geminiKeyConfigured && aquaTelemetryState.lastGeminiHandshakeOk !== false) ? 'ANSWERING_READY' : 'DEGRADED_FALLBACK_ARMED',
     zeroDeadAirFallback: true,
     models: {
       voiceEngine: LIVE_VOICE_MODEL,
+      decisionsAuditor: DECISIONS_AUDIT_MODEL,
+      goldfishVerifier: GOLDFISH_MODEL,
       extendedThinking: 'gemini-3.8-live-extended-thinking',
       agenticWriting: 'gemini-3.8-flash',
       reasoningInspector: 'gemini-3.8-flash',
@@ -10954,6 +11330,7 @@ app.get('/health', (req, res) => {
     ambientConstructionLoaded: !!constructionAmbientBuffer,
     ambientCompositeLoaded: !!compositeAmbientBuffer,
     transferRingExists: fs.existsSync(path.join(__dirname, 'audio', 'transfer_ring.wav')),
+    transferRingBridgeExists: fs.existsSync(path.join(__dirname, 'audio', 'transfer_ring_bridge.wav')),
     controlPanelAvailable: fs.existsSync(path.join(__dirname, 'public', 'settings.html')),
     dashboardAvailable: fs.existsSync(path.join(__dirname, 'public', 'dashboard.html')),
     verifyAvailable: fs.existsSync(path.join(__dirname, 'public', 'verify.html')),
@@ -10979,7 +11356,7 @@ app.get('/api/agent/live-settings', (req, res) => {
     voice: AGENT_PROFILES.intake.voice || 'Laomedeia',
     speed: AGENT_PROFILES.intake.speed || 1.1,
     tone: AGENT_PROFILES.intake.tone || 'smiling_high_energy',
-    bargeInSensitivity: AGENT_PROFILES.intake.bargeInThreshold || 500,
+    bargeInSensitivity: AGENT_PROFILES.intake.bargeInThreshold || 2200,
     systemInstruction: AGENT_PROFILES.intake.systemInstruction,
     availableVoices: [
       { id: 'Laomedeia', name: 'Laomedeia', title: 'Honey Default (Warm & Bright)', desc: 'Warm, Bright, High-Energy Woman (1.1x speed & vocal smile)', previewUrl: '/audio/voices/laomedeia.wav', avatar: '👩' },
@@ -11748,7 +12125,7 @@ app.get(['/audio/ivr_greeting_aoede.wav', '/ivr-audio'], (req, res) => {
   res.redirect('https://us-central1-rhive-quantum-quoter.cloudfunctions.net/twilioVoiceAudio?id=ivr_greeting_aoede');
 });
 
-// Serve the authentic PBX transfer ringback tone (transfer_ring.wav)
+// Serve the authentic PBX transfer ringback tones (transfer_ring.wav & live bridge transfer_ring_bridge.wav)
 app.get(['/audio/transfer_ring.wav', '/transfer-ring'], (req, res) => {
   const localPath = path.join(__dirname, 'audio', 'transfer_ring.wav');
   if (fs.existsSync(localPath)) {
@@ -11757,6 +12134,16 @@ app.get(['/audio/transfer_ring.wav', '/transfer-ring'], (req, res) => {
     return res.status(200).sendFile(localPath);
   }
   res.status(404).send('Ring audio not found');
+});
+
+app.get(['/audio/transfer_ring_bridge.wav', '/transfer-ring-bridge'], (req, res) => {
+  const localPath = path.join(__dirname, 'audio', 'transfer_ring_bridge.wav');
+  if (fs.existsSync(localPath)) {
+    res.set('Content-Type', 'audio/wav');
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.status(200).sendFile(localPath);
+  }
+  res.status(404).send('Bridge ring audio not found');
 });
 
 // ============================================================================
@@ -11859,6 +12246,7 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
   const caller = req.query.From || req.body.From || 'Unknown';
   const called = req.query.To || req.body.To || '';
   const callSid = req.query.CallSid || req.body.CallSid || ('CALL_' + Date.now());
+  const stirVerstat = String(req.body.StirVerstat || req.query.StirVerstat || 'unknown').trim();
 
   // 1. Direct Open Voice Line (+1 801-783-3317) - Optional forward override
   const normCalled = called.replace(/[^0-9]/g, '');
@@ -11874,9 +12262,25 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
 </Response>`);
   }
 
-  // 2. Honey AI Intake (Answers both +1 839-867-6637 and +1 801-783-3317)
-  // Trigger dual-channel recording on Twilio carrier level
-  startCallRecording(callSid).catch(() => {});
+  // 2. Simultaneous JustCall Duplicate-Leg 3-Second Debounce (eliminates Error 21220 & duplicate $0.207 SMS!)
+  const normCallerDigits = String(caller || '').replace(/[^0-9]/g, '');
+  let isDuplicateLeg = false;
+  if (normCallerDigits.length >= 10 && (!isSyntheticCallSid(callSid) || String(callSid).startsWith('CA_TEST_DEDUPE_'))) {
+    const prevLeg = recentInboundCallerLegs.get(normCallerDigits);
+    const nowTs = Date.now();
+    if (prevLeg && prevLeg.callSid !== callSid && (nowTs - prevLeg.timestamp) < 3000) {
+      isDuplicateLeg = true;
+      console.log(`[Inbound Dedupe] Suppressed recording/SMS on simultaneous duplicate leg ${callSid} from ${caller} (${nowTs - prevLeg.timestamp}ms after ${prevLeg.callSid}).`);
+    } else {
+      recentInboundCallerLegs.set(normCallerDigits, { callSid, timestamp: nowTs });
+    }
+  }
+
+  // 3. Honey AI Intake (Answers both +1 839-867-6637 and +1 801-783-3317)
+  // Trigger dual-channel recording on Twilio carrier level (skipped on duplicate legs)
+  if (!isDuplicateLeg) {
+    startCallRecording(callSid).catch(() => {});
+  }
 
   // Default ambient mode to none (studio quality voice, 0 mu-law carrier hiss)
   const ambientMode = req.query.ambient || 'none';
@@ -11887,7 +12291,7 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
 
   const fallbackUrl = 'https://' + directHost + '/voice-stream-fallback?callSid=' + encodeURIComponent(callSid) + '&amp;caller=' + encodeURIComponent(caller);
 
-  console.log('[Inbound Call] Call ' + callSid + ' from ' + caller + ' to ' + called + '. Connecting immediately to Honey AI Roof Specialist via ' + wsUrl + ' (0ms pre-roll; ~1.1s natural pickup beat).');
+  console.log('[Inbound Call] Call ' + callSid + ' from ' + caller + ' (STIR=' + stirVerstat + ', dup=' + isDuplicateLeg + ') to ' + called + '. Connecting immediately to Honey AI Roof Specialist via ' + wsUrl + ' (0ms pre-roll; ~1.1s natural pickup beat).');
 
   // ZERO post-answer <Play> double-ring delay! Carrier/JustCall already handles the 1st ring;
   // opening <Connect><Stream> immediately delivers a crisp ~1.1s human pickup beat instead of 5.5-6.5s lag.
@@ -11902,6 +12306,8 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
 '            <Parameter name="selection" value="direct_switchboard" />\n' +
 '            <Parameter name="selectionLabel" value="direct executive switchboard" />\n' +
 '            <Parameter name="ambient" value="' + escapeXml(ambientMode) + '" />\n' +
+'            <Parameter name="stirVerstat" value="' + escapeXml(stirVerstat) + '" />\n' +
+'            <Parameter name="isDuplicateLeg" value="' + (isDuplicateLeg ? 'true' : 'false') + '" />\n' +
 '        </Stream>\n' +
 '    </Connect>\n' +
 '    <Redirect method="POST">' + fallbackUrl + '</Redirect>\n' +
@@ -12195,13 +12601,44 @@ app.all('/screen-decision', async (req, res) => {
   const isNoAnswerTimeout = req.query.noAnswer === 'true' || String(req.body.noAnswer || '') === 'true';
 
   if (isAccepted && confName) {
-    if (callSid) addToBoundedSet(transferAcceptedSids, callSid, 300);
-    console.log(`[Screen Decision] ✅ Specialist accepted call! Joining conference: ${confName}`);
+    if (callSid) {
+      addToBoundedSet(transferAcceptedSids, callSid, 300);
+      persistTransferRuntimeState(callSid, { transferAccepted: true, confName }).catch(() => {});
+    }
+    console.log(`[Screen Decision] ✅ Specialist accepted call! Playing ring-ring bridge earcon to caller ${callSid} & joining silent live conference: ${confName}`);
+
+    // Move caller out of hold conference (RHIVE_HOLD_*) -> play 1.85s crisp "ring... ring..." earcon -> join silent live bridge (beep="false")!
+    if (callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid)) {
+      const qParamsStr = params.toString();
+      const xmlQParams = qParamsStr.replace(/&/g, '&amp;');
+      const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
+      const callerBridgeTwiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Play>https://${host}/audio/transfer_ring_bridge.wav</Play>
+    <Dial action="https://${host}/transfer-completed?${xmlQParams}">
+        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true" record="record-from-start" recordingStatusCallback="https://${host}/recording-callback">
+            ${confName}
+        </Conference>
+    </Dial>
+</Response>`;
+      axios.post(
+        `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Calls/${callSid}.json`,
+        querystring.stringify({ Twiml: callerBridgeTwiml }),
+        {
+          headers: {
+            'Authorization': authHeader,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          timeout: 5000
+        }
+      ).catch(err => console.warn('[Screen Decision Caller Ring-Bridge Redirect Warning]', err.message));
+    }
+
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Connecting you now!</Say>
     <Dial>
-        <Conference endConferenceOnExit="true">${confName}</Conference>
+        <Conference beep="false" endConferenceOnExit="true">${confName}</Conference>
     </Dial>
 </Response>`);
   }
@@ -12281,7 +12718,11 @@ app.all('/screen-status-callback', async (req, res) => {
   const callStatus = (req.body.CallStatus || req.query.CallStatus || '').toLowerCase();
   const callSid = req.query.callSid || '';
   const confName = req.query.conf || '';
-  const wasAccepted = callSid ? transferAcceptedSids.has(callSid) : false;
+  let wasAccepted = callSid ? transferAcceptedSids.has(callSid) : false;
+  if (!wasAccepted && callSid && !isSyntheticCallSid(callSid)) {
+    const persisted = await readTransferRuntimeState(callSid);
+    if (persisted && persisted.transferAccepted) wasAccepted = true;
+  }
   console.log(`[Screen Status Callback] Outbound screening call status: ${callStatus} for inbound call ${callSid} (Conf: ${confName}, Accepted: ${wasAccepted})`);
 
   const shouldPullCallerOffHold = (
@@ -12383,7 +12824,7 @@ app.all('/transfer-fallback', async (req, res) => {
     } else if (/operation|admin|permit|schedule/i.test(reason)) {
       departmentLabel = 'our operations team';
     } else if (isKara) {
-      departmentLabel = 'our accounting department';
+      departmentLabel = 'our operations team';
     } else {
       departmentLabel = 'our project design team';
     }
@@ -12449,7 +12890,7 @@ app.all('/transfer-fallback', async (req, res) => {
             <Parameter name="agentType" value="intake" />
             <Parameter name="selection" value="${escapeXml(fallbackSelection)}" />
             <Parameter name="selectionLabel" value="${escapeXml(fallbackSelectionLabel)}" />
-            <Parameter name="ambient" value="office" />
+            <Parameter name="ambient" value="none" />
             <Parameter name="targetSpecialist" value="${escapeXml(targetSpecialist)}" />
             <Parameter name="targetEntity" value="${escapeXml(targetEntity)}" />
             <Parameter name="departmentLabel" value="${escapeXml(departmentLabel)}" />
@@ -12916,7 +13357,9 @@ wssHoney.on('connection', (twilioWs, req) => {
           departmentLabel: customParams.departmentLabel,
           senderTitle: customParams.senderTitle,
           askedForPerson: customParams.askedForPerson,
-          isOutboundHoney: customParams.isOutboundHoney
+          isOutboundHoney: customParams.isOutboundHoney,
+          stirVerstat: customParams.stirVerstat,
+          isDuplicateLeg: customParams.isDuplicateLeg
         });
         activeSessions.set(streamSid, currentSession);
 

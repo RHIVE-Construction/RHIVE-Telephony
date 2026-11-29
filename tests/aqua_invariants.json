@@ -1,6 +1,6 @@
 {
-  "schemaVersion": "1.9.2",
-  "engine": "RHIVE AQuA + Stateless Elephant-Goldfish Continual Loop",
+  "schemaVersion": "1.9.7",
+  "engine": "RHIVE AQuA + Gemini Decisions API (gemini-decision-1) + Stateless Neon Goldfish (gemini-4-neon)",
   "executiveSyncSpace": "spaces/AAQA_y6BMAI",
   "invariants": [
     {
@@ -93,6 +93,41 @@
       "anchor": "server.js#DYNAMIC_GREETINGS & services/roofingLexicon.js",
       "mustRule": "Honey spoken prompts must render as \"R-hive\" / \"R-hive's\" anchored by IPA (/ˈɑɹˌhaɪv/, /ˈɑɹˌhaɪvz/) + en-US (never pronounced \"rive\", \"ry-hive\", \"re-hive\", or \"archive\"), use official title \"AI Roof Specialist\" (never \"AI Roofing Specialist\" or \"concierge\"), never say \"happy to help\", and never emit raw SSML <break> tags.",
       "failureCluster": "BRAND_PHONETIC_OR_CLICHE_DRIFT"
+    },
+    {
+      "id": "I-14",
+      "name": "2.5s Greeting Shield, 240ms Sustained Barge-In & 1.5s False-Interruption Recovery",
+      "anchor": "server.js#CallSession.handleInboundAudio",
+      "mustRule": "Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), and auto-resume warmly within 1.5s if a transient static spike causes a false barge-in.",
+      "failureCluster": "FALSE_BARGE_IN_OR_GREETING_CUTOFF"
+    },
+    {
+      "id": "I-15",
+      "name": "Live Transfer Ring-Ring Bridge, Zero Conference Beep & Single-Session Continuity",
+      "anchor": "server.js#executeScreenedTransfer, /screen-decision & /transfer-fallback",
+      "mustRule": "On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep=\"false\"); on return from hold, keep ambient=\"none\" and resume as the same Honey (\"Hey [Name], it's Honey back with you—thanks for holding!\") — NEVER re-introduce as a new call.",
+      "failureCluster": "TRANSFER_BRIDGE_OR_FALLBACK_CONTINUITY_DRIFT"
+    },
+    {
+      "id": "I-16",
+      "name": "Global Ban on \"Help\", \"Happy To\", & Zero Customer-Facing VIP Protocol Leaks",
+      "anchor": "server.js#AGENT_PROFILES.intake & sanitizeCustomerFacingTopic",
+      "mustRule": "Honey must NEVER speak \"help\", \"happy to\", \"VIP\", \"VIP protocol\", \"fast-pass\", or \"direct transfer\" aloud or leak VIP metadata into customer SMS/Calendar invites; default general non-VIP Kara transfers to \"our operations team\" (\"accounting\" strictly for billing/invoices).",
+      "failureCluster": "BANNED_VOCAB_OR_VIP_PRIVACY_LEAK"
+    },
+    {
+      "id": "I-17",
+      "name": "Unified Anti-Solicitation Gate (Name + Company/Property) & Scam Robocall Quarantine",
+      "anchor": "server.js#CallSession.executeTool (transfer_to_specialist)",
+      "mustRule": "Legitimate callers clear anti-solicitation with Name + Company/Property + Purpose (NEVER demand a street address to transfer); Google Business Profile, Business Listing Specialists, SEO, lead-gen, and cold-sales robocalls must be immediately quarantined to info@rhiveconstruction.com and terminated.",
+      "failureCluster": "SOLICITOR_OR_ROBOCALL_LEAK"
+    },
+    {
+      "id": "I-18",
+      "name": "Zero-Hallucination Post-Call Dossiers, 3s Duplicate-Leg Dedupe & Multimodal Audio Audit",
+      "anchor": "server.js#/twiml, archiveCallToPhoneFolder & services/decisionsAuditor.js",
+      "mustRule": "Never inject fake roofing defaults (1 Layer / Owens Corning Duration) on empty-transcript calls; capture StirVerstat, dedupe simultaneous JustCall call legs (<3s), run multimodal MP3 audio analysis on >=12s silent-transcript calls, suppress executive SMS on scam robocalls or <12s silent hangups, and archive Telemetry JSON to Drive.",
+      "failureCluster": "DOSSIER_HALLUCINATION_OR_SMS_WASTE"
     }
   ]
 }

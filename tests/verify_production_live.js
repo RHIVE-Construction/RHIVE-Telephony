@@ -26,22 +26,22 @@ async function verifyProduction() {
   console.log(' RHIVE V6.0 LIVE PRODUCTION CLOUD RUN & WSS AUDIO VERIFICATION');
   console.log('==================================================================');
 
-  // 1. Live Cloud Run /health (v1.9.6 / Rev 74)
+  // 1. Live Cloud Run /health (v1.9.7 / Rev 75)
   const health = await axios.get(`https://${CLOUD_RUN_HOST}/health`);
   assert(
-    health.status === 200 && health.data.version === '1.9.6' && health.data.revision === 'Rev 74' && health.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
+    health.status === 200 && health.data.version === '1.9.7' && health.data.revision === 'Rev 75' && health.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
     `Cloud Run /health reports version: ${health.data.version} (${health.data.revision}, Spoken Brand: ${health.data.spokenBrandPhonetic}, Title: ${health.data.agentTitle})`
   );
   assert(
-    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true,
-    `Cloud Run /health confirms geminiKeyConfigured=true & zeroDeadAirFallback=true`
+    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 18 && health.data.models?.decisionsAuditor === 'gemini-decision-1',
+    `Cloud Run /health confirms geminiKeyConfigured=true, zeroDeadAirFallback=true, transfer_ring_bridge.wav, 18 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
   );
 
-  // 2. Live AQuA 13-Invariant Health + 24/7 Moderator + Live Canary
+  // 2. Live AQuA 18-Invariant Health + 24/7 Moderator + Live Canary
   const aquaHealth = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-health`);
   assert(
-    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 13 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
-    `GET /api/telephony/aqua-health verifies 13 Must Invariants & Executive Sync Moderator (${aquaHealth.data.executiveSyncSpace})`
+    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 18 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
+    `GET /api/telephony/aqua-health verifies 18 Must Invariants & Executive Sync Moderator (${aquaHealth.data.executiveSyncSpace})`
   );
 
   const canary = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-canary`, { testMode: true });
@@ -78,15 +78,22 @@ async function verifyProduction() {
     `GET /api/telephony/aqua-clusters returns 6 live semantic clusters & en-US SOTA voice telemetry`
   );
 
-  // 5. Live /twiml Zero-Dead-Air Redirect Check & Multi-Angle JustCall PBX + Interactive Transfer Screening Check
+  // 5. Live /twiml Zero-Dead-Air Redirect + StirVerstat + Ring-Bridge WAV + Multi-Angle Transfer Screening Check
   const twiml = await axios.post(`https://${CLOUD_RUN_HOST}/twiml`, {
     CallSid: 'CA_TEST_PROD_TWIML_CHECK',
     From: '+18019284434',
-    To: '+18398676637'
+    To: '+18398676637',
+    StirVerstat: 'TN-Validation-Passed-A'
   });
   assert(
-    twiml.status === 200 && twiml.data.includes('/voice-stream-fallback') && !twiml.data.includes('<Play>'),
-    `Production POST /twiml opens <Connect><Stream> immediately (0ms post-answer double-ring lag) & arms Zero-Dead-Air /voice-stream-fallback`
+    twiml.status === 200 && twiml.data.includes('/voice-stream-fallback') && !twiml.data.includes('<Play>') && twiml.data.includes('name="stirVerstat" value="TN-Validation-Passed-A"'),
+    `Production POST /twiml opens <Connect><Stream> immediately (0ms lag), propagates StirVerstat & arms Zero-Dead-Air /voice-stream-fallback`
+  );
+
+  const bridgeWav = await axios.get(`https://${CLOUD_RUN_HOST}/audio/transfer_ring_bridge.wav`, { responseType: 'arraybuffer' });
+  assert(
+    bridgeWav.status === 200 && bridgeWav.headers['content-type'] === 'audio/wav' && bridgeWav.data.length >= 29000,
+    `Production GET /audio/transfer_ring_bridge.wav serves crisp 1.85s live bridge ring-ring earcon (${bridgeWav.data.length} bytes)`
   );
 
   const pbxScreen = await axios.post(
@@ -113,19 +120,37 @@ async function verifyProduction() {
     `https://${CLOUD_RUN_HOST}/screen-whisper?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&reason=your+call&vipNote=They+are+a+VIP+commercial+account.&afterHours=true&conf=RHIVE_PROD_TEST&callSid=SIM_PROD_TEST`
   );
   const fallbackClean = await axios.post(
-    `https://${CLOUD_RUN_HOST}/transfer-fallback?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&callerPhone=SIM_PROD_TEST&callSid=SIM_PROD_TEST&reason=VIP+Commercial+Account+UNPHC+direct+call`
+    `https://${CLOUD_RUN_HOST}/transfer-fallback?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&callerPhone=SIM_PROD_TEST&callSid=SIM_PROD_TEST&reason=VIP+Account+Direct+Transfer`
   );
   assert(
     pbxScreen.data.includes('pbxPassed=true') &&
     helloScreen.data.includes('Joe with SRS') &&
-    connectScreen.data.includes('<Conference endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
+    connectScreen.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
     rejectScreen.data.includes('<Hangup/>') &&
     phoneAskScreen.data.includes('U N P H C') &&
     phoneAskScreen.data.includes('8 0 1 9 2 8 4 4 3 4') &&
     whisperAfterHours.data.includes('after-hours call') &&
+    fallbackClean.data.includes('name="ambient" value="none"') &&
+    fallbackClean.data.includes('name="departmentLabel" value="our operations team"') &&
     fallbackClean.data.includes('name="reason" value="your call"') &&
-    !fallbackClean.data.includes('VIP Commercial Account'),
-    `Production 24/7 screening passes all angles (PBX absorb, "Hello?", phone readback, U N P H C TTS, Connect, Reject pull-off-hold, after-hours whisper & sanitized zero-premature-SMS fallback)`
+    !fallbackClean.data.includes('VIP Account Direct Transfer'),
+    `Production 24/7 screening passes all angles (PBX absorb, "Hello?", phone readback, U N P H C TTS, silent beep="false" Connect, Reject pull-off-hold, ambient="none" & operations default fallback)`
+  );
+
+  const decisionsProd = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/decisions-audit`, {
+    callSid: 'CA_TEST_PROD_DECISIONS',
+    callerPhone: '+14352223250',
+    stirVerstat: 'TN-Validation-Failed-C',
+    durationSec: 40,
+    isFallbackResume: true,
+    turns: [
+      { role: 'user', text: 'Your Google Business Profile listing is flagged on Google search.' },
+      { role: 'assistant', text: "Thanks for calling R-hive Construction, I'd be happy to help with our VIP protocol." }
+    ]
+  });
+  assert(
+    decisionsProd.status === 200 && decisionsProd.data.schema?.invariantsCount === 18 && decisionsProd.data.audit?.scamRobocallDetected === true && (decisionsProd.data.audit?.violations?.length || 0) >= 3,
+    `Production POST /api/telephony/decisions-audit evaluates 18 invariants & catches scam robocall + I-15/I-16/I-17 (${decisionsProd.data.audit?.modelUsed})`
   );
 
   // 5B. Live Production Silent VIP Directory (Google Drive Commercial & Residential + UNPHC Fast-Pass + Privacy Shield)

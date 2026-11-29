@@ -124,8 +124,10 @@ async function runTests() {
   try {
     const res = await axios.get(`http://localhost:${TEST_PORT}/health`);
     assert(res.status === 200 && res.data.status === 'ok', 'GET /health returns 200 OK');
-    assert(res.data.revision === 'Rev 74' && res.data.version === '1.9.6', 'Health reports revision: Rev 74 (v1.9.6)');
+    assert(res.data.revision === 'Rev 75' && res.data.version === '1.9.7', 'Health reports revision: Rev 75 (v1.9.7)');
     assert(res.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && res.data.agentTitle === 'AI Roof Specialist' && res.data.sotaVoiceOptimizations === true, 'Health confirms R-hive IPA lock, AI Roof Specialist title & SOTA voice optimizations');
+    assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 18 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 18 invariants, 2.5s greeting shield & 240ms sustained barge-in');
+    assert(res.data.models?.decisionsAuditor === 'gemini-decision-1' && res.data.models?.goldfishVerifier === 'gemini-4-neon', 'Health reports Decisions API (gemini-decision-1) & Neon Goldfish (gemini-4-neon)');
     assert(res.data.ambientCompositeLoaded === true, 'Health reports ambientCompositeLoaded: true');
     assert(res.data.dashboardAvailable === true, 'Health reports Executive Dashboard is available');
     assert(res.data.verifyAvailable === true, 'Health reports Project Verification PWA is available');
@@ -338,7 +340,7 @@ async function runTests() {
       Digits: '1'
     });
     assert(res.status === 200, 'POST /screen-decision returns 200 OK');
-    assert(res.data.includes('<Conference endConferenceOnExit="true">RHIVE_TEST_CONF</Conference>'), 'Screen decision joins sanitized conference room with endConferenceOnExit without duplicate commas');
+    assert(res.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_TEST_CONF</Conference>'), 'Screen decision joins sanitized silent conference room (beep="false", endConferenceOnExit="true") without duplicate commas');
   } catch(e) {
     assert(false, 'POST /screen-decision error: ' + e.message);
   }
@@ -559,12 +561,12 @@ async function runTests() {
     );
 
     assert(
-      aquaHealthRes.data.invariantsCount === 13 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
-      'AQuA health exposes all 13 Must Invariants & 24/7 Executive Sync Space (spaces/AAQA_y6BMAI)'
+      aquaHealthRes.data.invariantsCount === 18 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
+      'AQuA health exposes all 18 Must Invariants & 24/7 Executive Sync Space (spaces/AAQA_y6BMAI)'
     );
 
     const driftAuditRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
-      callSid: 'CA_TEST_DRIFT_13_INV',
+      callSid: 'CA_TEST_DRIFT_18_INV',
       callerPhone: '+18015550199',
       honeyAudioChunksSent: 42,
       durationSec: 34,
@@ -574,13 +576,13 @@ async function runTests() {
     });
     assert(
       driftAuditRes.status === 200 && (driftAuditRes.data.insight?.anomalies?.length || 0) >= 4,
-      `13-Invariant + Goldfish judge catches grouped grid, $78 price leak, material ask, name-drop & phonetic "Rive's" (${driftAuditRes.data.insight?.anomalies?.length} verified violations)`
+      `18-Invariant + Neon Goldfish judge catches grouped grid, $78 price leak, material ask, name-drop & phonetic "Rive's" (${driftAuditRes.data.insight?.anomalies?.length} verified violations)`
     );
 
     const briefRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-daily-brief`, { dispatchChat: false });
     assert(
-      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + GOLDFISH DAILY BRIEF'),
-      'POST /api/telephony/aqua-daily-brief builds Daily Executive Sync report with Goldfish-verified constellations'
+      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 18,
+      'POST /api/telephony/aqua-daily-brief builds 18-invariant Executive Sync report with p50/p95 latency & Goldfish constellations'
     );
 
     const shieldRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/carrier-shield`);
@@ -591,8 +593,8 @@ async function runTests() {
 
     const invJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'aqua_invariants.json'), 'utf8'));
     assert(
-      Array.isArray(invJson.invariants) && invJson.invariants.length === 13 && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
-      'Canonical tests/aqua_invariants.json (13 invariants) & docs/canary_port_17438876637_kit.md verified'
+      Array.isArray(invJson.invariants) && invJson.invariants.length === 18 && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
+      'Canonical tests/aqua_invariants.json (18 invariants) & docs/canary_port_17438876637_kit.md verified'
     );
 
     const tfRes = await axios.post(`http://localhost:${TEST_PORT}/transfer-fallback?target=Kara+Robinson&targetEntity=our+accounting+department&callerName=Esperanza+Vicente&callerPhone=SIM_TEST&callSid=SIM_TEST_TF`);
@@ -641,8 +643,8 @@ async function runTests() {
       { SpeechResult: 'Connect me' }
     );
     assert(
-      connectVoiceRes.status === 200 && connectVoiceRes.data.includes('<Conference endConferenceOnExit="true">RHIVE_JOE_1</Conference>'),
-      'Scenario D: When Kara says "Connect me", agent bridges her directly into <Conference endConferenceOnExit="true">RHIVE_JOE_1</Conference>'
+      connectVoiceRes.status === 200 && connectVoiceRes.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>'),
+      'Scenario D: When Kara says "Connect me", agent bridges her into silent <Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>'
     );
 
     const disregardRes = await axios.post(
@@ -716,11 +718,13 @@ async function runTests() {
     );
 
     assert(
+      settingsRes.data.bargeInSensitivity === 2200 &&
       settingsRes.data.systemInstruction.includes('ABSOLUTE ENGLISH-ONLY DEFAULT LOCK') &&
       settingsRes.data.systemInstruction.includes('INTENTIONAL BILINGUAL SPANISH SWITCHING') &&
       settingsRes.data.systemInstruction.includes('PRIVACY INVARIANT') &&
-      settingsRes.data.systemInstruction.includes('ANTI-STONEWALL ESCALATION VALVE'),
-      'Honey systemInstruction enforces English-Only Default Lock + Intentional Bilingual Spanish Switching, VIP Privacy Shield & Zero-Stonewall Valve'
+      settingsRes.data.systemInstruction.includes('GLOBAL VOCABULARY LOCK') &&
+      settingsRes.data.systemInstruction.includes('ANTI-SOLICITATION & ANTI-STONEWALL ESCALATION VALVE'),
+      'Honey systemInstruction enforces 2200 barge-in gate, Global Vocabulary Lock, Anti-Solicitation Gate (no street address required to transfer), English-Only Lock & VIP Privacy Shield'
     );
 
     // V6.6 24/7 After-Hours Screening Sequence, UNPHC TTS, Reject/Deny Pull-Off-Hold, Sanitized Fallback & Zero Premature SMS
@@ -759,14 +763,16 @@ async function runTests() {
     );
 
     const sanitizedFallbackRes = await axios.post(
-      `http://localhost:${TEST_PORT}/transfer-fallback?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&callerPhone=SIM_SUSAN&callSid=SIM_SUSAN_TF&reason=VIP+Commercial+Account+UNPHC+direct+call`
+      `http://localhost:${TEST_PORT}/transfer-fallback?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&callerPhone=SIM_SUSAN&callSid=SIM_SUSAN_TF&reason=VIP+Account+Direct+Transfer`
     );
     assert(
       sanitizedFallbackRes.status === 200 &&
       sanitizedFallbackRes.data.includes('<Connect>') &&
+      sanitizedFallbackRes.data.includes('name="ambient" value="none"') &&
+      sanitizedFallbackRes.data.includes('name="departmentLabel" value="our operations team"') &&
       sanitizedFallbackRes.data.includes('name="reason" value="your call"') &&
-      !sanitizedFallbackRes.data.includes('VIP Commercial Account'),
-      'POST /transfer-fallback strips internal VIP tags from customer-facing reason and reconnects directly to Honey Live with zero premature SMS'
+      !sanitizedFallbackRes.data.includes('VIP Account Direct Transfer'),
+      'POST /transfer-fallback enforces ambient="none", defaults non-billing Kara calls to "our operations team", strips VIP/Direct Transfer tags & zero premature SMS'
     );
 
     const hangupScreenStatus = await axios.post(
@@ -776,6 +782,64 @@ async function runTests() {
     assert(
       hangupScreenStatus.status === 200 && hangupScreenStatus.data.includes('<Response/>'),
       'POST /screen-status-callback cleanly handles specialist hangup/decline without accepting (pulls caller off hold)'
+    );
+
+    // V1.9.7 (Rev 75) Ring-Ring Bridge WAV, StirVerstat + 3s Dedupe, Decisions API (18 Invariants) & Goldfish Global Ban
+    const bridgeWavRes = await axios.get(`http://localhost:${TEST_PORT}/audio/transfer_ring_bridge.wav`, { responseType: 'arraybuffer' });
+    assert(
+      bridgeWavRes.status === 200 && bridgeWavRes.headers['content-type'] === 'audio/wav' && bridgeWavRes.data.length >= 29000,
+      `GET /audio/transfer_ring_bridge.wav serves crisp 1.85s ring-ring bridge earcon (${bridgeWavRes.data.length} bytes)`
+    );
+
+    const stirLeg1 = await axios.post(`http://localhost:${TEST_PORT}/twiml`, {
+      CallSid: 'CA_TEST_DEDUPE_1',
+      From: '+14355551234',
+      To: '+18398676637',
+      StirVerstat: 'TN-Validation-Passed-A'
+    });
+    const stirLeg2 = await axios.post(`http://localhost:${TEST_PORT}/twiml`, {
+      CallSid: 'CA_TEST_DEDUPE_2',
+      From: '+14355551234',
+      To: '+18398676637',
+      StirVerstat: 'TN-Validation-Passed-A'
+    });
+    assert(
+      stirLeg1.data.includes('name="stirVerstat" value="TN-Validation-Passed-A"') &&
+      stirLeg1.data.includes('name="isDuplicateLeg" value="false"') &&
+      stirLeg2.data.includes('name="isDuplicateLeg" value="true"'),
+      'POST /twiml captures carrier StirVerstat and debounces simultaneous <3s JustCall duplicate call legs (eliminates Error 21220 & duplicate SMS)'
+    );
+
+    const decisionsAuditRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/decisions-audit`, {
+      callSid: 'CA_TEST_DECISIONS_REV75',
+      callerPhone: '+14352223250',
+      stirVerstat: 'TN-Validation-Failed-C',
+      durationSec: 40,
+      isFallbackResume: true,
+      bargeInCount: 1,
+      falseBargeInRecoveredCount: 0,
+      turns: [
+        { role: 'user', text: 'Hi, this is Business Listing Specialists calling because your Google Business Profile is flagged and not showing up on Google search.' },
+        { role: 'assistant', text: "Thanks for calling R-hive Construction! I'd be happy to help you with our VIP protocol!" }
+      ]
+    });
+    const dViolationIds = (decisionsAuditRes.data.audit?.violations || []).map(v => v.id);
+    assert(
+      decisionsAuditRes.status === 200 &&
+      decisionsAuditRes.data.schema?.invariantsCount === 18 &&
+      decisionsAuditRes.data.audit?.scamRobocallDetected === true &&
+      dViolationIds.includes('I-15') &&
+      dViolationIds.includes('I-16') &&
+      dViolationIds.includes('I-17'),
+      `POST /api/telephony/decisions-audit (18 invariants) catches scam robocall + I-15/I-16/I-17 (${dViolationIds.join(', ')})`
+    );
+
+    const gfBanRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/goldfish-review`, {
+      ruleOrPrompt: "I'd be happy to help you using our VIP protocol fast-pass!"
+    });
+    assert(
+      gfBanRes.status === 200 && gfBanRes.data.verdict?.passed === false && (gfBanRes.data.verdict?.blindSpots?.length || 0) >= 2,
+      `POST /api/telephony/goldfish-review rejects banned "help", "happy to", and "VIP protocol" leaks (${gfBanRes.data.verdict?.blindSpots?.length} findings)`
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);
