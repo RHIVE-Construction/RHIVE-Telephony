@@ -4,3 +4,11 @@ npm-debug.log
 .DS_Store
 .env
 .env.*
+audio/rhive_hold_option*.wav
+audio/rhive_hold_groove_master.wav
+audio/rhive_hold_groove_hd.wav
+scratch
+tests
+docs
+*.ps1
+REFERENCES

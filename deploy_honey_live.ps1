@@ -32,8 +32,9 @@ if (-not (Test-Path ".env")) {
 }
 
 $envPairs = @(
+    "NODE_ENV=production",
     "LIVE_VOICE_MODEL=gemini-3.8-live",
-    "DECISIONS_AUDIT_MODEL=gemini-decision-1",
+    "DECISIONS_AUDIT_MODEL=gemini-4-neon",
     "GOLDFISH_MODEL=gemini-4-neon",
     "EXECUTIVE_SYNC_SPACE=spaces/AAQA_y6BMAI"
 )
@@ -67,7 +68,7 @@ Get-Content ".env" | ForEach-Object {
 $updateEnvArg = "^@^" + ($envPairs -join "@")
 
 # 3. Deploy Cloud Run with --min-instances 1 (0ms cold start), --timeout 3600 & --session-affinity
-Write-Host "`n[2/5] Deploying rhive-voice-live-bridge (v1.9.7 / Rev 75) to Cloud Run..." -ForegroundColor Yellow
+Write-Host "`n[2/5] Deploying rhive-voice-live-bridge (v2.0.0 / Rev 76) to Cloud Run..." -ForegroundColor Yellow
 gcloud run deploy rhive-voice-live-bridge `
     --quiet --source . `
     --project rhive-quantum-quoter `

@@ -10,7 +10,7 @@
  * ============================================================================
  */
 
-const DECISIONS_AUDIT_MODEL = process.env.DECISIONS_AUDIT_MODEL || 'gemini-decision-1';
+const DECISIONS_AUDIT_MODEL = process.env.DECISIONS_AUDIT_MODEL || (process.env.VERTEX_DECISIONS_ENABLED === 'true' ? 'gemini-decision-1' : 'gemini-4-neon');
 const GOLDFISH_MODEL = process.env.GOLDFISH_MODEL || 'gemini-4-neon';
 const FALLBACK_AUDIT_MODEL = 'gemini-3.8-flash';
 
@@ -27,7 +27,7 @@ function detectScamRobocallText(text = '') {
 
 function buildDecisionsAuditSchema(invariants = []) {
   return {
-    schemaVersion: '1.9.7',
+    schemaVersion: '2.0.0',
     engine: DECISIONS_AUDIT_MODEL,
     goldfishVerifier: GOLDFISH_MODEL,
     fallbackModel: FALLBACK_AUDIT_MODEL,
@@ -49,8 +49,9 @@ function buildDecisionsAuditSchema(invariants = []) {
  * so preview rollouts gain immediate SOTA capability with zero runtime breakage.
  */
 async function generateWithModelFallback(aiClient, models, payload) {
+  const uniqueModels = Array.from(new Set((models || []).filter(Boolean)));
   let lastError = null;
-  for (const model of models) {
+  for (const model of uniqueModels) {
     try {
       const resp = await aiClient.models.generateContent({
         model,

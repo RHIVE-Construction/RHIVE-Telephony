@@ -124,10 +124,11 @@ async function runTests() {
   try {
     const res = await axios.get(`http://localhost:${TEST_PORT}/health`);
     assert(res.status === 200 && res.data.status === 'ok', 'GET /health returns 200 OK');
-    assert(res.data.revision === 'Rev 75' && res.data.version === '1.9.7', 'Health reports revision: Rev 75 (v1.9.7)');
+    assert(res.data.revision === 'Rev 76' && res.data.version === '2.0.0', 'Health reports revision: Rev 76 (v2.0.0)');
     assert(res.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && res.data.agentTitle === 'AI Roof Specialist' && res.data.sotaVoiceOptimizations === true, 'Health confirms R-hive IPA lock, AI Roof Specialist title & SOTA voice optimizations');
     assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 18 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 18 invariants, 2.5s greeting shield & 240ms sustained barge-in');
-    assert(res.data.models?.decisionsAuditor === 'gemini-decision-1' && res.data.models?.goldfishVerifier === 'gemini-4-neon', 'Health reports Decisions API (gemini-decision-1) & Neon Goldfish (gemini-4-neon)');
+    assert(res.data.models?.decisionsAuditor === 'gemini-4-neon' && res.data.models?.goldfishVerifier === 'gemini-4-neon', 'Health reports direct Decisions API (gemini-4-neon) & Neon Goldfish (gemini-4-neon)');
+    assert(res.data.promptApproxTokens > 500 && res.data.promptApproxTokens < 5000 && res.data.flashTtsWhispersEnabled === true && res.data.twilioMarkSyncEnabled === true && res.data.piiRedactionActive === true, `Health confirms compressed Honey prompt (${res.data.promptApproxTokens} tokens), Flash TTS whispers, Twilio mark sync & PII redaction`);
     assert(res.data.ambientCompositeLoaded === true, 'Health reports ambientCompositeLoaded: true');
     assert(res.data.dashboardAvailable === true, 'Health reports Executive Dashboard is available');
     assert(res.data.verifyAvailable === true, 'Health reports Project Verification PWA is available');
@@ -840,6 +841,29 @@ async function runTests() {
     assert(
       gfBanRes.status === 200 && gfBanRes.data.verdict?.passed === false && (gfBanRes.data.verdict?.blindSpots?.length || 0) >= 2,
       `POST /api/telephony/goldfish-review rejects banned "help", "happy to", and "VIP protocol" leaks (${gfBanRes.data.verdict?.blindSpots?.length} findings)`
+    );
+
+    // V2.0 (Rev 76) Prompt Diet, Mobile Redirect Shell, PII Redaction, Whisper Route & Nightly Sweep Checks
+    const mobileFileBytes = fs.statSync(path.join(__dirname, '..', 'public', 'mobile.html')).size;
+    assert(mobileFileBytes < 2000 && fs.readFileSync(path.join(__dirname, '..', 'public', 'mobile.html'), 'utf8').includes('/dialer.html'), `public/mobile.html is thin canonical redirect shell (${mobileFileBytes} bytes -> /dialer.html)`);
+
+    const unauthVipRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/vip-directory`);
+    assert(
+      unauthVipRes.status === 200 &&
+      unauthVipRes.data.piiRedacted === true &&
+      unauthVipRes.data.commercialDriveFolders === undefined &&
+      unauthVipRes.data.residentialDriveFolders === undefined &&
+      typeof unauthVipRes.data.commercialDriveFoldersCount === 'number',
+      'Unauthenticated GET /api/telephony/vip-directory redacts PII folder/contact arrays while preserving counts'
+    );
+
+    const missingWhisperRes = await axios.get(`http://localhost:${TEST_PORT}/audio/whisper/nonexistent_clip_id.wav`, { validateStatus: () => true });
+    assert(missingWhisperRes.status === 404, 'GET /audio/whisper/:clipId.wav returns 404 cleanly on unknown/expired clip');
+
+    const sweepDryRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-nightly-sweep`, { dryRun: true, limit: 3 });
+    assert(
+      sweepDryRes.status === 200 && sweepDryRes.data.success === true && sweepDryRes.data.dryRun === true,
+      `POST /api/telephony/aqua-nightly-sweep dryRun succeeds (recordingsAudited: ${sweepDryRes.data.recordingsAudited})`
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);

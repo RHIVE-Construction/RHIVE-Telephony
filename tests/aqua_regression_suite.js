@@ -22,7 +22,9 @@ const {
   evaluateTrajectoryAgainst13Invariants
 } = require('../services/aquaGoldfishLoop');
 
-const CLOUD_RUN_HOST = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+const CANONICAL_PROD_HOST = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+const CLOUD_RUN_HOST = process.env.CLOUD_RUN_HOST || CANONICAL_PROD_HOST;
+const CANONICAL_PROD_BASE = `https://${CANONICAL_PROD_HOST}`;
 const CLOUD_RUN_BASE = `https://${CLOUD_RUN_HOST}`;
 
 /**
@@ -238,99 +240,140 @@ async function runSuite() {
       });
       const d = await r.json();
       const ok =
-        d.voice_url === `${CLOUD_RUN_BASE}/twiml` &&
-        d.voice_fallback_url === `${CLOUD_RUN_BASE}/voice-stream-fallback` &&
-        d.sms_url === `${CLOUD_RUN_BASE}/incoming-sms` &&
-        d.status_callback === `${CLOUD_RUN_BASE}/status-callback`;
+        d.voice_url === `${CANONICAL_PROD_BASE}/twiml` &&
+        d.voice_fallback_url === `${CANONICAL_PROD_BASE}/voice-stream-fallback` &&
+        d.sms_url === `${CANONICAL_PROD_BASE}/incoming-sms` &&
+        d.status_callback === `${CANONICAL_PROD_BASE}/status-callback`;
       assert(ok, `Live Twilio ${label} (${sid}) has zero-drop Voice, VoiceFallback, SMS & StatusCallback webhooks`);
     }
   }
 
-  // 8. LIVE PRODUCTION CLOUD RUN G.711u RTP WAVEFORM -> WAV ACOUSTIC PHONETIC + 40ms CARRIER-CLICK GREETING SHIELD PROOF
-  const muLawChunks = [];
-  let ttfaMs = null;
-  let injectedCarrierClick = false;
-  let clearEventsDuringShield = 0;
-  const t0 = Date.now();
+  // 8. LIVE PRODUCTION CLOUD RUN pass^3 G.711u RTP WAVEFORM -> WAV ACOUSTIC PHONETIC + 40ms CARRIER-CLICK GREETING SHIELD PROOF
   const LOUD_40MS_CLICK_FRAME_B64 = Buffer.alloc(160, 0x00).toString('base64'); // Max-amplitude G.711u click (simulates Nov 20 Energy 10867 spike!)
 
-  await new Promise((resolve) => {
-    const ws = new WebSocket(`wss://${CLOUD_RUN_HOST}/media-stream`);
-    let lastFrameAt = 0;
-    let pollTimer = null;
-    const hardTimeout = setTimeout(() => {
-      if (pollTimer) clearInterval(pollTimer);
-      try { ws.close(); } catch (_) {}
-      resolve();
-    }, 11000);
+  async function runMediaStreamProbe({ callTag = 'PRO', minFrames = 60, injectClick = false, callerNum = '+18015550188', timeoutMs = 11000 } = {}) {
+    const muLawChunks = [];
+    let ttfaMs = null;
+    let injectedCarrierClick = false;
+    let clearEventsDuringShield = 0;
+    const t0 = Date.now();
 
-    ws.on('open', () => {
-      ws.send(JSON.stringify({
-        event: 'start',
-        start: {
-          streamSid: 'MZ_AQUA_ACOUSTIC_AUDIT',
-          callSid: 'CA_AQUA_ACOUSTIC_AUDIT',
-          customParameters: {
-            caller: '+18015550188',
-            callSid: 'CA_AQUA_ACOUSTIC_AUDIT',
-            agentType: 'intake',
-            selection: 'direct_switchboard',
-            selectionLabel: 'direct executive switchboard',
-            ambient: 'none'
+    await new Promise((resolve) => {
+      const ws = new WebSocket(`wss://${CLOUD_RUN_HOST}/media-stream`);
+      let lastFrameAt = 0;
+      let pollTimer = null;
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (pollTimer) clearInterval(pollTimer);
+        clearTimeout(hardTimeout);
+        resolve();
+      };
+      const hardTimeout = setTimeout(() => {
+        try { ws.close(); } catch (_) {}
+        done();
+      }, timeoutMs);
+
+      ws.on('open', () => {
+        ws.send(JSON.stringify({
+          event: 'start',
+          start: {
+            streamSid: `MZ_AQUA_${callTag}`,
+            callSid: `CA_AQUA_${callTag}`,
+            customParameters: {
+              caller: callerNum,
+              callSid: `CA_AQUA_${callTag}`,
+              agentType: 'intake',
+              selection: 'direct_switchboard',
+              selectionLabel: 'direct executive switchboard',
+              ambient: 'none'
+            }
           }
-        }
-      }));
+        }));
 
-      // Wait until full greeting finishes streaming (~900ms silence after >= 60 frames)
-      pollTimer = setInterval(() => {
-        if (muLawChunks.length >= 60 && lastFrameAt > 0 && Date.now() - lastFrameAt >= 900) {
-          clearInterval(pollTimer);
-          clearTimeout(hardTimeout);
-          try { ws.send(JSON.stringify({ event: 'stop' })); } catch (_) {}
-          setTimeout(() => {
-            try { ws.close(); } catch (_) {}
-            resolve();
-          }, 200);
-        }
-      }, 150);
-    });
-
-    ws.on('message', (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString());
-        if (msg.event === 'clear') {
-          clearEventsDuringShield++;
-        }
-        if (msg.event === 'media' && msg.media?.payload) {
-          if (ttfaMs === null) ttfaMs = Date.now() - t0;
-          lastFrameAt = Date.now();
-          muLawChunks.push(Buffer.from(msg.media.payload, 'base64'));
-          // 15 frames (~300ms) into Honey's opening greeting, inject 2 frames (40ms) of max-amplitude carrier click!
-          if (!injectedCarrierClick && muLawChunks.length === 15) {
-            injectedCarrierClick = true;
-            ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
+        pollTimer = setInterval(() => {
+          if (muLawChunks.length >= minFrames && lastFrameAt > 0 && Date.now() - lastFrameAt >= 900) {
+            try { ws.send(JSON.stringify({ event: 'stop' })); } catch (_) {}
             setTimeout(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
-              }
-            }, 20);
+              try { ws.close(); } catch (_) {}
+              done();
+            }, 150);
           }
-        }
-      } catch (_) {}
+        }, 150);
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.event === 'clear') {
+            clearEventsDuringShield++;
+          }
+          if (msg.event === 'media' && msg.media?.payload) {
+            if (ttfaMs === null) ttfaMs = Date.now() - t0;
+            lastFrameAt = Date.now();
+            muLawChunks.push(Buffer.from(msg.media.payload, 'base64'));
+            if (injectClick && !injectedCarrierClick && muLawChunks.length === 15) {
+              injectedCarrierClick = true;
+              ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
+              setTimeout(() => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ event: 'media', media: { payload: LOUD_40MS_CLICK_FRAME_B64 } }));
+                }
+              }, 20);
+            }
+          }
+        } catch (_) {}
+      });
+
+      ws.on('close', done);
+      ws.on('error', done);
     });
 
-    ws.on('error', () => {
-      if (pollTimer) clearInterval(pollTimer);
-      clearTimeout(hardTimeout);
-      resolve();
-    });
-  });
+    return {
+      muLawChunks,
+      combinedMuLaw: Buffer.concat(muLawChunks),
+      ttfaMs,
+      injectedCarrierClick,
+      clearEventsDuringShield
+    };
+  }
 
-  const combinedMuLaw = Buffer.concat(muLawChunks);
+  const pass3Runs = [];
+  for (let runIdx = 1; runIdx <= 3; runIdx++) {
+    const resRun = await runMediaStreamProbe({
+      callTag: `PASS3_${runIdx}_${Date.now()}`,
+      minFrames: 60,
+      injectClick: runIdx === 1,
+      callerNum: `+1801555018${runIdx}`
+    });
+    pass3Runs.push(resRun);
+  }
+
+  const avgTtfaMs = Math.round(pass3Runs.reduce((acc, r) => acc + (r.ttfaMs || 0), 0) / pass3Runs.length);
+  const allPass3Healthy = pass3Runs.every(r => r.muLawChunks.length >= 60 && r.clearEventsDuringShield === 0) && pass3Runs[0].injectedCarrierClick;
+  const combinedMuLaw = pass3Runs[0].combinedMuLaw;
   const durationAudioSec = (combinedMuLaw.length / 8000).toFixed(2);
   assert(
-    muLawChunks.length >= 60 && injectedCarrierClick && clearEventsDuringShield === 0,
-    `2.5s Greeting Shield absorbed 40ms max-amplitude carrier click with 0 false clears (${muLawChunks.length} frames, ${durationAudioSec}s audio, TTFA: ${ttfaMs}ms)`
+    allPass3Healthy,
+    `pass^3 Reliability Shield (3/3 calls >= 60 frames, 40ms carrier click absorbed with 0 false clears; TTFAs: ${pass3Runs.map(r => `${r.ttfaMs}ms`).join(', ')}, avg=${avgTtfaMs}ms, run1=${durationAudioSec}s)`
+  );
+
+  // 9. 5-CALLER CONCURRENT CLOUD RUN WEBSOCKET STRESS TEST
+  const concurrentResults = await Promise.all(
+    Array.from({ length: 5 }, (_, idx) => runMediaStreamProbe({
+      callTag: `STRESS5_${idx + 1}_${Date.now()}`,
+      minFrames: 25,
+      injectClick: false,
+      callerNum: `+1801555019${idx + 1}`,
+      timeoutMs: 12000
+    }))
+  );
+  const concurrentOkCount = concurrentResults.filter(r => r.muLawChunks.length >= 25 && r.clearEventsDuringShield === 0).length;
+  const concurrentTtfaList = concurrentResults.map(r => `${r.ttfaMs}ms (${r.muLawChunks.length}f)`).join(', ');
+  assert(
+    concurrentOkCount === 5,
+    `5-Caller Concurrent WebSocket Stress Test: ${concurrentOkCount}/5 simultaneous calls synthesized >= 25 RTP frames [${concurrentTtfaList}]`
   );
 
   if (ai && combinedMuLaw.length > 4000) {

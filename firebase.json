@@ -99,7 +99,7 @@
       },
       {
         "source": "/mobile",
-        "destination": "/mobile.html"
+        "destination": "/dialer.html"
       },
       {
         "source": "/manifest.json",

@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "2.0.0",
+  "canaryNumber": "+17438876637",
+  "justCallId": "164045",
+  "justCallLabel": "Hunni Emergency",
+  "mainLineProtected": "+14354176637",
+  "twilioTrustHub": {
+    "customerProfileSid": "BU536e42c36bc0cb09c3e1fe4698ae5b86",
+    "messagingServiceSid": "MG9e8bff30d3f2a2807c01157822c3a16d",
+    "campaignId": "CQRSSYM",
+    "cnamTrustProductSid": "BUaac79dc903c3df8f45cf00d61a376d36",
+    "shakenStirTrustProductSid": "BU96ef4404d77db00764afed35e5067aad"
+  },
+  "createdAt": "2026-11-29T23:09:51.407Z",
+  "updatedAt": "2026-11-29T23:09:51.408Z",
+  "milestones": {},
+  "slaSummaryHours": {
+    "csrTurnaroundHours": null,
+    "twilioPortFocHours": null,
+    "webhookBindHoursPostFoc": null,
+    "tenDlcApprovalHoursPostFoc": null,
+    "stirAttestationHoursPostFoc": null,
+    "cnamPropagationHoursPostFoc": null,
+    "totalEndToEndHours": null
+  },
+  "notes": []
+}

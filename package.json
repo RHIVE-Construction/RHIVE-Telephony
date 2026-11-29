@@ -1,11 +1,12 @@
 {
   "name": "rhive-telephony-live-bridge",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "private": true,
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node tests/verify_local.js"
+    "test": "node tests/verify_local.js",
+    "canary:status": "node scripts/canary_port_tracker.js status"
   },
   "dependencies": {
     "@google-cloud/firestore": "^8.7.1",
@@ -18,6 +19,6 @@
     "ws": "^8.18.0"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   }
 }

@@ -1,0 +1,165 @@
+/**
+ * ============================================================================
+ * RHIVE TELEPHONY V2.0 (Rev 76) - FIRESTORE SHARED RUNTIME STATE STORE
+ * ============================================================================
+ * Centralizes transfer acceptance, fallback deduplication, Gemini session
+ * resumption handles, SMS routing, and simultaneous JustCall leg debouncing
+ * in bounded in-memory structures mirrored asynchronously to Firestore
+ * (`telephony_runtime_state`), preventing state loss across Cloud Run instances.
+ * ============================================================================
+ */
+
+function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid }) {
+  const archivedDossierSids = new Set();
+  const transferFallbackTriggeredSids = new Set();
+  const transferAcceptedSids = new Set();
+  const recentSmsRouting = new Map();
+  const sessionResumptionHandles = new Map();
+  const recentInboundCallerLegs = new Map();
+
+  function addBounded(set, val, max = 300) {
+    if (!val) return;
+    if (set.size >= max) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(val);
+  }
+
+  function setBounded(map, key, val, max = 300) {
+    if (!key) return;
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= max) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, val);
+  }
+
+  async function mirrorToFirestore(docId, patch = {}) {
+    if (!docId || (typeof isSyntheticCallSid === 'function' && isSyntheticCallSid(docId))) return;
+    try {
+      await safeUpsert('telephony_runtime_state', String(docId), {
+        ...patch,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (_) {}
+  }
+
+  async function readFromFirestore(docId) {
+    if (!docId || (typeof isSyntheticCallSid === 'function' && isSyntheticCallSid(docId))) return null;
+    try {
+      const db = typeof initFirestore === 'function' ? initFirestore() : null;
+      if (!db) return null;
+      const doc = await db.collection('telephony_runtime_state').doc(String(docId)).get();
+      return doc.exists ? doc.data() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function markTransferAccepted(callSid, confName = '') {
+    if (!callSid) return;
+    addBounded(transferAcceptedSids, callSid, 300);
+    mirrorToFirestore(callSid, { transferAccepted: true, confName }).catch(() => {});
+  }
+
+  async function isTransferAccepted(callSid) {
+    if (!callSid) return false;
+    if (transferAcceptedSids.has(callSid)) return true;
+    const remote = await readFromFirestore(callSid);
+    if (remote && remote.transferAccepted) {
+      addBounded(transferAcceptedSids, callSid, 300);
+      return true;
+    }
+    return false;
+  }
+
+  function markFallbackTriggered(callSid) {
+    if (!callSid) return;
+    addBounded(transferFallbackTriggeredSids, callSid, 300);
+    mirrorToFirestore(callSid, { fallbackTriggered: true }).catch(() => {});
+  }
+
+  function hasFallbackTriggered(callSid) {
+    return callSid ? transferFallbackTriggeredSids.has(callSid) : false;
+  }
+
+  function saveSessionResumptionHandle(callSid, handle) {
+    if (!callSid || !handle) return;
+    setBounded(sessionResumptionHandles, callSid, { handle, updatedAt: Date.now() }, 300);
+    mirrorToFirestore(callSid, { sessionResumptionHandle: handle }).catch(() => {});
+  }
+
+  async function getSessionResumptionHandle(callSid) {
+    if (!callSid) return null;
+    const mem = sessionResumptionHandles.get(callSid);
+    if (mem && mem.handle) return mem.handle;
+    const remote = await readFromFirestore(callSid);
+    return remote?.sessionResumptionHandle || null;
+  }
+
+  function setSmsRouting(phoneDigits, meta) {
+    if (!phoneDigits) return;
+    const payload = { ...meta, timestamp: Date.now() };
+    setBounded(recentSmsRouting, phoneDigits, payload, 250);
+    mirrorToFirestore(`SMS_${phoneDigits}`, { smsRouting: payload }).catch(() => {});
+  }
+
+  async function getSmsRouting(phoneDigits) {
+    if (!phoneDigits) return null;
+    const mem = recentSmsRouting.get(phoneDigits);
+    if (mem) return mem;
+    const remote = await readFromFirestore(`SMS_${phoneDigits}`);
+    return remote?.smsRouting || null;
+  }
+
+  function recordInboundLegAndCheckDuplicate(phoneDigits, callSid, windowMs = 3000) {
+    if (!phoneDigits || phoneDigits.length < 10) return false;
+    const prevLeg = recentInboundCallerLegs.get(phoneDigits);
+    const nowTs = Date.now();
+    if (prevLeg && prevLeg.callSid !== callSid && (nowTs - prevLeg.timestamp) < windowMs) {
+      return true;
+    }
+    setBounded(recentInboundCallerLegs, phoneDigits, { callSid, timestamp: nowTs }, 250);
+    return false;
+  }
+
+  function cleanupExpired() {
+    const now = Date.now();
+    for (const [k, v] of recentSmsRouting.entries()) {
+      if (now - (v.timestamp || 0) > 7200000) recentSmsRouting.delete(k);
+    }
+    for (const [k, v] of sessionResumptionHandles.entries()) {
+      if (now - (v.updatedAt || 0) > 3600000) sessionResumptionHandles.delete(k);
+    }
+    for (const [k, v] of recentInboundCallerLegs.entries()) {
+      if (now - (v.timestamp || 0) > 60000) recentInboundCallerLegs.delete(k);
+    }
+  }
+
+  return {
+    archivedDossierSids,
+    transferFallbackTriggeredSids,
+    transferAcceptedSids,
+    recentSmsRouting,
+    sessionResumptionHandles,
+    recentInboundCallerLegs,
+    persistTransferRuntimeState: mirrorToFirestore,
+    readTransferRuntimeState: readFromFirestore,
+    markTransferAccepted,
+    isTransferAccepted,
+    markFallbackTriggered,
+    hasFallbackTriggered,
+    saveSessionResumptionHandle,
+    getSessionResumptionHandle,
+    setSmsRouting,
+    getSmsRouting,
+    recordInboundLegAndCheckDuplicate,
+    cleanupExpired
+  };
+}
+
+module.exports = {
+  createRuntimeStateStore
+};

@@ -6,7 +6,7 @@
 const axios = require('axios');
 const { WebSocket } = require('ws');
 
-const CLOUD_RUN_HOST = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+const CLOUD_RUN_HOST = process.env.CLOUD_RUN_HOST || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
 const HOSTING_URL = 'https://rhive-quantum-quoter.web.app';
 
 async function verifyProduction() {
@@ -26,15 +26,19 @@ async function verifyProduction() {
   console.log(' RHIVE V6.0 LIVE PRODUCTION CLOUD RUN & WSS AUDIO VERIFICATION');
   console.log('==================================================================');
 
-  // 1. Live Cloud Run /health (v1.9.7 / Rev 75)
+  // 1. Live Cloud Run /health (v2.0.0 / Rev 76)
   const health = await axios.get(`https://${CLOUD_RUN_HOST}/health`);
   assert(
-    health.status === 200 && health.data.version === '1.9.7' && health.data.revision === 'Rev 75' && health.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
+    health.status === 200 && health.data.version === '2.0.0' && health.data.revision === 'Rev 76' && health.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
     `Cloud Run /health reports version: ${health.data.version} (${health.data.revision}, Spoken Brand: ${health.data.spokenBrandPhonetic}, Title: ${health.data.agentTitle})`
   );
   assert(
-    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 18 && health.data.models?.decisionsAuditor === 'gemini-decision-1',
+    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 18 && health.data.models?.decisionsAuditor === 'gemini-4-neon',
     `Cloud Run /health confirms geminiKeyConfigured=true, zeroDeadAirFallback=true, transfer_ring_bridge.wav, 18 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
+  );
+  assert(
+    health.data.promptApproxTokens > 500 && health.data.promptApproxTokens < 5000 && health.data.flashTtsWhispersEnabled === true && health.data.twilioMarkSyncEnabled === true && health.data.piiRedactionActive === true,
+    `Cloud Run /health confirms V2.0 optimizations (promptTokens=${health.data.promptApproxTokens}, flashTtsWhispers=true, markSync=true, piiRedaction=true)`
   );
 
   // 2. Live AQuA 18-Invariant Health + 24/7 Moderator + Live Canary
@@ -166,12 +170,45 @@ async function verifyProduction() {
   });
   assert(
     prodVipDir.status === 200 &&
+    prodVipDir.data.piiRedacted === true &&
+    prodVipDir.data.commercialDriveFolders === undefined &&
     prodVipDir.data.commercialDriveFoldersCount >= 10 &&
     prodGregMatch.data.matched === true &&
     prodGregMatch.data.canonicalCode === 'UNPHC' &&
     prodGregMatch.data.privacyShield === true &&
     prodDriveMatch.data.matched === true,
-    `Production VIP Directory synced ${prodVipDir.data.commercialDriveFoldersCount} Commercial Drive folders + ${prodVipDir.data.residentialDriveFoldersCount} Residential folders + ${prodVipDir.data.googleContactsCount} Contacts (UNPHC & Wadman Corp Silent Fast-Pass verified)`
+    `Production VIP Directory (PII redacted publicly) synced ${prodVipDir.data.commercialDriveFoldersCount} Commercial Drive folders + ${prodVipDir.data.residentialDriveFoldersCount} Residential folders + ${prodVipDir.data.googleContactsCount} Contacts (UNPHC & Wadman Corp Silent Fast-Pass verified)`
+  );
+
+  // 5C. V2.0 Security Lock + Gemini 3.8 Flash TTS Whisper + Nightly Sweep
+  const unauthLiveSettings = await axios.post(`https://${CLOUD_RUN_HOST}/api/agent/live-settings`, { speed: 1.1 }, { validateStatus: () => true });
+  assert(
+    unauthLiveSettings.status === 401,
+    `Production unauthenticated POST /api/agent/live-settings blocked with HTTP 401`
+  );
+
+  const flashWhisperRes = await axios.get(
+    `https://${CLOUD_RUN_HOST}/screen-whisper?target=Kara+Robinson&callerName=Greg&companyName=UNPHC&reason=roof+inspection&conf=RHIVE_FLASH_TTS_TEST&callSid=SIM_FLASH_TTS_TEST&tts=flash`,
+    { timeout: 14000 }
+  );
+  const clipMatch = String(flashWhisperRes.data || '').match(/<Play>(https?:\/\/[^<]+\/audio\/whisper\/[^<]+\.wav)<\/Play>/i);
+  let whisperWavBytes = 0;
+  let whisperWavType = '';
+  if (clipMatch && clipMatch[1]) {
+    const wavUrl = clipMatch[1].replace(/^https?:\/\/[^/]+/, `https://${CLOUD_RUN_HOST}`);
+    const wavRes = await axios.get(wavUrl, { responseType: 'arraybuffer', timeout: 8000 });
+    whisperWavBytes = Buffer.byteLength(wavRes.data || '');
+    whisperWavType = String(wavRes.headers['content-type'] || '');
+  }
+  assert(
+    flashWhisperRes.status === 200 && Boolean(clipMatch) && whisperWavBytes > 4000 && whisperWavType.includes('wav'),
+    `Production Gemini 3.8 Flash TTS (Laomedeia) whisper synthesized & served live WAV (${whisperWavBytes} bytes)`
+  );
+
+  const prodSweepDry = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-nightly-sweep`, { dryRun: true, limit: 3 });
+  assert(
+    prodSweepDry.status === 200 && prodSweepDry.data.success === true && prodSweepDry.data.dryRun === true,
+    `Production POST /api/telephony/aqua-nightly-sweep dryRun responds 200 OK (recordingsAudited=${prodSweepDry.data.recordingsAudited})`
   );
 
   // 6. LIVE PRODUCTION WSS /media-stream HONEY VOICE AUDIO SYNTHESIS PROOF
