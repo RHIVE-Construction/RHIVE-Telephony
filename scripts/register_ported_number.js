@@ -12,6 +12,8 @@
  *   2. Approved A2P 10DLC Messaging Service (MG9e8bff30d3f2a2807c01157822c3a16d - Campaign CQRSSYM)
  *   3. Approved CNAM TrustProduct (BUaac79dc903c3df8f45cf00d61a376d36 - "RHIVE ROOFING")
  *   4. Approved SHAKEN/STIR TrustProduct (BU96ef4404d77db00764afed35e5067aad - Attestation A)
+ *   5. Voice Integrity TrustProduct (BUca98fa7934f45c59d92b635b77ab0a42 - $0 Anti-Spam Shield)
+ *   6. Enhanced Branded Calling TrustProduct (if TWILIO_BRANDED_CALLING_TRUST_PRODUCT_SID set)
  * ============================================================================
  */
 require('dotenv').config();
@@ -24,6 +26,44 @@ const CLOUD_RUN_BASE = 'https://rhive-voice-live-bridge-910835773728.us-central1
 const MESSAGING_SERVICE_SID = 'MG9e8bff30d3f2a2807c01157822c3a16d';
 const CNAM_TRUST_PRODUCT_SID = 'BUaac79dc903c3df8f45cf00d61a376d36';
 const SHAKEN_STIR_TRUST_PRODUCT_SID = 'BU96ef4404d77db00764afed35e5067aad';
+const VOICE_INTEGRITY_TRUST_PRODUCT_SID = process.env.TWILIO_VOICE_INTEGRITY_SID || 'BUca98fa7934f45c59d92b635b77ab0a42';
+const BRANDED_CALLING_TRUST_PRODUCT_SID = process.env.TWILIO_BRANDED_CALLING_TRUST_PRODUCT_SID || '';
+
+async function ensureTrustProductAttachment({ productSid, label, phoneSid, verifyOnly, optional = false }) {
+  if (!productSid) {
+    console.log(`[${label}] Skipped — configure TWILIO_BRANDED_CALLING_TRUST_PRODUCT_SID once v4/Console Branded Calling onboarding is approved (https://console.twilio.com/us1/develop/voice/manage/branded-calling).`);
+    return;
+  }
+  const check = await twilioJson(`https://trusthub.twilio.com/v1/TrustProducts/${productSid}/ChannelEndpointAssignments`);
+  if (!check.ok && optional) {
+    console.log(`[${label}] Bundle ${productSid} not ready for assignment (HTTP ${check.status}).`);
+    return;
+  }
+  const bound = (check.data.results || []).some(r => r.channel_endpoint_sid === phoneSid);
+  if (bound) {
+    console.log(`[${label}] Already bound (${productSid})`);
+    return;
+  }
+  if (verifyOnly) {
+    console.log(`[${label}] NOT YET BOUND to ${productSid}`);
+    return;
+  }
+  const add = await twilioJson(
+    `https://trusthub.twilio.com/v1/TrustProducts/${productSid}/ChannelEndpointAssignments`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ ChannelEndpointType: 'phone-number', ChannelEndpointSid: phoneSid })
+    }
+  );
+  if (add.ok) {
+    console.log(`[${label}] Attached (${add.status}): ${add.data.sid || JSON.stringify(add.data)}`);
+  } else if (optional) {
+    console.log(`[${label}] Pending approval / non-fatal (${add.status}): ${add.data?.message || JSON.stringify(add.data)}`);
+  } else {
+    console.log(`[${label}] Attachment status (${add.status}): ${add.data?.message || JSON.stringify(add.data)}`);
+  }
+}
 
 function getAuthHeader() {
   if (!ACCOUNT_SID || !API_KEY_SID || !API_SECRET) {
@@ -106,42 +146,15 @@ async function run() {
     console.log(`[10DLC] NOT YET BOUND to ${MESSAGING_SERVICE_SID}`);
   }
 
-  // 4. Check / Attach CNAM ("RHIVE ROOFING")
-  const cnamCheck = await twilioJson(`https://trusthub.twilio.com/v1/TrustProducts/${CNAM_TRUST_PRODUCT_SID}/ChannelEndpointAssignments`);
-  const inCnam = (cnamCheck.data.results || []).some(r => r.channel_endpoint_sid === phoneSid);
-  if (inCnam) {
-    console.log(`[CNAM] Already bound to "RHIVE ROOFING" (${CNAM_TRUST_PRODUCT_SID})`);
-  } else if (!verifyOnly) {
-    const cnamAdd = await twilioJson(
-      `https://trusthub.twilio.com/v1/TrustProducts/${CNAM_TRUST_PRODUCT_SID}/ChannelEndpointAssignments`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ ChannelEndpointType: 'phone-number', ChannelEndpointSid: phoneSid })
-      }
-    );
-    console.log(`[CNAM] Attached (${cnamAdd.status}): ${cnamAdd.data.sid || JSON.stringify(cnamAdd.data)}`);
-  } else {
-    console.log(`[CNAM] NOT YET BOUND to ${CNAM_TRUST_PRODUCT_SID}`);
-  }
-
-  // 5. Check / Attach SHAKEN/STIR (A-Level Attestation)
-  const stirCheck = await twilioJson(`https://trusthub.twilio.com/v1/TrustProducts/${SHAKEN_STIR_TRUST_PRODUCT_SID}/ChannelEndpointAssignments`);
-  const inStir = (stirCheck.data.results || []).some(r => r.channel_endpoint_sid === phoneSid);
-  if (inStir) {
-    console.log(`[SHAKEN/STIR] Already bound to A-Level Attestation (${SHAKEN_STIR_TRUST_PRODUCT_SID})`);
-  } else if (!verifyOnly) {
-    const stirAdd = await twilioJson(
-      `https://trusthub.twilio.com/v1/TrustProducts/${SHAKEN_STIR_TRUST_PRODUCT_SID}/ChannelEndpointAssignments`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ ChannelEndpointType: 'phone-number', ChannelEndpointSid: phoneSid })
-      }
-    );
-    console.log(`[SHAKEN/STIR] Attached (${stirAdd.status}): ${stirAdd.data.sid || JSON.stringify(stirAdd.data)}`);
-  } else {
-    console.log(`[SHAKEN/STIR] NOT YET BOUND to ${SHAKEN_STIR_TRUST_PRODUCT_SID}`);
+  // 4-7. Check / Attach TrustHub Products (CNAM, SHAKEN/STIR, Voice Integrity, Branded Calling)
+  const trustTargets = [
+    { productSid: CNAM_TRUST_PRODUCT_SID, label: 'CNAM ("RHIVE ROOFING")', optional: false },
+    { productSid: SHAKEN_STIR_TRUST_PRODUCT_SID, label: 'SHAKEN/STIR (A-Level)', optional: false },
+    { productSid: VOICE_INTEGRITY_TRUST_PRODUCT_SID, label: 'Voice Integrity ($0 Anti-Spam)', optional: true },
+    { productSid: BRANDED_CALLING_TRUST_PRODUCT_SID, label: 'Enhanced Branded Calling', optional: true }
+  ];
+  for (const t of trustTargets) {
+    await ensureTrustProductAttachment({ ...t, phoneSid, verifyOnly });
   }
 
   console.log(`[Carrier Shield] Complete for ${targetE164}.`);

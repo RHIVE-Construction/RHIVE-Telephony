@@ -9,11 +9,19 @@
     "messagingServiceSid": "MG9e8bff30d3f2a2807c01157822c3a16d",
     "campaignId": "CQRSSYM",
     "cnamTrustProductSid": "BUaac79dc903c3df8f45cf00d61a376d36",
-    "shakenStirTrustProductSid": "BU96ef4404d77db00764afed35e5067aad"
+    "shakenStirTrustProductSid": "BU96ef4404d77db00764afed35e5067aad",
+    "voiceIntegrityTrustProductSid": "BUca98fa7934f45c59d92b635b77ab0a42",
+    "brandedCallingTrustProductSid": null,
+    "brandedCallingConsoleUrl": "https://console.twilio.com/us1/develop/voice/manage/branded-calling"
   },
   "createdAt": "2026-11-29T23:09:51.407Z",
-  "updatedAt": "2026-11-29T23:09:51.408Z",
-  "milestones": {},
+  "updatedAt": "2026-11-30T16:32:15.941Z",
+  "milestones": {
+    "csr_requested": {
+      "at": "2026-11-30T16:32:15.940Z",
+      "note": "Sent Day-0 CSR, Account# & PIN email from michael@rhiveconstruction.com to help@justcall.io (Gmail ID: 1a22d4cc97c1e80a)"
+    }
+  },
   "slaSummaryHours": {
     "csrTurnaroundHours": null,
     "twilioPortFocHours": null,
@@ -23,5 +31,7 @@
     "cnamPropagationHoursPostFoc": null,
     "totalEndToEndHours": null
   },
-  "notes": []
+  "notes": [
+    "2026-11-30T16:51:16Z — Yashasvi (JustCall Support, Gmail ID 1a22d5e360f8e5f3) confirmed upstream provider request raised for +1-743-887-6637 CSR/PIN (ETA <=24h) and number remains active."
+  ]
 }

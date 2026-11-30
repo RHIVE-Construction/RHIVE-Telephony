@@ -588,8 +588,15 @@ async function runTests() {
 
     const shieldRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/carrier-shield`);
     assert(
-      shieldRes.status === 200 && shieldRes.data.cnam?.displayName === 'RHIVE ROOFING' && shieldRes.data.shakenStir?.attestationLevel === 'A' && shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED',
-      'GET /api/telephony/carrier-shield verifies CNAM ("RHIVE ROOFING"), SHAKEN/STIR ("A"), and 10DLC ("VERIFIED")'
+      shieldRes.status === 200 &&
+      shieldRes.data.cnam?.displayName === 'RHIVE ROOFING' &&
+      shieldRes.data.shakenStir?.attestationLevel === 'A' &&
+      shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED' &&
+      shieldRes.data.voiceIntegrity?.trustProductSid === 'BUca98fa7934f45c59d92b635b77ab0a42' &&
+      shieldRes.data.voiceIntegrity?.status === 'twilio-approved' &&
+      shieldRes.data.brandedCalling?.longDisplayName === 'R-HIVE Construction Roofing' &&
+      shieldRes.data.brandedCalling?.callReason === 'Roof Quote & Project Update',
+      'GET /api/telephony/carrier-shield verifies 5-shield registry (CNAM, SHAKEN/STIR A, 10DLC, Voice Integrity, Branded Calling)'
     );
 
     const invJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'aqua_invariants.json'), 'utf8'));
@@ -860,7 +867,11 @@ async function runTests() {
     const missingWhisperRes = await axios.get(`http://localhost:${TEST_PORT}/audio/whisper/nonexistent_clip_id.wav`, { validateStatus: () => true });
     assert(missingWhisperRes.status === 404, 'GET /audio/whisper/:clipId.wav returns 404 cleanly on unknown/expired clip');
 
-    const sweepDryRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-nightly-sweep`, { dryRun: true, limit: 3 });
+    const sweepDryRes = await axios.post(
+      `http://localhost:${TEST_PORT}/api/telephony/aqua-nightly-sweep`,
+      { dryRun: true, limit: 3 },
+      { headers: { 'X-Rhive-Scheduler-Token': 'local-test-scheduler-token' } }
+    );
     assert(
       sweepDryRes.status === 200 && sweepDryRes.data.success === true && sweepDryRes.data.dryRun === true,
       `POST /api/telephony/aqua-nightly-sweep dryRun succeeds (recordingsAudited: ${sweepDryRes.data.recordingsAudited})`

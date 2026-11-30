@@ -43,7 +43,10 @@ function defaultState() {
       messagingServiceSid: 'MG9e8bff30d3f2a2807c01157822c3a16d',
       campaignId: 'CQRSSYM',
       cnamTrustProductSid: 'BUaac79dc903c3df8f45cf00d61a376d36',
-      shakenStirTrustProductSid: 'BU96ef4404d77db00764afed35e5067aad'
+      shakenStirTrustProductSid: 'BU96ef4404d77db00764afed35e5067aad',
+      voiceIntegrityTrustProductSid: 'BUca98fa7934f45c59d92b635b77ab0a42',
+      brandedCallingTrustProductSid: null,
+      brandedCallingConsoleUrl: 'https://console.twilio.com/us1/develop/voice/manage/branded-calling'
     },
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),

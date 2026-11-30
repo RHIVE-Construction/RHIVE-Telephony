@@ -63,8 +63,15 @@ async function verifyProduction() {
 
   const shieldRes = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/carrier-shield`);
   assert(
-    shieldRes.status === 200 && shieldRes.data.cnam?.displayName === 'RHIVE ROOFING' && shieldRes.data.shakenStir?.attestationLevel === 'A' && shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED',
-    `GET /api/telephony/carrier-shield confirms CNAM ("RHIVE ROOFING"), SHAKEN/STIR ("A"), and 10DLC ("VERIFIED")`
+    shieldRes.status === 200 &&
+    shieldRes.data.cnam?.displayName === 'RHIVE ROOFING' &&
+    shieldRes.data.shakenStir?.attestationLevel === 'A' &&
+    shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED' &&
+    shieldRes.data.voiceIntegrity?.trustProductSid === 'BUca98fa7934f45c59d92b635b77ab0a42' &&
+    shieldRes.data.voiceIntegrity?.status === 'twilio-approved' &&
+    shieldRes.data.brandedCalling?.longDisplayName === 'R-HIVE Construction Roofing' &&
+    shieldRes.data.brandedCalling?.callReason === 'Roof Quote & Project Update',
+    `GET /api/telephony/carrier-shield confirms 5-shield registry (CNAM "RHIVE ROOFING", SHAKEN/STIR "A", 10DLC "VERIFIED", Voice Integrity, Branded Calling)`
   );
 
   // 4. Live Phonetic Normalization ("R-hive's AI Roof Specialist" -> "R-HIVE's AI Roof Specialist") & Active AQuA Clusters

@@ -176,7 +176,7 @@ function isAuthorizedSchedulerRequest(req) {
   if (!secretSeed) return false;
   const expected = crypto.createHmac('sha256', secretSeed).update('rhive-aqua-nightly-sweep').digest('hex').slice(0, 32);
   const provided = String(req.headers['x-rhive-scheduler-token'] || '').trim();
-  return Boolean(provided && timingSafeCompare(provided, expected));
+  return Boolean(provided && verifyPasskeyConstantTime(provided, expected));
 }
 
 // Rate limiting & anti-bruteforce gate for authentication attempts
@@ -5230,6 +5230,29 @@ class CallSession {
         turnComplete: true
       });
 
+      // 2-Tier First-Audio Watchdog: cure rare silent Gemini Live stalls post-setupComplete
+      const watchdogGreeting = (!this.isOutboundHoney && this.selection !== 'transfer_fallback_kara' && this.selection !== 'transfer_fallback_michael')
+        ? `Speak your opening greeting aloud immediately: "${chosenGreeting}"`
+        : 'Speak your opening line aloud right now.';
+      this.firstAudioNudgeTimer = setTimeout(() => {
+        if (this.isClosed || this.honeyAudioChunksSent > 0 || !this.geminiSession || !this.isGeminiReady) return;
+        console.warn(`[CallSession ${this.callSid}] First-audio watchdog nudge at 2600ms (0 frames) — re-prompting opening greeting.`);
+        this.geminiSession.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: applyG2pBrandLock(watchdogGreeting) }] }],
+          turnComplete: true
+        }).catch(() => {});
+      }, 2600);
+      this.firstAudioRescueTimer = setTimeout(() => {
+        if (this.isClosed || this.honeyAudioChunksSent > 0) return;
+        console.warn(`[CallSession ${this.callSid}] First-audio hard timeout at 5200ms (0 frames) — closing stream for Zero-Dead-Air /voice-stream-fallback rescue.`);
+        if (typeof recordAquaGeminiHandshake === 'function') recordAquaGeminiHandshake(false, 'first_audio_watchdog_timeout_5200ms');
+        try {
+          if (this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
+            this.twilioWs.close(1011, 'First-audio watchdog timeout');
+          }
+        } catch (_) {}
+      }, 5200);
+
       // Parallel background enrichment: if Firestore resolves a caller profile/VIP match AFTER connect, inject silently without blocking greeting
       coldLookupPromise.then(async ({ profileResult }) => {
         if (!profileResult || this.isClosed || !this.geminiSession || !this.isGeminiReady) return;
@@ -6851,6 +6874,8 @@ class CallSession {
     this.sessionData.falseBargeInRecoveredCount = this.falseBargeInRecoveredCount || 0;
     this.sessionData.firstAudioLatencyMs = this.firstAudioLatencyMs;
 
+    if (this.firstAudioNudgeTimer) { clearTimeout(this.firstAudioNudgeTimer); this.firstAudioNudgeTimer = null; }
+    if (this.firstAudioRescueTimer) { clearTimeout(this.firstAudioRescueTimer); this.firstAudioRescueTimer = null; }
     console.log('[CallSession ' + this.callSid + '] Call ended. Closing Gemini stream and archiving to Google Drive...');
     if (this.geminiSession) {
       try { this.geminiSession.close(); } catch(e) {}
@@ -10725,6 +10750,26 @@ app.get('/api/telephony/carrier-shield', (req, res) => {
       campaignStatus: 'VERIFIED',
       assignedNumbers: ['+18398676637', '+18017833317']
     },
+    voiceIntegrity: {
+      trustProductSid: 'BUca98fa7934f45c59d92b635b77ab0a42',
+      policySid: 'RN5b3660f9598883b1df4e77f77acefba0',
+      status: 'twilio-approved',
+      costPerCall: '$0.00',
+      analyticsNetworks: ['AT&T / Hiya', 'T-Mobile / First Orion', 'Verizon / TNS'],
+      assignedNumbers: ['+18398676637', '+18017833317']
+    },
+    brandedCalling: {
+      trustProductSid: process.env.TWILIO_BRANDED_CALLING_TRUST_PRODUCT_SID || null,
+      policySid: 'RNf46975ef6ab3a1a6a4244b58dd106a11',
+      status: process.env.TWILIO_BRANDED_CALLING_TRUST_PRODUCT_SID ? 'configured' : 'console_or_v4_onboarding_required',
+      displayName: 'RHIVE ROOFING',
+      longDisplayName: 'R-HIVE Construction Roofing',
+      callReason: 'Roof Quote & Project Update',
+      logoUrl: 'https://rhive-quantum-quoter.web.app/rhive-logo-black.png',
+      estimatedFeePerDeliveredCall: '~$0.12',
+      consoleUrl: 'https://console.twilio.com/us1/develop/voice/manage/branded-calling',
+      v4UpgradeFormUrl: 'https://airtable.com/appU2UfGNjztpFOeu/pagdvnRAJdjGjkPEO/form'
+    },
     recommendedCanaryPortFromJustCall: '+17438876637'
   });
 });
@@ -10951,6 +10996,7 @@ app.get('/health', (req, res) => {
     greetingShieldMs: 2500,
     sustainedBargeInMs: 240,
     falseInterruptionAutoResumeMs: 1500,
+    firstAudioWatchdogMs: 2600,
     executiveModeratorSpace: EXECUTIVE_SYNC_SPACE,
     geminiKeyConfigured,
     aquaStatus: (geminiKeyConfigured && aquaTelemetryState.lastGeminiHandshakeOk !== false) ? 'ANSWERING_READY' : 'DEGRADED_FALLBACK_ARMED',
