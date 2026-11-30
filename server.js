@@ -34,7 +34,7 @@ const { google } = require('googleapis');
 const googleAuthClient = new (require('google-auth-library').OAuth2Client)();
 const { fetchGoogleContacts, lookupContactByPhone: lookupGoogleContact } = require('./services/googleContacts');
 const { normalizeRoofingTranscript, normalizeRoofingWithReport, applyG2pBrandLock, SPECIALIST_SUBAGENTS, NON_BLOCKING_TOOL_SCHEDULING } = require('./services/roofingLexicon');
-const { syncVipDirectory, matchVipOrCustomer, getVipDirectorySummary } = require('./services/vipDirectory');
+const { syncVipDirectory, matchVipOrCustomer, getVipDirectorySummary, evaluateTransferAttempt } = require('./services/vipDirectory');
 const {
   EXECUTIVE_SYNC_SPACE,
   KARA_USER_MENTION,
@@ -483,6 +483,10 @@ async function lookupContactByPhone(rawPhone) {
 async function saveOrUpdateContactProfile({ phone, callerName, companyName, invoiceNumber, propertyAddress, reason, callSid }) {
   const db = initFirestore();
   if (!db || !phone || phone === 'Unknown' || phone.startsWith('SIM_')) return null;
+  if (typeof isInternalTestPhone === 'function' && isInternalTestPhone(phone)) {
+    console.log(`[Firestore CRM] Skipped contact mutation for internal test phone ${phone}.`);
+    return null;
+  }
 
   const phoneE164 = phone.startsWith('+') ? phone : ('+' + phone.replace(/[^0-9]/g, ''));
   const phoneDigits = normalizePhoneDigits(phone);
@@ -1301,6 +1305,14 @@ if (fs.existsSync(DRIVE_KEY_FILE)) {
  * Executes standard live flows and triggers, but automatically purges calendar events after 1 hour.
  */
 const MICHAEL_PERSONAL_PHONE = '+18019284434';
+const INTERNAL_TEST_PHONES_10 = new Set(['8019284434', '7275376637', '8017833317']);
+
+function isInternalTestPhone(phone) {
+  if (!phone) return false;
+  const digits = String(phone).replace(/[^0-9]/g, '');
+  const ten = digits.length >= 10 ? digits.slice(-10) : digits;
+  return INTERNAL_TEST_PHONES_10.has(ten);
+}
 
 function isMichaelPersonalTest(phone) {
   if (!phone) return false;
@@ -1854,6 +1866,126 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+function buildTransferQueryParams(options) {
+  const {
+    callSid,
+    targetNumber,
+    targetSpecialist = 'Michael Robinson',
+    targetEntity = 'our project design team',
+    departmentLabel = 'our project design team',
+    askedForPerson = 'none',
+    callerName = 'Caller',
+    companyName = '',
+    invoiceNumber = '',
+    reason = 'General inquiry',
+    vipNote = '',
+    afterHours = false,
+    propertyAddress = 'Property on file',
+    callerPhone,
+    selection = '1'
+  } = options;
+  const opt = getOptionNumber(reason, selection, departmentLabel);
+  const qParams = new URLSearchParams({
+    callSid: callSid,
+    target: targetSpecialist,
+    targetEntity: targetEntity,
+    departmentLabel: departmentLabel,
+    askedForPerson: askedForPerson,
+    targetNumber: targetNumber,
+    callerName: callerName,
+    companyName: companyName,
+    invoiceNumber: invoiceNumber,
+    reason: reason,
+    vipNote: vipNote,
+    afterHours: afterHours ? 'true' : 'false',
+    propertyAddress: propertyAddress,
+    callerPhone: callerPhone || '',
+    option: String(opt)
+  }).toString();
+  return { opt, qParams, xmlQParams: qParams.replace(/&/g, '&amp;') };
+}
+
+/**
+ * Starts Flash TTS whisper warm-up AND places the outbound specialist dial immediately
+ * (while Honey is still finishing her handoff sentence), saving ~4-6s of caller hold wait.
+ */
+async function preDialSpecialistForTransfer(options) {
+  const {
+    callSid,
+    targetNumber,
+    targetSpecialist = 'Michael Robinson',
+    callerName = 'Caller',
+    companyName = '',
+    invoiceNumber = '',
+    reason = 'General inquiry',
+    vipNote = '',
+    afterHours = false,
+    propertyAddress = 'Property on file',
+    callerPhone
+  } = options || {};
+
+  if (!callSid || callSid.startsWith('TEST_') || callSid.startsWith('SIM_') || isSyntheticCallSid(callSid)) {
+    return null;
+  }
+  if (callerPhone === '+18017833317' || isSimulationOrTest(callerPhone)) {
+    return null;
+  }
+
+  const host = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+  const cleanSid = callSid.replace(/[^a-zA-Z0-9_-]/g, '');
+  const confName = `RHIVE_${cleanSid}`;
+  const { qParams } = buildTransferQueryParams(options);
+
+  if (GEMINI_API_KEY && process.env.NODE_ENV !== 'test') {
+    const targetFirstName = String(targetSpecialist || '').toLowerCase().includes('kara') ? 'Kara' : 'Michael';
+    const plainWhisper = buildScreenWhisperSpokenText({
+      targetFirstName,
+      callerName,
+      companyName,
+      invoiceNumber,
+      propertyAddress,
+      reason,
+      vipNote,
+      isAfterHours: afterHours
+    });
+    synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: 9000 }).catch(() => {});
+  }
+
+  try {
+    const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
+    const outboundData = querystring.stringify({
+      To: targetNumber,
+      From: TWILIO_NUMBER,
+      Url: `https://${host}/screen-whisper?${qParams}&conf=${confName}`,
+      StatusCallback: `https://${host}/screen-status-callback?${qParams}&conf=${confName}`,
+      StatusCallbackEvent: 'completed',
+      Timeout: 45
+    });
+
+    const outboundRes = await axios.post(
+      'https://api.twilio.com/2010-04-01/Accounts/' + TWILIO_ACCOUNT_SID + '/Calls.json',
+      outboundData,
+      {
+        headers: {
+          'Authorization': authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        timeout: 8000
+      }
+    );
+
+    const outboundCallSid = outboundRes.data?.sid || null;
+    if (outboundCallSid) {
+      runtimeState.setOutboundScreeningSid(callSid, outboundCallSid);
+    }
+    console.log(`[Pre-Dial Specialist] Outbound screening call ${outboundCallSid} dispatched immediately for ${callSid} -> ${targetNumber} (${targetSpecialist})`);
+    return { conference: confName, outboundCallSid };
+  } catch (err) {
+    console.error('[Pre-Dial Specialist Error]', err.response?.data || err.message);
+    return null;
+  }
+}
+
 /**
  * Executes a warm screened interactive transfer (Live Whisper) to Michael or Kara Robinson.
  * Twilio dials the specialist with a whisper URL. The specialist hears who is calling and why,
@@ -1876,7 +2008,9 @@ async function executeScreenedTransfer(options) {
     afterHours = false,
     propertyAddress = 'Property on file',
     callerPhone,
-    selection = '1'
+    selection = '1',
+    preDialPromise = null,
+    preDialedOutboundSid = null
   } = options;
 
   if (!callSid || callSid.startsWith('TEST_') || callSid.startsWith('SIM_')) {
@@ -1885,26 +2019,7 @@ async function executeScreenedTransfer(options) {
   }
 
   const host = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
-  const opt = getOptionNumber(reason, selection, departmentLabel);
-
-  const qParams = new URLSearchParams({
-    callSid: callSid,
-    target: targetSpecialist,
-    targetEntity: targetEntity,
-    departmentLabel: departmentLabel,
-    askedForPerson: askedForPerson,
-    targetNumber: targetNumber,
-    callerName: callerName,
-    companyName: companyName,
-    invoiceNumber: invoiceNumber,
-    reason: reason,
-    vipNote: vipNote,
-    afterHours: afterHours ? 'true' : 'false',
-    propertyAddress: propertyAddress,
-    callerPhone: callerPhone || '',
-    option: String(opt)
-  }).toString();
-  const xmlQParams = qParams.replace(/&/g, '&amp;');
+  const { opt, qParams, xmlQParams } = buildTransferQueryParams(options);
 
   // If automated test rig (+18017833317) is testing, redirect to fallback to verify logic without ringing personal cell phones
   if (callerPhone === '+18017833317') {
@@ -1955,8 +2070,7 @@ async function executeScreenedTransfer(options) {
 
     const postData = querystring.stringify({ Twiml: twiml });
 
-    // 1. Move caller into Conference playing hold music
-    await axios.post(
+    const moveCallerPromise = axios.post(
       'https://api.twilio.com/2010-04-01/Accounts/' + TWILIO_ACCOUNT_SID + '/Calls/' + callSid + '.json',
       postData,
       {
@@ -1968,48 +2082,21 @@ async function executeScreenedTransfer(options) {
       }
     );
 
-    // 2. Outbound screened call to specialist (Kara or Michael)
-    // Note: Twilio REST API Calls.json accepts 'initiated', 'ringing', 'answered', 'completed' for StatusCallbackEvent;
-    // terminal CallStatus values ('busy', 'no-answer', 'failed', 'canceled') are delivered on the 'completed' event (prevents Warning 21626).
-    // Pre-warm Honey's authentic Flash TTS whisper clip in background while Twilio dials specialist
-    if (GEMINI_API_KEY && process.env.NODE_ENV !== 'test') {
-      const targetFirstName = String(targetSpecialist || '').toLowerCase().includes('kara') ? 'Kara' : 'Michael';
-      const plainWhisper = buildScreenWhisperSpokenText({
-        targetFirstName,
-        callerName,
-        companyName,
-        invoiceNumber,
-        propertyAddress,
-        reason,
-        vipNote,
-        isAfterHours: afterHours
-      });
-      synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: 9000 }).catch(() => {});
+    let resolvedPreDial = null;
+    if (preDialPromise) {
+      const [, pd] = await Promise.all([moveCallerPromise, preDialPromise.catch(() => null)]);
+      resolvedPreDial = pd;
+    } else if (preDialedOutboundSid || (await runtimeState.getOutboundScreeningSid(callSid))) {
+      await moveCallerPromise;
+      resolvedPreDial = { conference: confName, outboundCallSid: preDialedOutboundSid || (await runtimeState.getOutboundScreeningSid(callSid)) };
+    } else {
+      const [, pd] = await Promise.all([moveCallerPromise, preDialSpecialistForTransfer(options)]);
+      resolvedPreDial = pd;
     }
 
-    const outboundData = querystring.stringify({
-      To: targetNumber,
-      From: TWILIO_NUMBER,
-      Url: `https://${host}/screen-whisper?${qParams}&conf=${confName}`,
-      StatusCallback: `https://${host}/screen-status-callback?${qParams}&conf=${confName}`,
-      StatusCallbackEvent: 'completed',
-      Timeout: 45
-    });
-
-    const outboundRes = await axios.post(
-      'https://api.twilio.com/2010-04-01/Accounts/' + TWILIO_ACCOUNT_SID + '/Calls.json',
-      outboundData,
-      {
-        headers: {
-          'Authorization': authHeader,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        timeout: 8000
-      }
-    );
-
-    console.log(`[Screened Transfer] Conference ${confName} (Hold Opt ${opt}) started for caller ${callSid}, outbound screening call ${outboundRes.data?.sid} dispatched to ${targetNumber} (${targetSpecialist})`);
-    return { conference: confName, outboundCallSid: outboundRes.data?.sid };
+    const finalOutSid = resolvedPreDial?.outboundCallSid || preDialedOutboundSid || null;
+    console.log(`[Screened Transfer] Conference ${confName} (Hold Opt ${opt}) started for caller ${callSid}, outbound screening call ${finalOutSid} dispatched to ${targetNumber} (${targetSpecialist})`);
+    return { conference: confName, outboundCallSid: finalOutSid };
   } catch(err) {
     console.error('[Screened Transfer Error]', err.response?.data || err.message);
     return null;
@@ -4481,7 +4568,7 @@ const AGENT_PROFILES = {
                 },
                 bypassScreening: {
                   type: 'BOOLEAN',
-                  description: 'Set to true for recognized VIP Commercial Accounts (e.g. UNPHC, PPC, Wadman, Larry H Miller), existing customers, or any legitimate caller who prefers to speak directly with a representative when screening cannot cleanly extract details.'
+                  description: 'Set to true ONLY after a verified VIP account match or AFTER you have already asked the 1-question Name/Company/Purpose check once and the caller replied (even if unclear). Never set true on an unscreened first turn.'
                 }
               },
               required: []
@@ -5327,7 +5414,14 @@ class CallSession {
       clearTimeout(this.pendingTransferTimer);
       this.pendingTransferTimer = null;
     }
-    const run = () => {
+    const run = async () => {
+      if (opts.callSid && !opts.callSid.startsWith('SIM_') && !isSyntheticCallSid(opts.callSid)) {
+        const alreadyDisconnected = await runtimeState.isCallerDisconnected(opts.callSid);
+        if (alreadyDisconnected) {
+          console.log(`[CallSession ${this.callSid}] Aborting transfer dispatch (${triggerSource}) because inbound caller already disconnected.`);
+          return;
+        }
+      }
       console.log(`[CallSession ${this.callSid}] 🚀 Executing event-driven screened transfer (${triggerSource}, drain=${drainMs}ms).`);
       executeScreenedTransfer(opts);
     };
@@ -6114,7 +6208,7 @@ class CallSession {
         // 1. STRICT ANTI-SPAM & VENDOR SOLICITOR QUARANTINE GATE (checked FIRST so cold sales & Google Listing robocalls NEVER bypass)
         const auditString = `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
         const isSolicitor = detectScamRobocallText(auditString).isScamRobocall ||
-          /\b(seo|software sales|marketing agency|leads|lead gen|recruiting|staffing|telemarket|pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|materials supplier|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i.test(auditString);
+          /\b(seo|software sales|marketing agency|leads|lead gen|roofing leads|homeowner leads|storm leads|appointment setting|pay per appointment|digital marketing|google ads|facebook ads|website redesign|ranking on google|google maps|unclaimed listing|business funding|merchant cash advance|payroll services|workers comp(?:ensation)? quote|fleet tracking|solar partnership|voice broadcast|recruiting|staffing|telemarket|pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|materials supplier|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i.test(auditString);
         if (isSolicitor) {
           this.sessionData.isScamRobocall = true;
           this.sessionData.scamReason = detectScamRobocallText(auditString).matchedSignal || 'solicitor_quarantine';
@@ -6126,44 +6220,48 @@ class CallSession {
           };
         }
 
-        // 2. SILENT VIP COMMERCIAL ACCOUNT & KNOWN CUSTOMER FAST-PASS + ANTI-STONEWALL ESCALATION VALVE
-        const vipMatch = this.sessionData.vipMatch?.matched
-          ? this.sessionData.vipMatch
-          : matchVipOrCustomer({
-              phone: this.callerPhone,
-              callerName: rawCallerName,
-              companyName,
-              propertyAddress,
-              reason: rawReason,
-              transcript: callerSpokenText
-            });
-        if (vipMatch.matched) {
+        // 2. SILENT VIP COMMERCIAL ACCOUNT & KNOWN CUSTOMER FAST-PASS + STIR/SHAKEN HARDENING
+        const gateEval = evaluateTransferAttempt({
+          callerPhone: this.callerPhone,
+          stirVerstat: this.sessionData.stirVerstat,
+          screeningAttempts: this.screeningAttempts,
+          args: { ...args, companyName, reason: rawReason },
+          callerSpokenText,
+          sessionData: this.sessionData,
+          existingVipMatch: this.sessionData.vipMatch
+        });
+        const {
+          vipMatch,
+          isStirFailed,
+          isVerifiedVip,
+          isGenericName,
+          isGenericReason,
+          shouldEnforceAttempt1Screening
+        } = gateEval;
+        this.screeningAttempts = gateEval.screeningAttempts;
+        if (isVerifiedVip) {
           this.sessionData.vipMatch = vipMatch;
           if (!companyName && vipMatch.accountName) companyName = vipMatch.accountName;
-          console.log(`[CallSession ${this.callSid}] 🌟 VIP Fast-Pass Authorized (${vipMatch.tier} via ${vipMatch.matchedBy}): ${vipMatch.accountName}`);
+          console.log(`[CallSession ${this.callSid}] 🌟 VIP Fast-Pass Authorized (${vipMatch.tier} via ${vipMatch.matchedBy}, conf=${vipMatch.matchConfidence || 'exact'}): ${vipMatch.accountName}`);
+        } else if (vipMatch.matched && isStirFailed) {
+          console.warn(`[CallSession ${this.callSid}] STIR/SHAKEN validation failed (${this.sessionData.stirVerstat}); suppressing automatic VIP fast-pass for ${vipMatch.accountName}.`);
         }
 
-        this.screeningAttempts = (this.screeningAttempts || 0) + 1;
-        const wantsHumanBypass = Boolean(args?.bypassScreening) ||
-          vipMatch.matched ||
-          this.screeningAttempts >= 2 ||
-          /\b(live person|representative|customer service|human|operator|speak to kara|talk to kara|speak to michael|talk to michael|transfer me|put me through)\b/i.test(callerSpokenText);
-
-        // 3. POLITE 1-QUESTION SCREENING ONLY FOR UNKNOWN NON-VIP CALLERS ON FIRST ATTEMPT
-        const isGenericName = !rawCallerName ||
-          /^(caller|customer|unknown|anonymous|user|homeowner|n\/?a|none|someone|person|guest|client)$/i.test(rawCallerName);
-        if (isGenericName && !wantsHumanBypass) {
-          console.log(`[CallSession ${this.callSid}] Asking 1 polite name/company check before transferring unknown caller.`);
+        // 3. MANDATORY 1-QUESTION SCREENING FOR UNKNOWN NON-VIP CALLERS ON ATTEMPT 1
+        // Ignores premature bypassScreening=true or "transfer me" phrasing until the caller has been asked once.
+        // On Attempt 2+, as long as they are not a solicitor, route them through cleanly even if details are partial/unclear.
+        if (shouldEnforceAttempt1Screening) {
+          console.log(`[CallSession ${this.callSid}] Enforcing Attempt-1 screening check (name="${rawCallerName}", company="${companyName}", reason="${rawReason}").`);
           return {
             transferInitiated: false,
-            error: 'MISSING_CALLER_NAME',
-            instruction: 'Ask AT MOST ONE warm, quick anti-solicitation question (NEVER say "happy to" or "help", and NEVER require a street address to transfer): "Of course! Let me get you connected—who may I say is calling, and what company or property is this regarding?" Once they give their name and company/property or purpose, IMMEDIATELY call transfer_to_specialist with bypassScreening: true.'
+            error: 'MISSING_CALLER_CONTEXT',
+            instruction: 'Ask AT MOST ONE warm, quick screening question (NEVER say "happy to" or "help", and NEVER require a street address): "Of course! Let me get you connected—who may I say is calling, what company or property are you with, and what is this regarding?" Once they reply—even if partial or slightly unclear—immediately call transfer_to_specialist with whatever they gave.'
           };
         }
 
         const callerName = (!isGenericName ? rawCallerName : (vipMatch.matchedContactName || 'Direct Caller'));
-        let reason = rawReason || 'your call';
-        if (!rawReason && invoiceNumber) {
+        let reason = !isGenericReason ? rawReason : (rawReason && !/^(your call|their call)$/i.test(rawReason) ? rawReason : 'a direct transfer request');
+        if (isGenericReason && invoiceNumber) {
           reason = `Invoice #${invoiceNumber} inquiry`;
         } else if (invoiceNumber && !reason.toLowerCase().includes(invoiceNumber.toLowerCase())) {
           reason = `${reason} (Invoice #${invoiceNumber})`;
@@ -6224,10 +6322,11 @@ class CallSession {
         this.sessionData.transferReason = sanitizeCustomerFacingTopic(reason);
         this.sessionData.leadType = vipMatch.matched ? `VIP Fast-Pass (${vipMatch.tier})` : 'Trade Partner / Administrative Transfer';
 
+        const wantsHumanBypass = isVerifiedVip || this.screeningAttempts >= 2;
         // AFTER-HOURS & QUOTE TRIAGE FLOW (NEVER block VIP Commercial Accounts or explicit human pass-through!)
         const isAfterHoursCall = !isWithinBusinessHours();
         const isEmergency = this.selection === '2' || /leak|water|drip|tarp|emergency|flood/i.test(`${reason} ${callerSpokenText}`);
-        const isQuoteInquiry = !vipMatch.matched && !wantsHumanBypass && !isEmergency && (this.selection === '1' || /quote|estimate|design|bid|new roof|replace/i.test(reason) || departmentLabel.includes('design') || departmentLabel.includes('estimation'));
+        const isQuoteInquiry = !isVerifiedVip && !wantsHumanBypass && !isEmergency && (this.selection === '1' || /quote|estimate|design|bid|new roof|replace/i.test(reason) || departmentLabel.includes('design') || departmentLabel.includes('estimation'));
 
         // 1. QUOTE FLOW DIRECT TO FALLBACK (ONLY for non-VIP residential quote inquiries — NEVER sends premature SMS before caller chooses an option!)
         if (isQuoteInquiry) {
@@ -6271,9 +6370,19 @@ class CallSession {
 
         const spokenTarget = explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : departmentLabel);
         const cleanTransferReason = sanitizeCustomerFacingTopic(reason);
-        const vipWhisperNote = vipMatch.matched
-          ? (vipMatch.tier === 'VIP_COMMERCIAL' ? 'They are a VIP commercial account.' : 'They are an existing customer on file.')
-          : '';
+        let vipWhisperNote = '';
+        if (vipMatch.matched) {
+          if (vipMatch.matchConfidence === 'fuzzy') {
+            vipWhisperNote = `Possible match for ${vipMatch.accountName} (audio was slightly unclear).`;
+          } else {
+            vipWhisperNote = vipMatch.tier === 'VIP_COMMERCIAL'
+              ? 'They are a VIP commercial account.'
+              : 'They are an existing customer on file.';
+          }
+        }
+        if (isStirFailed) {
+          vipWhisperNote = `${vipWhisperNote ? vipWhisperNote + ' ' : ''}Note: carrier caller ID verification failed.`.trim();
+        }
         const transferOptions = {
           callSid: this.callSid,
           targetNumber: targetCell,
@@ -6291,6 +6400,12 @@ class CallSession {
           callerPhone: this.callerPhone,
           selection: this.selection
         };
+
+        // Start outbound dial + Flash TTS whisper pre-warm IMMEDIATELY in parallel with Honey's handoff sentence
+        // (eliminates ~4-6s of sequential handoff lag before the specialist's phone starts ringing).
+        if (!isSimulationOrTest(this.callerPhone) && this.callerPhone !== '+18017833317' && !isSyntheticCallSid(this.callSid)) {
+          transferOptions.preDialPromise = preDialSpecialistForTransfer(transferOptions);
+        }
 
         // Graceful handoff script:
         // - After Hours (specific person): "OK Susan, our office is currently closed. However, let me see if I can get a hold of Kara for you. Please hold for just a moment..."
@@ -12142,12 +12257,28 @@ app.all('/ivr-select', (req, res) => {
 '</Response>');
 });
 
-// Twilio Status Callback Endpoint (Triggers post-call sync to Google Drive)
+// Twilio Status Callback Endpoint (Triggers post-call sync to Google Drive & cancels orphaned outbound screening legs)
 app.post('/status-callback', async (req, res) => {
-  const callSid = req.body.CallSid;
-  const callerPhone = req.body.From;
-  const callDuration = req.body.CallDuration;
-  console.log('[Twilio Status Callback] Call ' + callSid + ' completed (Duration: ' + callDuration + 's, Caller: ' + callerPhone + ')');
+  const callSid = req.body.CallSid || req.query.CallSid || '';
+  const callerPhone = req.body.From || req.query.From || '';
+  const callDuration = req.body.CallDuration || req.query.CallDuration || '0';
+  const callStatus = String(req.body.CallStatus || req.query.CallStatus || 'completed').toLowerCase();
+  console.log('[Twilio Status Callback] Call ' + callSid + ' ' + callStatus + ' (Duration: ' + callDuration + 's, Caller: ' + callerPhone + ')');
+
+  if (callSid && ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(callStatus)) {
+    runtimeState.markCallerDisconnected(callSid);
+    try {
+      const [outSid, wasAccepted] = await Promise.all([
+        runtimeState.getOutboundScreeningSid(callSid),
+        runtimeState.isTransferAccepted(callSid)
+      ]);
+      if (outSid && !wasAccepted) {
+        console.log(`[Twilio Status Callback] Inbound caller ${callSid} disconnected before accept -> terminating orphaned outbound screening leg ${outSid}.`);
+        terminateTwilioCall(outSid).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   res.status(200).send('<Response/>');
 });
 
@@ -12230,7 +12361,7 @@ app.all('/screen-whisper', async (req, res) => {
       vipNote,
       isAfterHours
     });
-    const ttsRes = await synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: forceFlashTts ? 9000 : 2800 });
+    const ttsRes = await synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: forceFlashTts ? 9000 : 350 });
     if (ttsRes.ok && ttsRes.clipId) {
       const protocol = host.includes('localhost') ? 'http' : 'https';
       primaryWhisperTag = `<!-- flash-tts-laomedeia (${ttsRes.model}) -->\n        <Play>${protocol}://${host}/audio/whisper/${ttsRes.clipId}.wav</Play>`;
@@ -12286,6 +12417,15 @@ app.all('/screen-decision', async (req, res) => {
   console.log(`[Screen Decision] Recipient input: Digits="${digits}", Speech="${speech}", Retry=${retryCount}, NoAnswer=${req.query.noAnswer}, Conf="${confName}", CallSid="${callSid}"`);
 
   res.type('text/xml');
+
+  if (callSid && (await runtimeState.isCallerDisconnected(callSid))) {
+    console.log(`[Screen Decision] Inbound caller ${callSid} already disconnected while holding. Ending screening leg cleanly.`);
+    return res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say voice="Google.en-US-Neural2-F">Sorry, the caller disconnected while holding.</Say>
+    <Hangup/>
+</Response>`);
+  }
 
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query || {})) {
@@ -12410,8 +12550,9 @@ app.all('/screen-decision', async (req, res) => {
   // 6. Recipient explicitly rejected/denied/declined (2 / "reject" / "deny" / "disregard"), voicemail answered, or full ring window timed out
   // Immediately take caller off hold music and return them straight to Honey Live (/transfer-fallback) BEFORE hanging up screening leg!
   console.log(`[Screen Decision] Specialist rejected/declined, voicemail, or timed out (ExplicitDecline=${isExplicitDecline}, Voicemail=${isVoicemailGreeting}, NoAnswer=${isNoAnswerTimeout}). Pulling caller ${callSid} off hold straight back to Honey.`);
-  if (callSid && !callSid.startsWith('SIM_') && !transferFallbackTriggeredSids.has(callSid)) {
-    addToBoundedSet(transferFallbackTriggeredSids, callSid, 300);
+  const alreadyDisconnected = callSid ? (await runtimeState.isCallerDisconnected(callSid)) : false;
+  if (callSid && !alreadyDisconnected && !callSid.startsWith('SIM_') && !runtimeState.hasFallbackTriggered(callSid)) {
+    runtimeState.markFallbackTriggered(callSid);
     const qParams = new URLSearchParams(req.query).toString();
     const xmlQParams = qParams.replace(/&/g, '&amp;');
     const redirectTwiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Redirect>https://${host}/transfer-fallback?${xmlQParams}</Redirect></Response>`;
@@ -12485,12 +12626,13 @@ app.all('/screen-status-callback', async (req, res) => {
   res.type('text/xml').send('<Response/>');
 });
 
-app.all('/transfer-completed', (req, res) => {
+app.all('/transfer-completed', async (req, res) => {
   const dialStatus = req.body.DialCallStatus || req.query.DialCallStatus || '';
   const dialDuration = parseInt(req.body.DialCallDuration || req.query.DialCallDuration || 0, 10);
+  const callStatus = String(req.body.CallStatus || req.query.CallStatus || '').toLowerCase();
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
 
-  console.log(`[Transfer Completed] DialCallStatus="${dialStatus}", Duration=${dialDuration}s`);
+  console.log(`[Transfer Completed] DialCallStatus="${dialStatus}", CallStatus="${callStatus}", Duration=${dialDuration}s`);
 
   const rawSid = req.body.CallSid || req.query.callSid || req.body.callSid || '';
   const callSid = (Array.isArray(rawSid) ? rawSid[0] : rawSid).split(',')[0].trim();
@@ -12505,6 +12647,25 @@ app.all('/transfer-completed', (req, res) => {
         session.sessionData.callDuration = `${Math.floor(dialDuration / 60)}m ${dialDuration % 60}s`;
       }
     }
+    return res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Hangup/>
+</Response>`);
+  }
+
+  // If inbound caller hung up while on hold (CallStatus === 'completed'), cancel any unaccepted outbound screening leg & hang up cleanly
+  if (callStatus === 'completed' && callSid) {
+    runtimeState.markCallerDisconnected(callSid);
+    try {
+      const [outSid, wasAccepted] = await Promise.all([
+        runtimeState.getOutboundScreeningSid(callSid),
+        runtimeState.isTransferAccepted(callSid)
+      ]);
+      if (outSid && !wasAccepted) {
+        console.log(`[Transfer Completed] Caller ${callSid} hung up while on hold -> terminating orphaned outbound screening leg ${outSid}.`);
+        terminateTwilioCall(outSid).catch(() => {});
+      }
+    } catch (_) {}
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Hangup/>

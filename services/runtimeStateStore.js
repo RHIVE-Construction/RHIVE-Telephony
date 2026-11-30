@@ -16,6 +16,8 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
   const recentSmsRouting = new Map();
   const sessionResumptionHandles = new Map();
   const recentInboundCallerLegs = new Map();
+  const outboundScreeningSids = new Map();
+  const callerDisconnectedSids = new Set();
 
   function addBounded(set, val, max = 300) {
     if (!val) return;
@@ -125,6 +127,41 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     return false;
   }
 
+  function setOutboundScreeningSid(callSid, outboundCallSid) {
+    if (!callSid || !outboundCallSid) return;
+    setBounded(outboundScreeningSids, callSid, { outboundCallSid, updatedAt: Date.now() }, 300);
+    mirrorToFirestore(callSid, { outboundCallSid }).catch(() => {});
+  }
+
+  async function getOutboundScreeningSid(callSid) {
+    if (!callSid) return null;
+    const mem = outboundScreeningSids.get(callSid);
+    if (mem && mem.outboundCallSid) return mem.outboundCallSid;
+    const remote = await readFromFirestore(callSid);
+    if (remote && remote.outboundCallSid) {
+      setBounded(outboundScreeningSids, callSid, { outboundCallSid: remote.outboundCallSid, updatedAt: Date.now() }, 300);
+      return remote.outboundCallSid;
+    }
+    return null;
+  }
+
+  function markCallerDisconnected(callSid) {
+    if (!callSid) return;
+    addBounded(callerDisconnectedSids, callSid, 300);
+    mirrorToFirestore(callSid, { callerDisconnected: true }).catch(() => {});
+  }
+
+  async function isCallerDisconnected(callSid) {
+    if (!callSid) return false;
+    if (callerDisconnectedSids.has(callSid)) return true;
+    const remote = await readFromFirestore(callSid);
+    if (remote && remote.callerDisconnected) {
+      addBounded(callerDisconnectedSids, callSid, 300);
+      return true;
+    }
+    return false;
+  }
+
   function cleanupExpired() {
     const now = Date.now();
     for (const [k, v] of recentSmsRouting.entries()) {
@@ -145,6 +182,8 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     recentSmsRouting,
     sessionResumptionHandles,
     recentInboundCallerLegs,
+    outboundScreeningSids,
+    callerDisconnectedSids,
     persistTransferRuntimeState: mirrorToFirestore,
     readTransferRuntimeState: readFromFirestore,
     markTransferAccepted,
@@ -156,6 +195,10 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     setSmsRouting,
     getSmsRouting,
     recordInboundLegAndCheckDuplicate,
+    setOutboundScreeningSid,
+    getOutboundScreeningSid,
+    markCallerDisconnected,
+    isCallerDisconnected,
     cleanupExpired
   };
 }

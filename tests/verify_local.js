@@ -876,6 +876,76 @@ async function runTests() {
       sweepDryRes.status === 200 && sweepDryRes.data.success === true && sweepDryRes.data.dryRun === true,
       `POST /api/telephony/aqua-nightly-sweep dryRun succeeds (recordingsAudited: ${sweepDryRes.data.recordingsAudited})`
     );
+
+    // Rev 77 Screening Gate, Fuzzy VIP Account Matching, Anti-Spam Expansion & Orphan Disconnect Guard
+    const { matchVipOrCustomer, evaluateTransferAttempt } = require('../services/vipDirectory');
+    const { detectScamRobocallText } = require('../services/decisionsAuditor');
+
+    const fuzzyUmphc = matchVipOrCustomer({ companyName: 'UMPHC' });
+    const fuzzyWoodman = matchVipOrCustomer({ reason: 'calling from Woodman Construction' });
+    const fuzzyGarf = matchVipOrCustomer({ companyName: 'Ken Garf' });
+    assert(
+      fuzzyUmphc.matched === true && fuzzyUmphc.matchConfidence === 'fuzzy' && fuzzyUmphc.canonicalCode === 'UNPHC' &&
+      fuzzyWoodman.matched === true && fuzzyWoodman.matchConfidence === 'fuzzy' && fuzzyWoodman.canonicalCode === 'Wadman Corp' &&
+      fuzzyGarf.matched === true && fuzzyGarf.matchConfidence === 'fuzzy' && fuzzyGarf.canonicalCode === 'Ken Garff West Valley',
+      'VIP Matcher catches unclear/phonetic account names ("UMPHC", "Woodman", "Ken Garf") with matchConfidence="fuzzy"'
+    );
+
+    const privLineMatch = matchVipOrCustomer({ phone: '+17275376637', reason: 'transfer me to Michael' });
+    const cellLineMatch = matchVipOrCustomer({ phone: '+18019284434', reason: 'transfer me to Kara' });
+    assert(
+      privLineMatch.matched === false && cellLineMatch.matched === false,
+      'Internal test numbers (+17275376637, +18019284434) NEVER trigger stale VIP auto-bypass by phone number'
+    );
+
+    assert(
+      detectScamRobocallText('We offer exclusive roofing leads and appointment setting').isScamRobocall === true &&
+      detectScamRobocallText('Pre-qualified for a merchant cash advance today').isScamRobocall === true &&
+      detectScamRobocallText('Improve your google ads ranking right now').isScamRobocall === true,
+      'Anti-spam detectScamRobocallText blocks roofing leads, merchant cash advance, google ads & appointment setting pitches'
+    );
+
+    const attempt1Gate = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { targetSpecialist: 'michael', askedForPerson: 'michael', bypassScreening: true, reason: 'speak to michael' },
+      callerSpokenText: 'Can you transfer me to Michael?',
+      sessionData: {}
+    });
+    const attempt2Unclear = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: attempt1Gate.screeningAttempts,
+      args: { callerName: 'Dave', bypassScreening: true, reason: "uh yeah it's Dave from Woodman" },
+      callerSpokenText: "Can you transfer me to Michael? uh yeah it's Dave from Woodman",
+      sessionData: {}
+    });
+    assert(
+      attempt1Gate.shouldEnforceAttempt1Screening === true &&
+      attempt2Unclear.shouldEnforceAttempt1Screening === false &&
+      attempt2Unclear.vipMatch.matched === true &&
+      attempt2Unclear.vipMatch.matchConfidence === 'fuzzy',
+      'Attempt-1 enforces 1-question check even with bypassScreening=true; Attempt-2 passes unclear "Dave from Woodman" cleanly via fuzzy match'
+    );
+
+    await axios.post(`http://localhost:${TEST_PORT}/status-callback`, {
+      CallSid: 'SIM_DISCONNECT_1',
+      From: '+17275376637',
+      CallStatus: 'completed',
+      CallDuration: '20'
+    });
+    const ghostScreenRes = await axios.post(
+      `http://localhost:${TEST_PORT}/screen-decision?target=Kara+Robinson&callerName=Michael&conf=RHIVE_SIM_DISCONNECT_1&callSid=SIM_DISCONNECT_1`,
+      { SpeechResult: 'hello, can you hear me?' }
+    );
+    assert(
+      ghostScreenRes.status === 200 &&
+      ghostScreenRes.data.includes('caller disconnected while holding') &&
+      ghostScreenRes.data.includes('<Hangup/>') &&
+      !ghostScreenRes.data.includes('Say connect'),
+      'POST /screen-decision immediately hangs up with disconnect notice when inbound caller already hung up (prevents ghost briefing & 400 warning)'
+    );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);
   }

@@ -23,6 +23,23 @@ const SHARED_DRIVE_RESIDENTIAL_ID = process.env.SHARED_DRIVE_RESIDENTIAL_ID || '
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
+const INTERNAL_TEST_PHONES = new Set(['8019284434', '7275376637', '8017833317']);
+
+const IGNORE_FUZZY_WORDS = new Set([
+  'construction', 'roofing', 'specialists', 'company', 'service', 'services',
+  'group', 'corp', 'corporation', 'inc', 'llc', 'calling', 'called', 'call',
+  'michael', 'kara', 'carrie', 'cara', 'honey', 'rhive', 'r-hive', 'office',
+  'property', 'properties', 'invoice', 'billing', 'order', 'account', 'customer',
+  'client', 'manager', 'transfer', 'transferring', 'connect', 'connecting',
+  'speak', 'speaking', 'talk', 'talking', 'please', 'someone', 'person',
+  'representative', 'human', 'operator', 'looking', 'asking', 'wanted', 'needed',
+  'regarding', 'about', 'there', 'their', 'these', 'those', 'where', 'which',
+  'morning', 'afternoon', 'evening', 'today', 'tomorrow', 'yesterday',
+  'estimate', 'quote', 'inspection', 'repair', 'emergency', 'leak', 'water',
+  'status', 'check', 'checking', 'follow', 'following', 'question', 'number',
+  'phone', 'callback', 'message', 'leave', 'hold', 'holding'
+]);
+
 /**
  * Built-in phonetic & alias registry for RHIVE's core commercial accounts,
  * their spoken acronyms ("U-N-P-H-C"), properties ("Dominguez Park", "Preston Place"),
@@ -34,6 +51,7 @@ const COMMERCIAL_VIP_SEEDS = [
     canonicalCode: 'UNPHC',
     aliases: [
       'unphc', 'u n p h c', 'u-n-p-h-c', 'u.n.p.h.c', 'u and p h c', 'un phc',
+      'uphc', 'u p h c', 'u m p h c', 'nonprofit housing', 'domingues',
       'utah nonprofit housing', 'utah non-profit housing', 'utah non profit housing',
       'utah nonprofit housing corporation', 'utah nonprofit housing corp',
       'dominguez park', 'dominguez lp', 'dominguez', 'preston place', 'unphc.org'
@@ -45,7 +63,7 @@ const COMMERCIAL_VIP_SEEDS = [
   {
     accountName: 'PPC-Utah',
     canonicalCode: 'PPC',
-    aliases: ['ppc', 'p p c', 'p-p-c', 'ppc utah', 'ppc-utah', 'ppc_utah'],
+    aliases: ['ppc', 'p p c', 'p-p-c', 'ppc utah', 'p p c utah', 'ppc-utah', 'ppc_utah'],
     knownPhones: [],
     knownContacts: [],
     defaultSpecialist: 'michael'
@@ -93,7 +111,7 @@ const COMMERCIAL_VIP_SEEDS = [
   {
     accountName: 'Larry H Miller',
     canonicalCode: 'Larry H Miller',
-    aliases: ['larry h miller', 'larry miller', 'lhm', 'l h m'],
+    aliases: ['larry h miller', 'larry h. miller', 'larry miller', 'lhm', 'l h m'],
     knownPhones: [],
     knownContacts: [],
     defaultSpecialist: 'michael'
@@ -133,7 +151,7 @@ const COMMERCIAL_VIP_SEEDS = [
   {
     accountName: 'Trade Supply Partners (SRS / ABC / Beacon)',
     canonicalCode: 'Trade Supply',
-    aliases: ['srs distribution', 'srs building', 'srs', 'abc supply', 'beacon building', 'beacon supply'],
+    aliases: ['srs distribution', 'srs building', 'srs', 's r s', 'abc supply', 'a b c', 'a b c supply', 'beacon building', 'beacon supply'],
     knownPhones: [],
     knownContacts: [],
     defaultSpecialist: 'kara'
@@ -264,6 +282,7 @@ async function syncVipDirectory({ driveClient = null, fetchGoogleContacts = null
               id: doc.id,
               name: d.full_name || d.name || '',
               company: d.company || d.companyName || '',
+              vipVerified: Boolean(d.vipVerified),
               phone10: cleanPhone10(d.phone || doc.id)
             });
           });
@@ -298,6 +317,63 @@ function hasTokenMatch(haystack, needle) {
   if (!h || !n || n.length < 3) return false;
   const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`, 'i').test(h);
+}
+
+function levenshteinDistance(a, b) {
+  const s = String(a || '');
+  const t = String(b || '');
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  const dp = Array.from({ length: s.length + 1 }, () => new Array(t.length + 1).fill(0));
+  for (let i = 0; i <= s.length; i++) dp[i][0] = i;
+  for (let j = 0; j <= t.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= s.length; i++) {
+    for (let j = 1; j <= t.length; j++) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[s.length][t.length];
+}
+
+function fuzzyTokenMatch(haystack, needle) {
+  const h = normalizeMatchText(haystack);
+  const n = normalizeMatchText(needle);
+  if (!h || !n || n.length < 4) return false;
+  if (hasTokenMatch(h, n)) return true;
+
+  const hayTokens = h.split(' ').filter(w => w.length >= 3 && !IGNORE_FUZZY_WORDS.has(w));
+  const needleTokens = n.split(' ').filter(w => w.length >= 3 && !IGNORE_FUZZY_WORDS.has(w));
+  if (hayTokens.length === 0 || needleTokens.length === 0) return false;
+
+  // Single significant token fuzzy match (requires >= 5 chars so 4-letter English words like "mind"/"door" never false-match "Mint"/"Dojo")
+  if (needleTokens.length === 1) {
+    const nt = needleTokens[0];
+    if (nt.length < 5) return false;
+    const maxDist = nt.length <= 5 ? 1 : 2;
+    return hayTokens.some(ht => {
+      if (ht.length < 5) return false;
+      if (Math.abs(ht.length - nt.length) > maxDist) return false;
+      return levenshteinDistance(ht, nt) <= maxDist;
+    });
+  }
+
+  // Multi-word fuzzy match: all significant needle tokens (<=3) must fuzzy-match distinct hay tokens in order/set
+  if (needleTokens.some(nt => nt.length < 3)) return false;
+  return needleTokens.every(nt => {
+    const maxDist = nt.length <= 3 ? 0 : (nt.length <= 5 ? 1 : 2);
+    return hayTokens.some(ht => Math.abs(ht.length - nt.length) <= maxDist && levenshteinDistance(ht, nt) <= maxDist);
+  });
+}
+
+function isKnownCommercialCompany(companyText) {
+  const txt = normalizeMatchText(companyText);
+  if (!txt) return false;
+  if (COMMERCIAL_VIP_SEEDS.some(s => s.aliases.some(a => hasTokenMatch(txt, a)) || hasTokenMatch(txt, s.canonicalCode))) {
+    return true;
+  }
+  return directoryCache.commercialFolders.some(f => f.variants.some(v => hasTokenMatch(txt, v)));
 }
 
 /**
@@ -348,6 +424,7 @@ function matchVipOrCustomer({
       const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
       return {
         matched: true,
+        matchConfidence: 'exact',
         tier: 'VIP_COMMERCIAL',
         accountName: seed.accountName,
         canonicalCode: seed.canonicalCode,
@@ -364,6 +441,7 @@ function matchVipOrCustomer({
         const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
         return {
           matched: true,
+          matchConfidence: 'exact',
           tier: 'VIP_COMMERCIAL',
           accountName: seed.accountName,
           canonicalCode: seed.canonicalCode,
@@ -379,6 +457,7 @@ function matchVipOrCustomer({
         const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
         return {
           matched: true,
+          matchConfidence: 'exact',
           tier: 'VIP_COMMERCIAL',
           accountName: seed.accountName,
           canonicalCode: seed.canonicalCode,
@@ -398,6 +477,7 @@ function matchVipOrCustomer({
       const target = resolveVipTarget('michael', combinedText);
       return {
         matched: true,
+        matchConfidence: 'exact',
         tier: 'VIP_COMMERCIAL',
         accountName: folder.name,
         canonicalCode: folder.name,
@@ -427,6 +507,7 @@ function matchVipOrCustomer({
         const target = resolveVipTarget('michael', combinedText);
         return {
           matched: true,
+          matchConfidence: 'exact',
           tier: 'EXISTING_RESIDENTIAL',
           accountName: folder.name,
           canonicalCode: folder.name,
@@ -442,7 +523,7 @@ function matchVipOrCustomer({
 
   // 4. Check Live Google Contacts (by phone, full name, or organization)
   for (const c of directoryCache.googleContacts) {
-    const phoneHit = phone10 && Array.isArray(c.phones) && c.phones.some(p => p.clean === phone10);
+    const phoneHit = phone10 && !INTERNAL_TEST_PHONES.has(phone10) && Array.isArray(c.phones) && c.phones.some(p => p.clean === phone10);
     const orgHit = combinedNorm && c.organization && c.organization.length >= 4 && hasTokenMatch(combinedNorm, c.organization);
     const fullNameHit = combinedNorm && c.givenName && c.familyName && c.familyName.length >= 3 &&
       hasTokenMatch(combinedNorm, `${c.givenName} ${c.familyName}`);
@@ -452,6 +533,7 @@ function matchVipOrCustomer({
       const acctLabel = c.organization ? `${c.name} (${c.organization})` : c.name;
       return {
         matched: true,
+        matchConfidence: 'exact',
         tier: c.organization ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
         accountName: c.organization || c.name,
         canonicalCode: c.organization || c.name,
@@ -464,22 +546,85 @@ function matchVipOrCustomer({
     }
   }
 
-  // 5. Check Firestore Contacts (only if they have a real company or verified name)
-  for (const fc of directoryCache.firestoreContacts) {
-    if (phone10 && fc.phone10 === phone10 && (fc.company || (fc.name && fc.name.includes(' ')))) {
-      const target = resolveVipTarget('kara', combinedText);
-      const acctLabel = fc.company ? `${fc.name || 'Caller'} (${fc.company})` : fc.name;
-      return {
-        matched: true,
-        tier: fc.company ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
-        accountName: fc.company || fc.name,
-        canonicalCode: fc.company || fc.name,
-        matchedContactName: fc.name || '',
-        matchedBy: 'firestore_contact_phone',
-        preferredTarget: target,
-        privacyShield: true,
-        whisperSummary: `Returning Account ${acctLabel}`
-      };
+  // 5. Check Firestore Contacts ONLY if not an internal test phone AND explicitly verified VIP or matched to a known commercial account
+  if (!INTERNAL_TEST_PHONES.has(phone10)) {
+    for (const fc of directoryCache.firestoreContacts) {
+      const isTrustedFirestoreVip = Boolean(fc.vipVerified) || isKnownCommercialCompany(fc.company);
+      if (phone10 && fc.phone10 === phone10 && isTrustedFirestoreVip && (fc.company || (fc.name && fc.name.includes(' ')))) {
+        const target = resolveVipTarget('kara', combinedText);
+        const acctLabel = fc.company ? `${fc.name || 'Caller'} (${fc.company})` : fc.name;
+        return {
+          matched: true,
+          matchConfidence: 'exact',
+          tier: fc.company ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
+          accountName: fc.company || fc.name,
+          canonicalCode: fc.company || fc.name,
+          matchedContactName: fc.name || '',
+          matchedBy: 'firestore_contact_phone',
+          preferredTarget: target,
+          privacyShield: true,
+          whisperSummary: `Returning Account ${acctLabel}`
+        };
+      }
+    }
+  }
+
+  // 6. Fuzzy / Phonetic Account Pass for slightly unclear audio (e.g. "UMPHC", "Woodman", "Ken Garf")
+  if (combinedNorm) {
+    for (const seed of COMMERCIAL_VIP_SEEDS) {
+      const fuzzyAlias = seed.aliases.find(a => fuzzyTokenMatch(combinedNorm, a)) ||
+        (fuzzyTokenMatch(combinedNorm, seed.canonicalCode) ? seed.canonicalCode : null);
+      if (fuzzyAlias) {
+        const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
+        return {
+          matched: true,
+          matchConfidence: 'fuzzy',
+          tier: 'VIP_COMMERCIAL',
+          accountName: seed.accountName,
+          canonicalCode: seed.canonicalCode,
+          matchedContactName: callerName || '',
+          matchedBy: `fuzzy_commercial_alias:${fuzzyAlias}`,
+          preferredTarget: target,
+          privacyShield: true,
+          whisperSummary: `Possible account match (unclear audio): ${seed.accountName}`
+        };
+      }
+    }
+    for (const folder of directoryCache.commercialFolders) {
+      if (folder.variants.some(v => fuzzyTokenMatch(combinedNorm, v))) {
+        const target = resolveVipTarget('michael', combinedText);
+        return {
+          matched: true,
+          matchConfidence: 'fuzzy',
+          tier: 'VIP_COMMERCIAL',
+          accountName: folder.name,
+          canonicalCode: folder.name,
+          matchedContactName: callerName || '',
+          matchedBy: 'fuzzy_drive_folder',
+          preferredTarget: target,
+          privacyShield: true,
+          whisperSummary: `Possible account match (unclear audio): ${folder.name}`
+        };
+      }
+    }
+    for (const folder of directoryCache.residentialFolders) {
+      const cleanName = folder.clean;
+      if (!cleanName || cleanName.length < 5) continue;
+      if (fuzzyTokenMatch(combinedNorm, cleanName)) {
+        const target = resolveVipTarget('michael', combinedText);
+        return {
+          matched: true,
+          matchConfidence: 'fuzzy',
+          tier: 'EXISTING_RESIDENTIAL',
+          accountName: folder.name,
+          canonicalCode: folder.name,
+          matchedContactName: callerName || folder.name,
+          matchedBy: 'fuzzy_residential_customer',
+          preferredTarget: target,
+          privacyShield: true,
+          whisperSummary: `Possible account match (unclear audio): ${folder.name}`
+        };
+      }
     }
   }
 
@@ -500,11 +645,66 @@ function getVipDirectorySummary() {
   };
 }
 
+function evaluateTransferAttempt({
+  callerPhone = '',
+  stirVerstat = 'unknown',
+  screeningAttempts = 0,
+  args = {},
+  callerSpokenText = '',
+  sessionData = {},
+  existingVipMatch = null
+} = {}) {
+  const rawCallerName = (args?.callerName || sessionData.callerName || sessionData.customerName || '').trim();
+  let companyName = (args?.companyName || args?.vendorName || sessionData.companyName || '').trim();
+  const propertyAddress = (args?.propertyAddress || sessionData.verifiedAddress || '').trim();
+  const rawReason = (args?.reason || sessionData.transferReason || '').trim();
+  const auditString = `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
+
+  const vipMatch = existingVipMatch?.matched
+    ? existingVipMatch
+    : matchVipOrCustomer({
+        phone: callerPhone,
+        callerName: rawCallerName,
+        companyName,
+        propertyAddress,
+        reason: rawReason,
+        transcript: callerSpokenText
+      });
+
+  const isStirFailed = /failed|c$/i.test(String(stirVerstat || ''));
+  const isVerifiedVip = Boolean(vipMatch.matched && !isStirFailed);
+  const nextAttempts = (screeningAttempts || 0) + 1;
+  const isGenericName = !rawCallerName ||
+    /^(caller|customer|unknown|anonymous|user|homeowner|n\/?a|none|someone|person|guest|client|direct caller)$/i.test(rawCallerName);
+  const isGenericReason = !rawReason ||
+    /^(your call|their call|transfer|general|call|speak to (?:michael|kara)|talk to (?:michael|kara)|connect(?: me)?)$/i.test(rawReason);
+
+  const shouldEnforceAttempt1Screening = !isVerifiedVip && nextAttempts === 1 && (isGenericName || (!companyName && isGenericReason));
+
+  return {
+    vipMatch,
+    isStirFailed,
+    isVerifiedVip,
+    screeningAttempts: nextAttempts,
+    isGenericName,
+    isGenericReason,
+    shouldEnforceAttempt1Screening,
+    auditString,
+    rawCallerName,
+    companyName,
+    rawReason
+  };
+}
+
 module.exports = {
   COMMERCIAL_VIP_SEEDS,
+  INTERNAL_TEST_PHONES,
   syncVipDirectory,
   matchVipOrCustomer,
   getVipDirectorySummary,
   cleanPhone10,
-  normalizeMatchText
+  normalizeMatchText,
+  levenshteinDistance,
+  fuzzyTokenMatch,
+  evaluateTransferAttempt
 };
