@@ -562,8 +562,8 @@ async function runTests() {
     );
 
     assert(
-      aquaHealthRes.data.invariantsCount === 18 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
-      'AQuA health exposes all 18 Must Invariants & 24/7 Executive Sync Space (spaces/AAQA_y6BMAI)'
+      aquaHealthRes.data.invariantsCount === 18 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+      'AQuA health exposes all 18 Must Invariants & 24/7 Omni-Swarm Command Center Space (spaces/AAQACbeNsSM)'
     );
 
     const driftAuditRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
@@ -582,8 +582,8 @@ async function runTests() {
 
     const briefRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-daily-brief`, { dispatchChat: false });
     assert(
-      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 18,
-      'POST /api/telephony/aqua-daily-brief builds 18-invariant Executive Sync report with p50/p95 latency & Goldfish constellations'
+      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 18,
+      'POST /api/telephony/aqua-daily-brief builds 18-invariant Command Center report with p50/p95 latency & Goldfish constellations'
     );
 
     const shieldRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/carrier-shield`);

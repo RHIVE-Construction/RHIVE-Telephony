@@ -44,8 +44,8 @@ async function verifyProduction() {
   // 2. Live AQuA 18-Invariant Health + 24/7 Moderator + Live Canary
   const aquaHealth = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-health`);
   assert(
-    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 18 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI',
-    `GET /api/telephony/aqua-health verifies 18 Must Invariants & Executive Sync Moderator (${aquaHealth.data.executiveSyncSpace})`
+    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 18 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+    `GET /api/telephony/aqua-health verifies 18 Must Invariants & Command Center Moderator (${aquaHealth.data.executiveSyncSpace})`
   );
 
   const canary = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-canary`, { testMode: true });
@@ -57,8 +57,8 @@ async function verifyProduction() {
   // 3. Live Daily Brief Preview + Google Drive `/Audits` Ledger + Carrier Shield Status
   const briefRes = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-daily-brief`, { dispatchChat: false, archiveDrive: true });
   assert(
-    briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQA_y6BMAI' && briefRes.data.driveAuditLedger?.archived === true,
-    `POST /api/telephony/aqua-daily-brief generates Executive Sync report (${briefRes.data.brief?.avgQualityPct}%) & archives ${briefRes.data.driveAuditLedger?.name} to Google Drive /Audits (${briefRes.data.driveAuditLedger?.id})`
+    briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.driveAuditLedger?.archived === true,
+    `POST /api/telephony/aqua-daily-brief generates Command Center report (${briefRes.data.brief?.avgQualityPct}%) & archives ${briefRes.data.driveAuditLedger?.name} to Google Drive /Audits (${briefRes.data.driveAuditLedger?.id})`
   );
 
   const shieldRes = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/carrier-shield`);

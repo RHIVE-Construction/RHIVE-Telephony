@@ -36,7 +36,9 @@ $envPairs = @(
     "LIVE_VOICE_MODEL=gemini-3.8-live",
     "DECISIONS_AUDIT_MODEL=gemini-4-neon",
     "GOLDFISH_MODEL=gemini-4-neon",
-    "EXECUTIVE_SYNC_SPACE=spaces/AAQA_y6BMAI"
+    "EXECUTIVE_SYNC_SPACE=spaces/AAQACbeNsSM",
+    "COMMAND_CENTER_SPACE=spaces/AAQACbeNsSM",
+    "AQUA_COMMAND_CENTER_SPACE=spaces/AAQACbeNsSM"
 )
 $syncKeys = @(
     "PROJECT_ID",

@@ -10259,7 +10259,7 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
 
   if (isSilentFailure) {
     broadcastRealtimeEvent('aqua_silent_agent_alert', insight);
-    // Immediately alert Kara & Michael in Executive Sync (spaces/AAQA_y6BMAI) if a real call hits 0 audio frames
+    // Immediately alert Omni-Swarm Command Center (spaces/AAQACbeNsSM) if a real call hits 0 audio frames
     handleModeratorHealthTransition({
       healthy: false,
       source: 'post-call-zero-audio-detector',
@@ -10664,7 +10664,7 @@ async function archiveDailyAquaAuditToDrive(brief) {
   }
 }
 
-// Phase 4: Daily 6:30 AM MT AQuA + Goldfish Continual Optimization Brief -> Executive Sync (`spaces/AAQA_y6BMAI`) + Google Drive `/Audits`
+// Phase 4: Daily 6:30 AM MT AQuA + Goldfish Continual Optimization Brief -> Omni-Swarm Command Center (`spaces/AAQACbeNsSM`) + Google Drive `/Audits`
 app.post('/api/telephony/aqua-daily-brief', async (req, res) => {
   try {
     const dispatchChat = Boolean(req.body?.dispatchChat) && process.env.NODE_ENV !== 'test';

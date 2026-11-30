@@ -6,8 +6,8 @@
  * Implements the 5-Stage Outer/Inner Continual Feedback Loop inspired by:
  *   1. Google ADK AQuA (`google/adk-recipes/core/python/ambient-quality-agent`)
  *   2. Google Elephant-Goldfish Model (`google/elephant-goldfish-model`)
- *   3. 24/7 Autonomous Moderator alerting Kara & Michael in Executive Sync
- *      (`spaces/AAQA_y6BMAI`) whenever Honey fails a canary or silent-call gate.
+ *   3. 24/7 Autonomous Moderator alerting Founder Swarm in Omni-Swarm Command Center
+ *      (`spaces/AAQACbeNsSM`) whenever Honey fails a canary or silent-call gate.
  * ============================================================================
  */
 
@@ -19,7 +19,9 @@ const {
   generateWithModelFallback
 } = require('./decisionsAuditor');
 
-const EXECUTIVE_SYNC_SPACE = process.env.EXECUTIVE_SYNC_SPACE || 'spaces/AAQA_y6BMAI';
+const BLOCKED_AQUA_SPACES = new Set(['spaces/AAQA_y6BMAI']);
+const RAW_TARGET_SPACE = process.env.AQUA_COMMAND_CENTER_SPACE || process.env.COMMAND_CENTER_SPACE || process.env.EXECUTIVE_SYNC_SPACE || 'spaces/AAQACbeNsSM';
+const EXECUTIVE_SYNC_SPACE = BLOCKED_AQUA_SPACES.has(RAW_TARGET_SPACE) ? 'spaces/AAQACbeNsSM' : RAW_TARGET_SPACE;
 const KARA_USER_MENTION = '<users/109344996387581606160>';
 const MICHAEL_USER_MENTION = '<users/107294963922631973688>';
 
@@ -555,8 +557,8 @@ Write ONE surgical <=30-word rule reinforcement anchored to ${topCluster.anchor}
 }
 
 /**
- * 24/7 Autonomous Executive Sync Dispatcher (`spaces/AAQA_y6BMAI`)
- * Alerts Kara & Michael IMMEDIATELY if Honey becomes unresponsive, and notifies on recovery.
+ * 24/7 Autonomous Omni-Swarm Command Center Dispatcher (`spaces/AAQACbeNsSM`)
+ * Alerts Founder Swarm IMMEDIATELY if Honey becomes unresponsive, and notifies on recovery.
  */
 async function dispatchExecutiveSyncMessage({
   getGoogleChatClient,
@@ -594,7 +596,7 @@ async function dispatchExecutiveSyncMessage({
   }
 
   // 2. Secondary Webhook Fallback so an alert is NEVER lost even if OAuth token rotates
-  if (fallbackWebhookUrl && axiosClient && !fallbackWebhookUrl.includes('AAQAM7z6EAk')) {
+  if (fallbackWebhookUrl && axiosClient && !fallbackWebhookUrl.includes('AAQAM7z6EAk') && !fallbackWebhookUrl.includes('AAQA_y6BMAI')) {
     try {
       await axiosClient.post(fallbackWebhookUrl, { text });
       moderatorState.totalExecutiveAlertsSent += 1;

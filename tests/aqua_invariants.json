@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.9.7",
   "engine": "RHIVE AQuA + Gemini Decisions API (gemini-decision-1) + Stateless Neon Goldfish (gemini-4-neon)",
-  "executiveSyncSpace": "spaces/AAQA_y6BMAI",
+  "executiveSyncSpace": "spaces/AAQACbeNsSM",
   "invariants": [
     {
       "id": "I-01",
