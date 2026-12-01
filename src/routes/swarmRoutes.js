@@ -81,7 +81,14 @@ function createLiteRouter() {
 function createExpressOrLiteRouter() {
   if (express && typeof express.Router === 'function') {
     const r = express.Router();
-    r.use(express.json({ limit: '2mb' }));
+    r.use(
+      express.json({
+        limit: '2mb',
+        verify: (req, _res, buf) => {
+          req.rawBody = buf.toString('utf8');
+        }
+      })
+    );
     r.use(express.urlencoded({ extended: true }));
     return r;
   }
@@ -101,6 +108,7 @@ function createHttpAppAdapter() {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const rawBody = Buffer.concat(chunks).toString('utf8');
+      req.rawBody = rawBody;
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (ct.includes('application/json') && rawBody) {
         try {
@@ -235,14 +243,15 @@ function verifyTwilioWebhookSignature({
     try {
       const parsedUrl = new URL(data);
       const expectedBodyHash = parsedUrl.searchParams.get('bodySHA256');
-      if (expectedBodyHash && rawBody !== null) {
-        const actualHash = crypto
-          .createHash('sha256')
-          .update(typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody), 'utf8')
-          .digest('hex');
-        if (!constantTimeEquals(actualHash, expectedBodyHash)) {
-          return false;
-        }
+      if (!expectedBodyHash || rawBody === null || rawBody === undefined) {
+        return false;
+      }
+      const actualHash = crypto
+        .createHash('sha256')
+        .update(typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody), 'utf8')
+        .digest('hex');
+      if (!constantTimeEquals(actualHash, expectedBodyHash)) {
+        return false;
       }
     } catch (_) {
       return false;
@@ -271,11 +280,13 @@ function createSwarmRouter({
   techRadar = null,
   chatWebhookHandler = null,
   schedulerToken = null,
-  requireTwilioSignature = false,
-  twilioAuthToken = process.env.TWILIO_AUTH_TOKEN || '',
+  requireTwilioSignature = true,
+  twilioAuthToken = null,
   env = process.env
 } = {}) {
   const router = createExpressOrLiteRouter();
+  const resolvedTwilioAuthToken =
+    twilioAuthToken ?? env.TWILIO_AUTH_TOKEN ?? env.TWILIO_API_SECRET ?? '';
 
   const orch = orchestrator || createSwarmOrchestrator();
   const port = portMaster || createPortMasterAgent({ orchestrator: orch, store: orch.store });
@@ -416,12 +427,16 @@ function createSwarmRouter({
           signature: sig,
           url: fullUrl,
           params: req.body,
-          rawBody: req.rawBody ?? (isJson ? JSON.stringify(req.body || {}) : null),
+          rawBody: req.rawBody !== undefined ? req.rawBody : (isJson ? JSON.stringify(req.body || {}) : null),
           isJson,
-          authToken: twilioAuthToken
+          authToken: resolvedTwilioAuthToken
         });
         if (!valid) {
-          return res.status(403).json({ ok: false, error: 'INVALID_TWILIO_SIGNATURE' });
+          return res.status(403).json({
+            ok: false,
+            error: 'INVALID_TWILIO_SIGNATURE',
+            message: 'Valid X-Twilio-Signature header is required.'
+          });
         }
       }
 

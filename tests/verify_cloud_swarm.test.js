@@ -48,6 +48,7 @@
 process.env.NODE_ENV = 'test';
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -126,9 +127,9 @@ function makeMockAiClient(jsonMapOrFn) {
   };
 }
 
-async function httpJsonRequest(server, method, reqPath, { headers = {}, body = null } = {}) {
+async function httpJsonRequest(server, method, reqPath, { headers = {}, body = null, rawPayload = null } = {}) {
   const addr = server.address();
-  const payload = body !== null ? JSON.stringify(body) : null;
+  const payload = rawPayload !== null ? String(rawPayload) : (body !== null ? JSON.stringify(body) : null);
   return await new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -137,7 +138,7 @@ async function httpJsonRequest(server, method, reqPath, { headers = {}, body = n
         path: reqPath,
         method,
         headers: {
-          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
           ...headers
         }
       },
@@ -1023,6 +1024,91 @@ async function runAllTests() {
       assert.strictEqual(chatRes.status, 200);
       assert.strictEqual(chatRes.data.authorized, true);
       assert(chatRes.data.text.includes('RHIVE OmniSwarm Command Center'));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  await test('Express /api/v2/swarm/webhooks/twilio-porting defaults fail-closed (403 on missing/invalid signature) and accepts valid signed JSON bodySHA256 webhook (200)', async () => {
+    const store = createInMemorySwarmStore();
+    const orch = createSwarmOrchestrator({ store });
+    const app = createHttpAppAdapter();
+    const webhookAuthToken = 'twilio_webhook_secret_token_999';
+    const targetDid = '+18015559876';
+    const targetPhoneSid = 'PN_SIGNED_9876';
+
+    mountSwarmRoutes(app, {
+      orchestrator: orch,
+      twilioAuthToken: webhookAuthToken,
+      // Intentionally omit requireTwilioSignature to verify fail-closed default!
+      portMaster: createPortMasterAgent({
+        store,
+        orchestrator: orch,
+        twilioAuth: { apiKeySid: 'SK_TEST', apiSecret: 'SECRET_TEST' },
+        chatDispatcher: async () => ({ dispatched: true }),
+        httpFetch: async (url, opts = {}) => {
+          if (url.includes('/IncomingPhoneNumbers.json')) {
+            return makeMockResponse({ incoming_phone_numbers: [{ sid: targetPhoneSid, phone_number: targetDid }] });
+          }
+          if (url.includes(`/IncomingPhoneNumbers/${targetPhoneSid}.json`)) {
+            return makeMockResponse({ sid: targetPhoneSid });
+          }
+          if (url.includes('/PhoneNumbers') || url.includes('/ChannelEndpointAssignments')) {
+            return makeMockResponse(
+              (opts.method || 'GET') === 'GET' ? { phone_numbers: [], results: [] } : { sid: 'OK' }
+            );
+          }
+          return makeMockResponse({ ok: true });
+        }
+      })
+    });
+
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const port = server.address().port;
+      // Non-canonical whitespace in raw JSON proves req.rawBody is hashed verbatim!
+      const rawJsonPayload = `{  "port_in_request_sid": "KW_SIG_01",  "status": "completed",  "phone_numbers": [ { "phone_number": "${targetDid}" } ] }`;
+      const bodySha256 = crypto.createHash('sha256').update(rawJsonPayload, 'utf8').digest('hex');
+      const signedPath = `/api/v2/swarm/webhooks/twilio-porting?bodySHA256=${bodySha256}`;
+      const fullUrl = `http://127.0.0.1:${port}${signedPath}`;
+      const validSignature = crypto.createHmac('sha1', webhookAuthToken).update(fullUrl, 'utf8').digest('base64');
+
+      // 1. Missing X-Twilio-Signature -> 403 INVALID_TWILIO_SIGNATURE
+      const missingSigRes = await httpJsonRequest(server, 'POST', signedPath, {
+        rawPayload: rawJsonPayload
+      });
+      assert.strictEqual(missingSigRes.status, 403);
+      assert.strictEqual(missingSigRes.data.error, 'INVALID_TWILIO_SIGNATURE');
+
+      // 2. Invalid X-Twilio-Signature -> 403 INVALID_TWILIO_SIGNATURE
+      const badSigRes = await httpJsonRequest(server, 'POST', signedPath, {
+        headers: { 'X-Twilio-Signature': 'invalid_signature_base64==' },
+        rawPayload: rawJsonPayload
+      });
+      assert.strictEqual(badSigRes.status, 403);
+      assert.strictEqual(badSigRes.data.error, 'INVALID_TWILIO_SIGNATURE');
+
+      // 3. Valid signature over tampered body -> 403 INVALID_TWILIO_SIGNATURE
+      const tamperedRes = await httpJsonRequest(server, 'POST', signedPath, {
+        headers: { 'X-Twilio-Signature': validSignature },
+        rawPayload: rawJsonPayload.replace('KW_SIG_01', 'KW_TAMPER')
+      });
+      assert.strictEqual(tamperedRes.status, 403);
+      assert.strictEqual(tamperedRes.data.error, 'INVALID_TWILIO_SIGNATURE');
+
+      // 4. Valid signed JSON bodySHA256 webhook -> 200 & FOC cutover completes!
+      const validRes = await httpJsonRequest(server, 'POST', signedPath, {
+        headers: { 'X-Twilio-Signature': validSignature },
+        rawPayload: rawJsonPayload
+      });
+      assert.strictEqual(validRes.status, 200);
+      assert.strictEqual(validRes.data.ok, true);
+      assert.strictEqual(validRes.data.event, 'FOC_COMPLETED');
+      const numDoc = await store.getDoc('telephony_numbers', targetDid);
+      assert.strictEqual(numDoc.provider, 'twilio');
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
