@@ -57,7 +57,8 @@ const {
   createRequireAuth,
   createRequireTwilioSignature,
   computeTwilioSignature,
-  bootstrapAdminProfile
+  bootstrapAdminProfile,
+  verifyFirebaseIdToken
 } = require('../src/auth/firebaseAuthMiddleware');
 const { createUsersRouter } = require('../src/routes/usersRoutes');
 const { createNumbersRouter, seedRhiveNumbers, RHIVE_DEFAULT_NUMBERS } = require('../src/routes/numbersRoutes');
@@ -320,6 +321,110 @@ async function runSuite() {
       const resUnv = await api('GET', '/api/v2/me', { token: unverifiedJwt });
       assert.strictEqual(resUnv.status, 403);
       assert.strictEqual(resUnv.json.code, 'EMAIL_NOT_VERIFIED');
+    });
+
+    await test('Step 5 OAuth2Client fallback fails closed without valid non-dummy clientId and enforces audience when configured', async () => {
+      let oauthCalls = [];
+      const mockOAuthClient = {
+        async verifyIdToken(opts) {
+          oauthCalls.push(opts);
+          return {
+            getPayload: () => ({
+              sub: 'uid_gis_user',
+              email: 'gis@rhiveconstruction.com',
+              email_verified: true,
+              name: 'GIS User'
+            })
+          };
+        }
+      };
+
+      // Unset clientId -> Step 5 MUST be skipped (fail closed)
+      await assert.rejects(
+        () => verifyFirebaseIdToken(michaelToken, {
+          useFirebaseAdmin: false,
+          useCerts: false,
+          googleClientId: '',
+          firebaseApiKey: '',
+          oauth2Client: mockOAuthClient
+        }),
+        (err) => err.status === 401 && err.code === 'INVALID_ID_TOKEN'
+      );
+      assert.strictEqual(oauthCalls.length, 0, 'OAuth2Client must NOT run when googleClientId is empty');
+
+      // Dummy clientId -> Step 5 MUST be skipped (fail closed)
+      await assert.rejects(
+        () => verifyFirebaseIdToken(michaelToken, {
+          useFirebaseAdmin: false,
+          useCerts: false,
+          googleClientId: '910835773728-dummy.apps.googleusercontent.com',
+          firebaseApiKey: '',
+          oauth2Client: mockOAuthClient
+        }),
+        (err) => err.status === 401 && err.code === 'INVALID_ID_TOKEN'
+      );
+      assert.strictEqual(oauthCalls.length, 0, 'OAuth2Client must NOT run for dummy googleClientId');
+
+      // Valid non-dummy clientId -> Step 5 runs and strictly passes audience
+      const verified = await verifyFirebaseIdToken(michaelToken, {
+        useFirebaseAdmin: false,
+        useCerts: false,
+        googleClientId: '910835773728-realprodclient.apps.googleusercontent.com',
+        firebaseApiKey: '',
+        oauth2Client: mockOAuthClient
+      });
+      assert.strictEqual(oauthCalls.length, 1);
+      assert.strictEqual(oauthCalls[0].audience, '910835773728-realprodclient.apps.googleusercontent.com');
+      assert.strictEqual(verified.email, 'gis@rhiveconstruction.com');
+    });
+
+    await test('Step 6 Identity Toolkit accounts:lookup fails closed when emailVerified is undefined or false', async () => {
+      // emailVerified === undefined -> MUST reject 403 EMAIL_NOT_VERIFIED
+      await assert.rejects(
+        () => verifyFirebaseIdToken(michaelToken, {
+          useFirebaseAdmin: false,
+          useCerts: false,
+          googleClientId: '',
+          firebaseApiKey: 'test-firebase-api-key',
+          httpPost: async () => ({
+            data: {
+              users: [{ localId: 'uid_undef', email: 'undef@rhiveconstruction.com', displayName: 'Undef' }]
+            }
+          })
+        }),
+        (err) => err.status === 403 && err.code === 'EMAIL_NOT_VERIFIED'
+      );
+
+      // emailVerified === false -> MUST reject 403 EMAIL_NOT_VERIFIED
+      await assert.rejects(
+        () => verifyFirebaseIdToken(michaelToken, {
+          useFirebaseAdmin: false,
+          useCerts: false,
+          googleClientId: '',
+          firebaseApiKey: 'test-firebase-api-key',
+          httpPost: async () => ({
+            data: {
+              users: [{ localId: 'uid_false', email: 'false@rhiveconstruction.com', emailVerified: false }]
+            }
+          })
+        }),
+        (err) => err.status === 403 && err.code === 'EMAIL_NOT_VERIFIED'
+      );
+
+      // emailVerified === true -> accepted
+      const ok = await verifyFirebaseIdToken(michaelToken, {
+        useFirebaseAdmin: false,
+        useCerts: false,
+        googleClientId: '',
+        firebaseApiKey: 'test-firebase-api-key',
+        httpPost: async () => ({
+          data: {
+            users: [{ localId: 'uid_ok', email: 'ok@rhiveconstruction.com', emailVerified: true, displayName: 'Verified User' }]
+          }
+        })
+      });
+      assert.strictEqual(ok.uid, 'uid_ok');
+      assert.strictEqual(ok.emailVerified, true);
     });
 
     // ------------------------------------------------------------------------

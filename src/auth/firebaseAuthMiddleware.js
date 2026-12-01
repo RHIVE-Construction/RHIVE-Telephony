@@ -562,51 +562,68 @@ async function verifyFirebaseIdToken(token, options = {}) {
   }
 
   // Step 4: Native RS256 verification against Google's Firebase X.509 certs
-  try {
-    const certs = await fetchFirebasePublicCerts();
-    return verifyRs256AgainstKeyMap(parsed, certs, projectId, nowSec);
-  } catch (certErr) {
-    if (certErr instanceof AuthError && ['INVALID_SIGNATURE', 'INVALID_AUDIENCE', 'INVALID_ISSUER', 'EMAIL_NOT_VERIFIED'].includes(certErr.code)) {
-      throw certErr;
+  if (options.useCerts !== false) {
+    try {
+      const certs = typeof options.fetchCerts === 'function'
+        ? await options.fetchCerts()
+        : await fetchFirebasePublicCerts();
+      return verifyRs256AgainstKeyMap(parsed, certs, projectId, nowSec);
+    } catch (certErr) {
+      if (certErr instanceof AuthError && ['INVALID_SIGNATURE', 'INVALID_AUDIENCE', 'INVALID_ISSUER', 'EMAIL_NOT_VERIFIED'].includes(certErr.code)) {
+        throw certErr;
+      }
     }
   }
 
-  // Step 5: Fallback — Google OAuth2Client (supports GIS Google Sign-In JWTs)
-  try {
-    const verifyOpts = { idToken: token };
-    const configuredClientId = options.googleClientId || process.env.GOOGLE_OAUTH_CLIENT_ID;
-    if (configuredClientId && !configuredClientId.includes('dummy')) {
-      verifyOpts.audience = configuredClientId;
+  // Step 5: Fallback — Google OAuth2Client (strictly gated on valid non-dummy audience)
+  const configuredClientId = String(
+    options.googleClientId !== undefined ? options.googleClientId : (process.env.GOOGLE_OAUTH_CLIENT_ID || '')
+  ).trim();
+  if (configuredClientId && !configuredClientId.toLowerCase().includes('dummy')) {
+    try {
+      const client = options.oauth2Client || oauth2Client;
+      const ticket = await client.verifyIdToken({
+        idToken: token,
+        audience: configuredClientId
+      });
+      const payload = ticket && typeof ticket.getPayload === 'function' ? ticket.getPayload() : null;
+      if (payload && payload.email) {
+        return normalizeVerifiedClaims(payload);
+      }
+    } catch (gisErr) {
+      if (gisErr instanceof AuthError && gisErr.code === 'EMAIL_NOT_VERIFIED') {
+        throw gisErr;
+      }
+      // Proceed to Identity Toolkit fallback
     }
-    const ticket = await oauth2Client.verifyIdToken(verifyOpts);
-    const payload = ticket.getPayload();
-    if (payload && payload.email) {
-      return normalizeVerifiedClaims(payload);
-    }
-  } catch (_) {
-    // Proceed to Identity Toolkit fallback
   }
 
-  // Step 6: Fallback — Google Identity Toolkit REST accounts:lookup
-  const firebaseApiKey = options.firebaseApiKey || process.env.FIREBASE_API_KEY;
+  // Step 6: Fallback — Google Identity Toolkit REST accounts:lookup (fail-closed emailVerified)
+  const firebaseApiKey = String(
+    options.firebaseApiKey !== undefined ? options.firebaseApiKey : (process.env.FIREBASE_API_KEY || '')
+  ).trim();
   if (firebaseApiKey) {
     try {
-      const fbRes = await axios.post(
+      const postFn = typeof options.httpPost === 'function' ? options.httpPost : axios.post.bind(axios);
+      const fbRes = await postFn(
         `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
         { idToken: token },
         { timeout: 4000 }
       );
-      const fbUser = fbRes.data && Array.isArray(fbRes.data.users) ? fbRes.data.users[0] : null;
+      const fbUser = fbRes && fbRes.data && Array.isArray(fbRes.data.users) ? fbRes.data.users[0] : null;
       if (fbUser && fbUser.email) {
         return normalizeVerifiedClaims({
           uid: fbUser.localId,
           email: fbUser.email,
-          email_verified: fbUser.emailVerified !== false,
+          email_verified: Boolean(fbUser.emailVerified),
           name: fbUser.displayName,
           picture: fbUser.photoUrl
         });
       }
-    } catch (_) {
+    } catch (itkErr) {
+      if (itkErr instanceof AuthError && itkErr.code === 'EMAIL_NOT_VERIFIED') {
+        throw itkErr;
+      }
       // Fail closed below
     }
   }
