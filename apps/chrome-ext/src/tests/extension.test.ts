@@ -16,7 +16,11 @@ import {
   scanRootForPhones,
   type ClickToCallAction,
 } from '../content/clickToCall';
-import { ZeroTaxOffscreenRecorder, buildCoPilotWsUrl } from '../offscreen/dualTrackRecorder';
+import {
+  ZeroTaxOffscreenRecorder,
+  buildCoPilotWsUrl,
+  parseCoPilotMessage,
+} from '../offscreen/dualTrackRecorder';
 import { OffscreenVoiceEngine } from '../offscreen/voiceEngine';
 import { ApiAuthError, DEMO_PROFILE, RhiveExtApiClient } from '../shared/apiClient';
 import {
@@ -725,6 +729,181 @@ describe('5. Shadow DOM Click-to-Call & Side Panel React UI', () => {
       (globalThis as Record<string, unknown>).AudioContext = origAudioCtx;
       (globalThis as Record<string, unknown>).MediaRecorder = origMediaRecorder;
       engine.destroy();
+    }
+  });
+
+  it('parses exact copilotStreamBridge.js /ws/copilot wire frames (caller_dossier, transcript.line, copilot_hint)', async () => {
+    // 1. Direct wire-frame parser coverage
+    const bulletsOnlyHint = parseCoPilotMessage(
+      JSON.stringify({
+        event: 'copilot_hint',
+        callSid: 'CA_WIRE_1',
+        silentOnly: true,
+        hint: {
+          id: 'hint-pricing',
+          category: 'pricing_pushback',
+          title: 'Pricing Pushback',
+          coachingBullets: ['Anchor on commercial-grade Duration', 'Highlight 130 MPH SureNail'],
+          severity: 'medium',
+          triggeredAt: '2026-12-01T21:20:00.000Z',
+        },
+      })
+    );
+    expect(bulletsOnlyHint).toEqual({
+      kind: 'copilot_hint',
+      hint: {
+        id: 'hint-pricing',
+        category: 'pricing_pushback',
+        title: 'Pricing Pushback',
+        guidance: 'Anchor on commercial-grade Duration • Highlight 130 MPH SureNail',
+        severity: 'warning',
+        timestamp: '2026-12-01T21:20:00.000Z',
+      },
+    });
+
+    // 2. End-to-end WebSocket onmessage delivery through ZeroTaxOffscreenRecorder
+    const origWs = (globalThis as Record<string, unknown>).WebSocket;
+    let activeWs: MockWebSocket | null = null;
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((evt: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: unknown[] = [];
+      constructor(public url: string) {
+        activeWs = this;
+      }
+      send(data: unknown) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
+
+    try {
+      const receivedDossiers: unknown[] = [];
+      const receivedTurns: unknown[] = [];
+      const receivedHints: unknown[] = [];
+
+      const recorder = new ZeroTaxOffscreenRecorder();
+      recorder.start({
+        callSid: 'CA_WIRE_LIVE',
+        callerPhone: '+18015550142',
+        didE164: '+18398676637',
+        assignedUid: 'uid-michael',
+        apiBaseUrl: DEFAULT_API_BASE_URL,
+        authToken: 'firebase-jwt-live',
+        demoMode: false,
+        enableCoPilotWs: true,
+        onDossier: (d) => receivedDossiers.push(d),
+        onTranscript: (t) => receivedTurns.push(t),
+        onHint: (h) => receivedHints.push(h),
+      });
+
+      expect(activeWs).not.toBeNull();
+      activeWs!.onopen?.();
+
+      // Exact caller_dossier frame from src/voice/copilotStreamBridge.js
+      activeWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'caller_dossier',
+          event: 'caller_dossier',
+          callSid: 'CA_WIRE_LIVE',
+          callerPhone: '+18015550142',
+          dossier: {
+            phone: '+18015550142',
+            name: 'Chad Evenhuis',
+            isVip: true,
+            whisperSummary: 'Repeat Wasatch Front referral client',
+            driveFolderUrl: 'https://drive.google.com/drive/folders/chad-123',
+            pastCallsCount: 4,
+            discProfile: 'D',
+            discHint: 'D — Direct · Bottom-Line',
+            wasatchFrontAddress: '1942 E Sunnyside Ave, Salt Lake City, UT',
+            stormNotes: ['Pre-1972 build (1964)', 'Active wind claim'],
+          },
+        }),
+      });
+
+      // Exact transcript frame with nested `line` object
+      activeWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'transcript',
+          event: 'transcript',
+          callSid: 'CA_WIRE_LIVE',
+          line: {
+            id: 'turn-101',
+            speaker: 'caller',
+            track: 'caller',
+            text: 'Can you negotiate directly with my State Farm adjuster?',
+            timestamp: '2026-12-01T21:21:00.000Z',
+          },
+        }),
+      });
+
+      // Exact copilot_hint frame with `script`, `coachingBullets`, `severity: 'high'`, `triggeredAt`
+      activeWs!.onmessage?.({
+        data: JSON.stringify({
+          type: 'copilot_hint',
+          event: 'copilot_hint',
+          callSid: 'CA_WIRE_LIVE',
+          silentOnly: true,
+          neverSpeakAloud: true,
+          hint: {
+            id: 'hint-uppa-1',
+            category: 'utah_uppa_compliance',
+            title: 'Utah UPPA Compliance Guardrail',
+            script:
+              'Under Utah UPPA guidelines, we provide an objective scope-of-work report that you share directly with your adjuster.',
+            coachingBullets: ['UTAH UPPA LAW (I-09): Never negotiate claims.'],
+            severity: 'high',
+            triggeredAt: '2026-12-01T21:21:02.000Z',
+          },
+        }),
+      });
+
+      expect(receivedDossiers).toEqual([
+        {
+          callerPhone: '+18015550142',
+          name: 'Chad Evenhuis',
+          driveFolderUrl: 'https://drive.google.com/drive/folders/chad-123',
+          pastCallsCount: 4,
+          discProfile: 'D — Direct · Bottom-Line',
+          address: '1942 E Sunnyside Ave, Salt Lake City, UT',
+          stormNotes: 'Pre-1972 build (1964) • Active wind claim',
+          aiSummary: 'Repeat Wasatch Front referral client',
+          vip: true,
+        },
+      ]);
+
+      expect(receivedTurns).toEqual([
+        {
+          id: 'turn-101',
+          speaker: 'caller',
+          text: 'Can you negotiate directly with my State Farm adjuster?',
+          timestamp: '2026-12-01T21:21:00.000Z',
+        },
+      ]);
+
+      expect(receivedHints).toEqual([
+        {
+          id: 'hint-uppa-1',
+          category: 'utah_uppa_compliance',
+          title: 'Utah UPPA Compliance Guardrail',
+          guidance:
+            'Under Utah UPPA guidelines, we provide an objective scope-of-work report that you share directly with your adjuster.',
+          severity: 'critical',
+          timestamp: '2026-12-01T21:21:02.000Z',
+        },
+      ]);
+
+      await recorder.stopAndUpload();
+    } finally {
+      (globalThis as Record<string, unknown>).WebSocket = origWs;
     }
   });
 });

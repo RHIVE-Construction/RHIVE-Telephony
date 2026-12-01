@@ -54,6 +54,144 @@ export function buildCoPilotWsUrl(apiBaseUrl: string, authToken: string | null):
   return `${wsBase}/ws/copilot${query}`;
 }
 
+export type ParsedCoPilotFrame =
+  | { kind: 'caller_dossier'; dossier: CallerDossier }
+  | { kind: 'transcript'; turn: LiveTranscriptTurn }
+  | { kind: 'copilot_hint'; hint: CopilotHint };
+
+function asNonEmptyString(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeHintSeverity(raw: unknown): CopilotHint['severity'] {
+  const value = String(raw || '').trim().toLowerCase();
+  if (value === 'high' || value === 'critical') return 'critical';
+  if (value === 'medium' || value === 'warning') return 'warning';
+  return 'info';
+}
+
+function normalizeTranscriptSpeaker(raw: unknown): LiveTranscriptTurn['speaker'] {
+  const value = String(raw || '').trim().toLowerCase();
+  if (value === 'rep' || value === 'agent' || value === 'outbound') return 'rep';
+  if (value === 'honey' || value === 'ai' || value === 'assistant') return 'honey';
+  return 'caller';
+}
+
+/**
+ * Parses `/ws/copilot` JSON wire frames emitted by `src/voice/copilotStreamBridge.js`
+ * (and legacy flat payloads) into normalized Chrome Extension types.
+ */
+export function parseCoPilotMessage(
+  rawData: string,
+  fallbackCallerPhone = ''
+): ParsedCoPilotFrame | null {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawData) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const eventName = String(parsed.event || parsed.type || '').trim();
+
+  if (eventName === 'caller_dossier' && parsed.dossier && typeof parsed.dossier === 'object') {
+    const raw = parsed.dossier as Record<string, unknown>;
+    const stormNotes = Array.isArray(raw.stormNotes)
+      ? raw.stormNotes
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean)
+          .join(' • ') || null
+      : asNonEmptyString(raw.stormNotes);
+
+    const pastCallsCount =
+      typeof raw.pastCallsCount === 'number'
+        ? raw.pastCallsCount
+        : typeof raw.pastCallCount === 'number'
+          ? raw.pastCallCount
+          : undefined;
+
+    const dossier: CallerDossier = {
+      callerPhone:
+        asNonEmptyString(raw.callerPhone) ??
+        asNonEmptyString(raw.phone) ??
+        asNonEmptyString(parsed.callerPhone) ??
+        fallbackCallerPhone,
+      name: asNonEmptyString(raw.name) ?? '',
+      driveFolderUrl: asNonEmptyString(raw.driveFolderUrl),
+      pastCallsCount,
+      discProfile: asNonEmptyString(raw.discHint) ?? asNonEmptyString(raw.discProfile),
+      address:
+        asNonEmptyString(raw.address) ??
+        asNonEmptyString(raw.wasatchFrontAddress) ??
+        asNonEmptyString(raw.propertyAddress),
+      stormNotes,
+      aiSummary: asNonEmptyString(raw.aiSummary) ?? asNonEmptyString(raw.whisperSummary),
+      vip: Boolean(raw.vip ?? raw.isVip),
+    };
+    return { kind: 'caller_dossier', dossier };
+  }
+
+  if (eventName === 'transcript') {
+    const lineObj =
+      parsed.line && typeof parsed.line === 'object'
+        ? (parsed.line as Record<string, unknown>)
+        : parsed;
+    const text = asNonEmptyString(lineObj.text);
+    if (!text) return null;
+
+    const speaker = normalizeTranscriptSpeaker(lineObj.speaker ?? lineObj.track);
+    const turn: LiveTranscriptTurn = {
+      id: asNonEmptyString(lineObj.id) ?? asNonEmptyString(parsed.id) ?? `tr-${Date.now()}`,
+      speaker,
+      text,
+      timestamp:
+        asNonEmptyString(lineObj.timestamp) ??
+        asNonEmptyString(parsed.timestamp) ??
+        new Date().toLocaleTimeString(),
+    };
+    return { kind: 'transcript', turn };
+  }
+
+  if (eventName === 'copilot_hint') {
+    const hintObj =
+      parsed.hint && typeof parsed.hint === 'object'
+        ? (parsed.hint as Record<string, unknown>)
+        : parsed;
+
+    const bulletsText = Array.isArray(hintObj.coachingBullets)
+      ? hintObj.coachingBullets
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean)
+          .join(' • ')
+      : '';
+
+    const guidance =
+      asNonEmptyString(hintObj.guidance) ??
+      asNonEmptyString(hintObj.script) ??
+      asNonEmptyString(bulletsText) ??
+      asNonEmptyString(hintObj.message) ??
+      '';
+
+    const hint: CopilotHint = {
+      id: asNonEmptyString(hintObj.id) ?? `hint-${Date.now()}`,
+      category: asNonEmptyString(hintObj.category) ?? 'Coaching',
+      title: asNonEmptyString(hintObj.title) ?? 'Silent Co-Pilot Hint',
+      guidance,
+      severity: normalizeHintSeverity(hintObj.severity),
+      timestamp:
+        asNonEmptyString(hintObj.timestamp) ??
+        asNonEmptyString(hintObj.triggeredAt) ??
+        new Date().toLocaleTimeString(),
+    };
+    return { kind: 'copilot_hint', hint };
+  }
+
+  return null;
+}
+
 /**
  * Zero-Tax MV3 Offscreen Dual-Track Audio Recorder & Live Co-Pilot Streamer.
  *
@@ -173,35 +311,14 @@ export class ZeroTaxOffscreenRecorder {
 
       ws.onmessage = (evt: MessageEvent) => {
         if (typeof evt.data !== 'string') return;
-        try {
-          const parsed = JSON.parse(evt.data) as Record<string, unknown>;
-          const eventName = String(parsed.event || parsed.type || '');
-
-          if (eventName === 'caller_dossier' && parsed.dossier) {
-            options.onDossier?.(parsed.dossier as CallerDossier);
-          } else if (eventName === 'transcript' && typeof parsed.text === 'string') {
-            const rawSpeaker = String(parsed.speaker || parsed.track || 'caller').toLowerCase();
-            const speaker: LiveTranscriptTurn['speaker'] =
-              rawSpeaker === 'rep' ? 'rep' : rawSpeaker === 'honey' ? 'honey' : 'caller';
-            options.onTranscript?.({
-              id: String(parsed.id || `tr-${Date.now()}`),
-              speaker,
-              text: parsed.text,
-              timestamp: String(parsed.timestamp || new Date().toLocaleTimeString()),
-            });
-          } else if (eventName === 'copilot_hint') {
-            const hintObj = (parsed.hint as Record<string, unknown> | undefined) ?? parsed;
-            options.onHint?.({
-              id: String(hintObj.id || `hint-${Date.now()}`),
-              category: String(hintObj.category || 'Coaching'),
-              title: String(hintObj.title || 'Silent Co-Pilot Hint'),
-              guidance: String(hintObj.guidance || hintObj.message || ''),
-              severity: (hintObj.severity as CopilotHint['severity']) ?? 'info',
-              timestamp: String(hintObj.timestamp || new Date().toLocaleTimeString()),
-            });
-          }
-        } catch {
-          // Ignore non-JSON frames
+        const frame = parseCoPilotMessage(evt.data, options.callerPhone);
+        if (!frame) return;
+        if (frame.kind === 'caller_dossier') {
+          options.onDossier?.(frame.dossier);
+        } else if (frame.kind === 'transcript') {
+          options.onTranscript?.(frame.turn);
+        } else if (frame.kind === 'copilot_hint') {
+          options.onHint?.(frame.hint);
         }
       };
 
