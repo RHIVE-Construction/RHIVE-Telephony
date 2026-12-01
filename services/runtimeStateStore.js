@@ -80,11 +80,20 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
   function markFallbackTriggered(callSid) {
     if (!callSid) return;
     addBounded(transferFallbackTriggeredSids, callSid, 300);
-    mirrorToFirestore(callSid, { fallbackTriggered: true }).catch(() => {});
+    return mirrorToFirestore(callSid, { fallbackTriggered: true }).catch(() => {});
   }
 
-  function hasFallbackTriggered(callSid) {
-    return callSid ? transferFallbackTriggeredSids.has(callSid) : false;
+  async function hasFallbackTriggered(callSid) {
+    if (!callSid) return false;
+    if (transferFallbackTriggeredSids.has(callSid)) return true;
+    const sid = String(callSid);
+    if (sid.startsWith('SIM_') || sid.startsWith('TEST_')) return false;
+    const remote = await readFromFirestore(callSid);
+    if (remote && remote.fallbackTriggered === true) {
+      addBounded(transferFallbackTriggeredSids, callSid, 300);
+      return true;
+    }
+    return false;
   }
 
   function saveSessionResumptionHandle(callSid, handle) {

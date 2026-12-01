@@ -34,12 +34,22 @@ if (-not (Test-Path ".env")) {
 $envPairs = @(
     "NODE_ENV=production",
     "LIVE_VOICE_MODEL=gemini-3.8-live",
+    "TWILIO_PAID_RECORDING=false",
     "DECISIONS_AUDIT_MODEL=gemini-4-neon",
     "GOLDFISH_MODEL=gemini-4-neon",
     "EXECUTIVE_SYNC_SPACE=spaces/AAQACbeNsSM",
     "COMMAND_CENTER_SPACE=spaces/AAQACbeNsSM",
     "AQUA_COMMAND_CENTER_SPACE=spaces/AAQACbeNsSM"
 )
+
+# Sync Workspace DWD Service Account in memory (never committed or printed)
+$dwdSaPath = "C:\Users\mjrob\.gemini\config\skills\omni-clone\auth\service-account.json"
+if (Test-Path $dwdSaPath) {
+    $dwdBytes = [System.IO.File]::ReadAllBytes($dwdSaPath)
+    $dwdB64 = [Convert]::ToBase64String($dwdBytes)
+    $envPairs += "GOOGLE_WORKSPACE_DWD_SA_BASE64=$dwdB64"
+    Write-Host "  [OK] Loaded GOOGLE_WORKSPACE_DWD_SA_BASE64 in memory ($($dwdBytes.Length) bytes)." -ForegroundColor Green
+}
 $syncKeys = @(
     "PROJECT_ID",
     "GEMINI_API_KEY",
@@ -47,6 +57,7 @@ $syncKeys = @(
     "TWILIO_API_KEY_SID",
     "TWILIO_API_SECRET",
     "MICHAEL_CELL",
+    "MICHAEL_TRANSFER_NUMBER",
     "KARA_CELL",
     "TWILIO_PHONE_NUMBER",
     "JUSTCALL_API_KEY",

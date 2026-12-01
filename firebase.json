@@ -70,8 +70,20 @@
     ],
     "rewrites": [
       {
+        "source": "/v2",
+        "destination": "/v2/index.html"
+      },
+      {
+        "source": "/v2/**",
+        "destination": "/v2/index.html"
+      },
+      {
         "source": "/dialer",
         "destination": "/dialer.html"
+      },
+      {
+        "source": "/settings",
+        "destination": "/settings.html"
       },
       {
         "source": "/ai",

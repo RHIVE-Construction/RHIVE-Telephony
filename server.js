@@ -34,7 +34,44 @@ const { google } = require('googleapis');
 const googleAuthClient = new (require('google-auth-library').OAuth2Client)();
 const { fetchGoogleContacts, lookupContactByPhone: lookupGoogleContact } = require('./services/googleContacts');
 const { normalizeRoofingTranscript, normalizeRoofingWithReport, applyG2pBrandLock, SPECIALIST_SUBAGENTS, NON_BLOCKING_TOOL_SCHEDULING } = require('./services/roofingLexicon');
-const { syncVipDirectory, matchVipOrCustomer, getVipDirectorySummary, evaluateTransferAttempt } = require('./services/vipDirectory');
+const {
+  syncVipDirectory,
+  matchVipOrCustomer,
+  getVipDirectorySummary,
+  cleanPhone10,
+  evaluateTransferAttempt,
+  SOLICITOR_KEYWORD_REGEX: IMPORTED_SOLICITOR_KEYWORD_REGEX
+} = require('./services/vipDirectory');
+
+const SOLICITOR_KEYWORD_REGEX = IMPORTED_SOLICITOR_KEYWORD_REGEX || /\b(seo|software sales|marketing agency|leads|lead gen|roofing leads|homeowner leads|storm leads|appointment setting|pay per appointment|digital marketing|google ads|facebook ads|website redesign|ranking on google|google maps|unclaimed listing|business funding|merchant cash advance|payroll services|workers comp(?:ensation)? quote|fleet tracking|solar partnership|voice broadcast|recruiting|staffing|telemarket|(?:sales|vendor|marketing|cold)\s+pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i;
+
+const G2P_SPOKEN_KEYS = new Set([
+  'instruction',
+  'instructionsForHoney',
+  'directive',
+  'playbook',
+  'spoken',
+  'verbalPivotDirective',
+  'confirmation',
+  'message'
+]);
+
+function applyG2pToToolOutput(obj) {
+  if (obj === null || obj === undefined) return obj;
+  if (Array.isArray(obj)) return obj.map(item => applyG2pToToolOutput(item));
+  if (typeof obj !== 'object') return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (G2P_SPOKEN_KEYS.has(k) && typeof v === 'string') {
+      out[k] = applyG2pBrandLock(v);
+    } else if (v && typeof v === 'object') {
+      out[k] = applyG2pToToolOutput(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 const {
   EXECUTIVE_SYNC_SPACE,
   KARA_USER_MENTION,
@@ -271,6 +308,7 @@ function generateTwilioVoiceToken({ accountSid, apiKeySid, apiSecret, identity, 
 const PORT = process.env.PORT || 8080;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const MICHAEL_CELL = process.env.MICHAEL_CELL || '+18014491451';
+const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || '+18019284434';
 const KARA_CELL = process.env.KARA_CELL || '+18014410024';
 const TWILIO_NUMBER = process.env.TWILIO_PHONE_NUMBER || '+18398676637';
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || '';
@@ -810,7 +848,7 @@ const CANONICAL_FLOWS = [
     category: 'Quotes, Repairs & Commercial',
     ivrOption: 'Direct Switchboard: Quotes, Repairs & Commercial Evaluations',
     ivrKey: '1',
-    description: 'Residential and commercial roofing quotes for full replacements, repairs, maintenance, and commercial flat roofs (TPO/PVC). 100% of quote intake is completed over voice. Standard replacements execute a streamlined MeasureCall sequence: (1) Address audio verification with individual digits (~15% slower) and full Utah grid directional coordinates; (2) Instant cadence reset to fast, bubbly tempo; (3) Solar panel check (mandatory remote question); (4) Skylights, swamp cooler, satellite dish removals; (5) Shingle layers (decking condition is never interrogated, unknown until tear-off); (6) Eave intake ventilation; (7) Gutters and ice dam problem areas; (8) Customer DISC profiling and timeline; (9) Email capture with phonetic spellout verification (~15% slower with deliberate pauses) and instant snap-back to ~115% high-energy speed. Owens Corning Duration is baseline. Project design specialist orders high-res aerial GIS measurements—no on-site visit needed unless: (1) active leak tarping ($150 fee credited); (2) roof >15yo repair request; (3) commercial flat roof; (4) insurance claim; or (5) customer requests on-site diagnostic walk. Verification SMS is strictly an escape hatch for difficult spellings or noise.',
+    description: 'Residential and commercial roofing quotes for full replacements, repairs, maintenance, and commercial flat roofs (TPO/PVC). 100% of quote intake is completed over voice. Standard replacements execute a streamlined MeasureCall sequence: (1) Address audio verification with individual digits (~15% slower) and full Utah grid directional coordinates; (2) Instant cadence reset to fast, bubbly tempo; (3) Solar panel check (mandatory remote question); (4) Skylights, swamp cooler, satellite dish removals; (5) Shingle layers (decking condition is never interrogated, unknown until tear-off); (6) Eave intake ventilation; (7) Gutters and ice dam problem areas; (8) Customer DISC profiling and timeline; (9) Email capture with phonetic spellout verification (~15% slower with deliberate pauses) and instant snap-back to ~115% high-energy speed. Owens Corning Duration is baseline. Project design specialist orders high-res aerial GIS measurements (or 15-min Google Meet video for minor visible repairs)—no on-site visit needed unless: (1) commercial flat roof; (2) storm/UPPA insurance claim; (3) active leak tarping ($150 fee credited); (4) repairs >15 yrs; or (5) repairs <15 yrs without clear exterior photos. Verification SMS is strictly an escape hatch for difficult spellings or noise.',
     operatorTestScript: 'Hi Honey, I need a quote for our roof in Sandy. We have shingles curling on our 20-year-old roof and want to get a price for a full replacement.',
     callerPrompt: 'Hi Honey, I need a quote for our roof in Sandy. We have shingles curling on our 20-year-old roof and want to get a price for a full replacement.',
     targetOutcome: 'Certified Quote Intake Completed 100% via Voice & Phonetic Email Verification (Closing Protocol)',
@@ -884,7 +922,7 @@ const CANONICAL_FLOWS = [
       {
         turnIndex: 6,
         speaker: 'Honey',
-        text: 'Your certified quote request is locked in! Michael will review your aerial CAD scans and dispatch your proposal shortly. Have a wonderful day!',
+        text: 'Your certified quote request is locked in! Our project specialist will review your aerial CAD scans and dispatch your proposal shortly. Have a wonderful day!',
         wordCount: 23,
         ruleFocus: 'Instant Cadence Reset & 4-Step Closing Protocol'
       }
@@ -948,7 +986,7 @@ const CANONICAL_FLOWS = [
       {
         turnIndex: 4,
         speaker: 'Honey',
-        text: 'You are so welcome! Help is on the way!',
+        text: 'You are so welcome! Our dispatch crew is on the way!',
         wordCount: 9,
         ruleFocus: '4-Step Closing Protocol: Clean Disconnect'
       }
@@ -976,8 +1014,8 @@ const CANONICAL_FLOWS = [
       {
         turnIndex: 1,
         speaker: 'Honey',
-        text: 'Hi Dave! Let me connect you directly to Kara in operations with invoice ten-forty-two on her screen.',
-        wordCount: 18,
+        text: 'Hi Dave! Let me connect you directly to our accounting department with invoice ten-forty-two on the screen.',
+        wordCount: 19,
         ruleFocus: 'Invoice Retention & Warm Screened Whisper'
       },
       {
@@ -988,7 +1026,7 @@ const CANONICAL_FLOWS = [
       {
         turnIndex: 2,
         speaker: 'Honey',
-        text: 'Placing you on a quick hold while I ring Kara—one moment please!',
+        text: 'Placing you on a quick hold while I ring our operations team—one moment please!',
         wordCount: 12,
         ruleFocus: 'Immediate Zero-Lag Warm Whisper Transfer'
       }
@@ -1357,13 +1395,14 @@ function isMichaelPersonalTest(phone) {
  * Scheduled Ephemeral Cleanup for Founder Test Events (1-Hour Purge)
  * Automatically deletes test calendar events created during calls from 8019284434.
  */
-function scheduleCalendarEventPurge(calendarId, eventId, delayMs = 3600000) {
+function scheduleCalendarEventPurge(calendarId, eventId, delayMs = 3600000, specialistEmail = null) {
   if (!eventId) return;
-  console.log(`[Calendar Auto-Purge Scheduled] Event ${eventId} on ${calendarId} scheduled for auto-deletion in ${delayMs / 60000} minutes.`);
+  console.log(`[Calendar Auto-Purge Scheduled] Event ${eventId} on ${calendarId}${specialistEmail ? ` (${specialistEmail})` : ''} scheduled for auto-deletion in ${delayMs / 60000} minutes.`);
   setTimeout(async () => {
     try {
-      if (calendarClient) {
-        await calendarClient.events.delete({
+      const client = specialistEmail ? (getSpecialistCalendarClient(specialistEmail) || calendarClient) : calendarClient;
+      if (client) {
+        await client.events.delete({
           calendarId: calendarId || INSPECTION_CALENDAR_ID,
           eventId: eventId,
           sendUpdates: 'none'
@@ -1500,19 +1539,65 @@ function getOptionNumber(reason, selection, targetEntity) {
   const e = (targetEntity || '').toLowerCase();
 
   if (s === '2' || /leak|water|tarp|emergency|flood/i.test(r)) return 2;
-  if (s === '3' || /billing|invoice|payable|receivable|payment|check|w9|coi/i.test(r) || /accounting/i.test(e)) return 3;
-  if (s === '4' || /trade|supplier|material|vendor|delivery|subcontractor/i.test(r) || /ordering/i.test(e)) return 4;
-  if (s === '1' || /quote|estimate|bid|inspection|design|new roof|replace/i.test(r) || /design/i.test(e)) return 1;
+  if (s === '5' || /billing|invoice|payable|receivable|payment|check|w9|coi|operation|admin|permit/i.test(r) || /accounting|operations/i.test(e)) return 3;
+  if (s === '3' || /commercial|flat|tpo|pvc|multi-family|trade|supplier|material|vendor|delivery|subcontractor/i.test(r) || /ordering/i.test(e)) return 4;
+  if (s === '4' || s === '1' || /insurance|storm|hail|wind|quote|estimate|bid|inspection|design|new roof|replace/i.test(r) || /design/i.test(e)) return 1;
   return 1;
+}
+
+// Dynamic Mountain Time (America/Denver) DST-aware date/time helpers (MST -07:00 / MDT -06:00)
+function getDenverDateString(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Denver',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(d);
+}
+
+function getDenverOffsetForDate(dateStrOrDate) {
+  const targetDate = typeof dateStrOrDate === 'string'
+    ? new Date(`${dateStrOrDate.slice(0, 10)}T12:00:00Z`)
+    : (dateStrOrDate instanceof Date ? dateStrOrDate : new Date());
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Denver',
+    timeZoneName: 'shortOffset',
+    hour: '2-digit'
+  }).formatToParts(targetDate);
+  const tzPart = parts.find(p => p.type === 'timeZoneName')?.value || 'GMT-7';
+  const m = tzPart.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/i);
+  if (!m) return '-07:00';
+  return `${m[1]}${String(m[2]).padStart(2, '0')}:${String(m[3] || '00').padStart(2, '0')}`;
+}
+
+function getDenverHourFloat(dateOrIso) {
+  const d = dateOrIso instanceof Date ? dateOrIso : new Date(dateOrIso);
+  if (isNaN(d.getTime())) return 0;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Denver',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit'
+  }).formatToParts(d);
+  let hh = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
+  const mm = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
+  if (hh === 24) hh = 0;
+  return hh + mm / 60;
+}
+
+function getDenverDayOfWeek(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const wd = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Denver', weekday: 'short' }).format(d);
+  const map = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return map[wd] ?? 1;
 }
 
 // Business hours: Mon-Fri 8:00 AM - 5:00 PM Mountain Time (America/Denver)
 function isWithinBusinessHours(testDate) {
   const now = testDate || new Date();
-  const mtString = now.toLocaleString('en-US', { timeZone: 'America/Denver' });
-  const mtDate = new Date(mtString);
-  const day = mtDate.getDay(); // 0 = Sun, 6 = Sat
-  const hour = mtDate.getHours();
+  const day = getDenverDayOfWeek(now); // 0 = Sun, 6 = Sat
+  const hour = getDenverHourFloat(now);
   return day >= 1 && day <= 5 && hour >= 8 && hour < 17;
 }
 // G.711u MU-LAW <-> LINEAR PCM RESAMPLING CODEC WITH AMBIENT MIXING
@@ -1664,6 +1749,34 @@ async function sendExecutiveSummarySms(body) {
     console.warn('[Executive Summary SMS Warning]', err.message);
     return null;
   }
+}
+
+async function sendStaffAlertSms(toNumber, body, source = 'staff_alert') {
+  if (!toNumber || isSimulationOrTest(toNumber)) return null;
+  let cleanBody = String(body || '');
+  if (cleanBody.length > 1550) {
+    cleanBody = cleanBody.substring(0, 1520) + '...';
+  }
+  if (process.env.CARRIER_ROUTER_ENABLED !== 'false' && carrierRouter && typeof carrierRouter.sendSms === 'function') {
+    try {
+      const routed = await carrierRouter.sendSms({
+        from: JUSTCALL_HUNNI_INTAKE,
+        to: toNumber,
+        body: cleanBody,
+        metadata: { source }
+      });
+      if (routed && routed.success) return routed;
+    } catch (_) {}
+  }
+  const jcRes = await sendJustCallSms({
+    fromNumber: JUSTCALL_HUNNI_INTAKE,
+    toNumber,
+    body: cleanBody
+  });
+  if (!jcRes && TWILIO_ACCOUNT_SID && TWILIO_API_KEY_SID && TWILIO_API_SECRET) {
+    return await sendCarrierSms(toNumber, cleanBody);
+  }
+  return jcRes;
 }
 
 async function sendJustCallSms({ fromNumber, toNumber, body }) {
@@ -1826,6 +1939,11 @@ function schedulePostCallCustomerSms({ to, body, preferredSender = 'kara', delay
 
 function flushDeferredCustomerSms(sessionData) {
   if (!sessionData || !sessionData.pendingPostCallCustomerSms || sessionData.isTextRequested) return false;
+  if (sessionData.isScamRobocall || sessionData.hangupReason === 'solicitor_quarantine') {
+    console.log('[Post-Call SMS Guard] Suppressed deferred customer SMS on quarantined scam/solicitor call.');
+    sessionData.pendingPostCallCustomerSms = null;
+    return false;
+  }
   const queued = sessionData.pendingPostCallCustomerSms;
   sessionData.pendingPostCallCustomerSms = null;
   sessionData.postCallCustomerSmsDispatchedDelayMs = queued.delayMs ?? POST_CALL_SMS_DELAY_MS;
@@ -1869,13 +1987,20 @@ function registerVerificationSession({ code, callSid, phone, callerName, propert
     const digits = String(phone).replace(/[^0-9]/g, '');
     verificationSessions.set(digits, session);
   }
+  if (code && !isSimulationOrTest(phone) && !isSyntheticCallSid(callSid)) {
+    safeUpsert('verification_requests', `CODE_${code}`, {
+      ...session,
+      docType: 'short_code'
+    }).catch(() => {});
+  }
   return session;
 }
 
-function registerVerificationTimer({ phone, cleanPhone, callerName, propertyAddress, callSid }) {
+function registerVerificationTimer({ phone, cleanPhone, callerName, propertyAddress, callSid, flaggedQuestions = [] }) {
   if (!phone || isSimulationOrTest(phone)) return;
   const key = cleanPhone || String(phone).replace(/[^0-9]/g, '');
   if (!key) return;
+  const normalizedFlags = Array.isArray(flaggedQuestions) ? flaggedQuestions : [];
 
   if (pendingVerifications.has(key)) {
     const prev = pendingVerifications.get(key);
@@ -1902,7 +2027,7 @@ function registerVerificationTimer({ phone, cleanPhone, callerName, propertyAddr
   }, 10 * 60 * 1000); // 10 minutes
 
   pendingVerifications.set(key, {
-        flaggedQuestions: this.sessionData.flaggedQuestions || [],
+    flaggedQuestions: normalizedFlags,
     phone,
     cleanPhone: key,
     callerName: callerName || '',
@@ -1919,7 +2044,7 @@ function registerVerificationTimer({ phone, cleanPhone, callerName, propertyAddr
     callerName,
     propertyAddress,
     callSid,
-    flaggedQuestions: this.sessionData.flaggedQuestions || []
+    flaggedQuestions: normalizedFlags
   }).catch(e => console.warn('[Firestore verification_requests Error]', e.message));
 }
 
@@ -2100,7 +2225,7 @@ async function preDialSpecialistForTransfer(options) {
  * Executes a warm screened interactive transfer (Live Whisper) to Michael or Kara Robinson.
  * Twilio dials the specialist with a whisper URL. The specialist hears who is calling and why,
  * and presses 1 to connect, or 2 to decline.
- * If declined or unanswered (20s), Twilio redirects to /transfer-fallback to offer a 15-min callback or voicemail.
+ * If declined or unanswered (45s), Twilio redirects to /transfer-fallback to offer callback, message, or text options.
  */
 async function executeScreenedTransfer(options) {
   const {
@@ -2357,51 +2482,151 @@ function getSpecialistCalendarClient(specialistEmail = 'kara@rhiveconstruction.c
   }
 }
 
-async function findKaraAvailableSlots({ requestedDay = null, requestedTime = null } = {}) {
-  const karaCal = getSpecialistCalendarClient('kara@rhiveconstruction.com');
-  const businessDays = getNextBusinessDays(3);
+function parseSlotPreference(requestedDay = null, requestedTime = null, combinedText = null) {
+  const rawCombined = [requestedDay, requestedTime, combinedText].filter(Boolean).join(' ').trim();
+  if (!rawCombined) return { dayToken: null, dateToken: null, timeHHMM: null };
+  const stripped = rawCombined.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ').replace(/\b\d+\s*-?\s*min(?:ute)?s?\b/gi, ' ');
+  const dateMatch = rawCombined.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  const dayMatch = stripped.match(/\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i);
 
-  if (!karaCal) {
-    return [
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '9:30 AM', spoken: 'tomorrow at 9:30 AM', startISO: `${businessDays[0].date}T09:30:00-06:00`, endISO: `${businessDays[0].date}T09:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '10:30 AM', spoken: 'tomorrow at 10:30 AM', startISO: `${businessDays[0].date}T10:30:00-06:00`, endISO: `${businessDays[0].date}T10:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '1:30 PM', spoken: 'tomorrow at 1:30 PM', startISO: `${businessDays[0].date}T13:30:00-06:00`, endISO: `${businessDays[0].date}T13:45:00-06:00` }
-    ];
+  let timeHHMM = null;
+  const meridiemOrColon =
+    stripped.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i) ||
+    stripped.match(/\b(2[0-3]|1\d|0?[1-9]):([0-5]\d)\b/) ||
+    stripped.match(/\bat\s+(1[0-2]|0?[1-9])\b/i);
+
+  if (meridiemOrColon) {
+    let hour = parseInt(meridiemOrColon[1], 10);
+    const min = meridiemOrColon[2] ? parseInt(meridiemOrColon[2], 10) : 0;
+    const mer = meridiemOrColon[3] ? meridiemOrColon[3].replace(/\./g, '').toLowerCase() : null;
+    if (mer === 'pm' && hour < 12) hour += 12;
+    else if (mer === 'am' && hour === 12) hour = 0;
+    else if (!mer && hour >= 1 && hour <= 7) hour += 12; // Business hours 1-7 imply afternoon
+    timeHHMM = `${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+  }
+
+  return {
+    dayToken: dayMatch ? dayMatch[1].toLowerCase() : null,
+    dateToken: dateMatch ? dateMatch[1] : null,
+    timeHHMM
+  };
+}
+
+function filterSlotsByPreference(slots = [], { requestedDay = null, requestedTime = null, preferredTimeSlot = null } = {}) {
+  if (!Array.isArray(slots) || slots.length === 0) return [];
+  const { dayToken, dateToken, timeHHMM } = parseSlotPreference(requestedDay, requestedTime, preferredTimeSlot);
+  if (!dayToken && !dateToken && !timeHHMM) return slots;
+
+  const todayStr = getDenverDateString(new Date());
+  const tomorrowStr = getDenverDateString(new Date(Date.now() + 86400000));
+
+  const matchesDay = (slot) => {
+    if (dateToken) return slot.date === dateToken;
+    if (!dayToken) return true;
+    if (dayToken === 'today') return slot.date === todayStr;
+    if (dayToken === 'tomorrow') return slot.date === tomorrowStr || slot.isTomorrow;
+    return String(slot.dayLabel || '').toLowerCase().includes(dayToken);
+  };
+  const matchesTime = (slot) => {
+    if (!timeHHMM) return true;
+    return slot.time24 === timeHHMM;
+  };
+
+  const exactBoth = slots.filter(s => matchesDay(s) && matchesTime(s));
+  if (exactBoth.length > 0) return exactBoth;
+
+  if (dayToken || dateToken) {
+    const dayOnly = slots.filter(matchesDay);
+    if (dayOnly.length > 0) return dayOnly;
+  }
+  if (timeHHMM) {
+    const timeOnly = slots.filter(matchesTime);
+    if (timeOnly.length > 0) return timeOnly;
+  }
+  return slots;
+}
+
+async function findSpecialistAvailableSlots(specialistEmail = 'kara@rhiveconstruction.com', { requestedDay = null, requestedTime = null } = {}) {
+  const email = specialistEmail || 'kara@rhiveconstruction.com';
+  const isMichael = email.toLowerCase().includes('michael');
+  const specCal = getSpecialistCalendarClient(email) || (isMichael ? calendarClient : null);
+  const businessDays = getNextBusinessDays(5);
+
+  const candidateTimes = [
+    { time: '09:00', label: '9:00 AM' },
+    { time: '09:30', label: '9:30 AM' },
+    { time: '10:00', label: '10:00 AM' },
+    { time: '10:30', label: '10:30 AM' },
+    { time: '11:00', label: '11:00 AM' },
+    { time: '11:30', label: '11:30 AM' },
+    { time: '12:00', label: '12:00 PM' },
+    { time: '12:30', label: '12:30 PM' },
+    { time: '13:00', label: '1:00 PM' },
+    { time: '13:30', label: '1:30 PM' },
+    { time: '14:00', label: '2:00 PM' },
+    { time: '14:30', label: '2:30 PM' },
+    { time: '15:00', label: '3:00 PM' },
+    { time: '15:30', label: '3:30 PM' },
+    { time: '16:00', label: '4:00 PM' },
+    { time: '16:30', label: '4:30 PM' }
+  ];
+
+  const buildFallbackSlots = () => {
+    const fallback = [];
+    for (const bDay of businessDays) {
+      const offset = getDenverOffsetForDate(bDay.date);
+      for (const c of candidateTimes) {
+        const startISO = `${bDay.date}T${c.time}:00${offset}`;
+        const slotStart = new Date(startISO);
+        const slotEnd = new Date(slotStart.getTime() + 15 * 60 * 1000);
+        fallback.push({
+          date: bDay.date,
+          dayLabel: bDay.dayName,
+          isTomorrow: bDay.isTomorrow,
+          time24: c.time,
+          timeLabel: c.label,
+          spoken: `${bDay.dayName} at ${c.label}`,
+          startISO: slotStart.toISOString(),
+          endISO: slotEnd.toISOString()
+        });
+      }
+    }
+    return filterSlotsByPreference(fallback, { requestedDay, requestedTime });
+  };
+
+  if (!specCal) {
+    return buildFallbackSlots();
   }
 
   try {
-    const searchStart = new Date(businessDays[0].date + 'T08:00:00-06:00');
-    const searchEnd = new Date(businessDays[businessDays.length - 1].date + 'T18:00:00-06:00');
+    const firstOffset = getDenverOffsetForDate(businessDays[0].date);
+    const lastOffset = getDenverOffsetForDate(businessDays[businessDays.length - 1].date);
+    const searchStart = new Date(`${businessDays[0].date}T08:00:00${firstOffset}`);
+    const searchEnd = new Date(`${businessDays[businessDays.length - 1].date}T18:00:00${lastOffset}`);
 
-    const fbRes = await karaCal.freebusy.query({
+    const calendarItems = isMichael
+      ? [{ id: 'michael@rhiveconstruction.com' }, { id: INSPECTION_CALENDAR_ID }]
+      : [{ id: 'primary' }];
+
+    const fbRes = await specCal.freebusy.query({
       requestBody: {
         timeMin: searchStart.toISOString(),
         timeMax: searchEnd.toISOString(),
-        items: [{ id: 'primary' }]
+        items: calendarItems
       }
     });
 
-    const busyIntervals = fbRes.data.calendars?.primary?.busy || [];
+    const calendarsMap = fbRes.data.calendars || {};
+    const busyIntervals = Object.values(calendarsMap).flatMap(c => (c && Array.isArray(c.busy)) ? c.busy : []);
 
-    const candidateTimes = [
-      { time: '09:30', label: '9:30 AM' },
-      { time: '10:00', label: '10:00 AM' },
-      { time: '10:30', label: '10:30 AM' },
-      { time: '11:00', label: '11:00 AM' },
-      { time: '11:30', label: '11:30 AM' },
-      { time: '13:30', label: '1:30 PM' },
-      { time: '14:00', label: '2:00 PM' },
-      { time: '14:30', label: '2:30 PM' },
-      { time: '15:00', label: '3:00 PM' },
-      { time: '15:30', label: '3:30 PM' },
-      { time: '16:00', label: '4:00 PM' }
-    ];
-
+    const now = Date.now();
     const availableSlots = [];
 
     for (const bDay of businessDays) {
+      const offset = getDenverOffsetForDate(bDay.date);
       for (const c of candidateTimes) {
-        const slotStart = new Date(`${bDay.date}T${c.time}:00-06:00`);
+        const slotStart = new Date(`${bDay.date}T${c.time}:00${offset}`);
+        if (slotStart.getTime() <= now) continue;
         const slotEnd = new Date(slotStart.getTime() + 15 * 60 * 1000); // 15-minute call
 
         const hasConflict = busyIntervals.some(b => {
@@ -2414,6 +2639,8 @@ async function findKaraAvailableSlots({ requestedDay = null, requestedTime = nul
           availableSlots.push({
             date: bDay.date,
             dayLabel: bDay.dayName,
+            isTomorrow: bDay.isTomorrow,
+            time24: c.time,
             timeLabel: c.label,
             spoken: `${bDay.dayName} at ${c.label}`,
             startISO: slotStart.toISOString(),
@@ -2423,19 +2650,18 @@ async function findKaraAvailableSlots({ requestedDay = null, requestedTime = nul
       }
     }
 
-    return availableSlots.length > 0 ? availableSlots : [
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '9:30 AM', spoken: 'tomorrow at 9:30 AM', startISO: `${businessDays[0].date}T09:30:00-06:00`, endISO: `${businessDays[0].date}T09:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '10:30 AM', spoken: 'tomorrow at 10:30 AM', startISO: `${businessDays[0].date}T10:30:00-06:00`, endISO: `${businessDays[0].date}T10:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '1:30 PM', spoken: 'tomorrow at 1:30 PM', startISO: `${businessDays[0].date}T13:30:00-06:00`, endISO: `${businessDays[0].date}T13:45:00-06:00` }
-    ];
+    if (availableSlots.length > 0) {
+      return filterSlotsByPreference(availableSlots, { requestedDay, requestedTime });
+    }
+    return buildFallbackSlots();
   } catch (err) {
-    console.warn('[Google Calendar] Free/busy check note:', err.message);
-    return [
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '9:30 AM', spoken: 'tomorrow at 9:30 AM', startISO: `${businessDays[0].date}T09:30:00-06:00`, endISO: `${businessDays[0].date}T09:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '10:30 AM', spoken: 'tomorrow at 10:30 AM', startISO: `${businessDays[0].date}T10:30:00-06:00`, endISO: `${businessDays[0].date}T10:45:00-06:00` },
-      { date: businessDays[0].date, dayLabel: 'tomorrow', timeLabel: '1:30 PM', spoken: 'tomorrow at 1:30 PM', startISO: `${businessDays[0].date}T13:30:00-06:00`, endISO: `${businessDays[0].date}T13:45:00-06:00` }
-    ];
+    console.warn(`[Google Calendar] Free/busy check note (${email}):`, err.message);
+    return buildFallbackSlots();
   }
+}
+
+async function findKaraAvailableSlots({ requestedDay = null, requestedTime = null } = {}) {
+  return findSpecialistAvailableSlots('kara@rhiveconstruction.com', { requestedDay, requestedTime });
 }
 
 /**
@@ -2453,13 +2679,80 @@ function sanitizeCustomerFacingTopic(rawTopic = '') {
 
 /**
  * Formats key commercial acronyms for Google Neural2-F TwiML TTS so letter-by-letter
- * acronyms (like UNPHC -> "U N P H C") are never mispronounced as a phonetic word.
+ * acronyms (like UNPHC -> "U N P H C", SRS -> "S R S") are never mispronounced as a phonetic word.
  */
 function formatAcronymsForTts(text = '') {
   return String(text || '')
     .replace(/\bUNPHC\b/gi, 'U N P H C')
     .replace(/\bPPC\b/g, 'P P C')
-    .replace(/\bACS\b/g, 'A C S');
+    .replace(/\bACS\b/g, 'A C S')
+    .replace(/\bABC\b/g, 'A B C')
+    .replace(/\bSRS\b/g, 'S R S')
+    .replace(/\bTPO\b/gi, 'T P O')
+    .replace(/\bHOA\b/gi, 'H O A')
+    .replace(/\bPO\b/g, 'P O')
+    .replace(/\bCOI\b/gi, 'C O I')
+    .replace(/\bW-?9\b/gi, 'W 9');
+}
+
+async function notifySpecialistOfCalendarEvent({
+  action = 'booked',
+  eventType = 'callback',
+  specialistEmail = 'michael@rhiveconstruction.com',
+  specialistCell = MICHAEL_CELL,
+  callerName = 'Customer',
+  customerPhone = '',
+  companyName = '',
+  project = '',
+  slotSpoken = '',
+  eventTitle = '',
+  notes = '',
+  eventId = null,
+  calendarId = null,
+  eventHtmlLink = null
+} = {}) {
+  if (isSimulationOrTest(customerPhone)) {
+    console.log(`[Calendar Specialist Notify Guard] Suppressed staff SMS/Chat for simulated caller (${customerPhone}).`);
+    return { simulated: true };
+  }
+
+  const isKara = String(specialistEmail || '').toLowerCase().includes('kara');
+  const resolvedCell = specialistCell || (isKara ? KARA_CELL : MICHAEL_CELL);
+  const specialistFirst = isKara ? 'Kara' : 'Michael';
+  const actionLabel = action === 'updated' ? 'UPDATED' : 'NEW';
+  const kindLabel = eventType === 'inspection' ? 'INSPECTION' : '15-MIN CALLBACK';
+  const safeCaller = callerName || 'Customer';
+  const companySuffix = companyName ? ` (${companyName})` : '';
+  const propLine = project && !/^(none|property on file|n\/?a)$/i.test(project) ? `\n📍 Property/Project: ${project}` : '';
+  const notesLine = notes ? `\n📝 Details: ${notes}` : '';
+  const linkLine = eventHtmlLink ? `\n🔗 Event: ${eventHtmlLink}` : '';
+
+  const smsBody =
+    `📅 ${actionLabel} ${kindLabel} FOR ${specialistFirst.toUpperCase()}:\n` +
+    `⏰ Slot: ${slotSpoken || 'Scheduled'}\n` +
+    `👤 ${safeCaller}${companySuffix} (${customerPhone || 'No phone'})` +
+    propLine +
+    notesLine +
+    linkLine;
+
+  await sendStaffAlertSms(resolvedCell, smsBody, `calendar_${eventType}_${action}`).catch(e => {
+    console.warn('[Calendar Specialist SMS Warning]', e.message);
+  });
+
+  const mentionTag = isKara ? KARA_USER_MENTION : MICHAEL_USER_MENTION;
+  await postGoogleChat(
+    `<b>📅 ${actionLabel} ${kindLabel} (${escapeXml(specialistFirst)})</b><br>` +
+    `👤 Caller: <b>${escapeXml(safeCaller)}${escapeXml(companySuffix)}</b> (${escapeXml(customerPhone || 'N/A')})<br>` +
+    `⏰ Slot: <b>${escapeXml(slotSpoken || 'Scheduled')}</b><br>` +
+    (propLine ? `📍 Property/Project: <b>${escapeXml(project)}</b><br>` : '') +
+    (notes ? `📝 Details: <i>${escapeXml(notes)}</i><br>` : '') +
+    (eventHtmlLink ? `🔗 <a href="${escapeXml(eventHtmlLink)}">Open Calendar Event</a><br>` : '') +
+    `👉 ${mentionTag} (${escapeXml(specialistEmail || '')})`,
+    `📅 ${actionLabel} ${kindLabel} Scheduled`,
+    eventHtmlLink || null
+  ).catch(e => console.warn('[Calendar Specialist Chat Warning]', e.message));
+
+  return { notified: true, specialistCell: resolvedCell, specialistEmail, eventId, calendarId };
 }
 
 async function executeSpecialistTextRequest(params) {
@@ -2472,15 +2765,17 @@ async function executeSpecialistTextRequest(params) {
     targetSpecialist = 'Kara Robinson',
     targetEntity = 'our operations team',
     departmentLabel = 'our operations team',
-    senderTitle = null
+    senderTitle = null,
+    askedForPerson = 'none'
   } = params;
 
-  const safeCallerName = (callerName && !/^(Direct Caller|VIP Caller|Customer|Caller|Unknown)$/i.test(callerName)) ? callerName : 'there';
+  const isGenericCaller = !callerName || /^(Direct Caller|VIP Caller|Customer|Caller|Unknown|there)$/i.test(String(callerName).trim());
+  const safeCallerName = !isGenericCaller ? String(callerName).trim() : 'there';
   const safePhone = customerPhone || 'Unknown';
   const safeReason = reason || 'Inquiry';
   const cleanCustomerTopic = sanitizeCustomerFacingTopic(safeReason);
   const safeCompany = companyName ? ` with ${companyName}` : '';
-  const isKara = targetSpecialist.toLowerCase().includes('kara');
+  const isKara = /kara|carrie|cara/i.test(targetSpecialist || '');
   const specialistCell = isKara ? KARA_CELL : MICHAEL_CELL;
   const specialistFirstName = isKara ? 'Kara' : 'Michael';
 
@@ -2493,22 +2788,27 @@ async function executeSpecialistTextRequest(params) {
       } else if (/billing|payable|receivable|invoice/i.test(departmentLabel) || /billing|payable|receivable|invoice/i.test(reason)) {
         resolvedSenderTitle = 'Kara with RHIVE Construction Accounting';
       } else {
-        resolvedSenderTitle = 'Kara with RHIVE Construction';
+        resolvedSenderTitle = 'Kara with RHIVE Construction Operations';
       }
     } else {
-      resolvedSenderTitle = 'Michael with RHIVE Construction';
+      const explicitMichael = askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(reason || '') || targetEntity === 'Michael';
+      resolvedSenderTitle = explicitMichael
+        ? 'Michael with RHIVE Construction'
+        : 'Michael with RHIVE Construction Project Design';
     }
   }
 
   console.log(`[Request Specialist Text] Urgent text request received for ${targetSpecialist} (${departmentLabel}) from ${safeCallerName}${safeCompany} (${safePhone}) regarding "${safeReason}"${invoiceNumber ? ' (Invoice #' + invoiceNumber + ')' : ''}`);
 
-  // 1. Urgent SMS alert directly to specialist's personal mobile cell (Kara or Michael — includes full internal VIP context)
+  // 1. Urgent SMS alert directly to specialist's personal mobile cell from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
   const invoiceLine = invoiceNumber ? `\n📄 Invoice: #${invoiceNumber}` : '';
-  const alertMsg = `🚨 URGENT TEXT REQUEST FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 ${callerName || 'Caller'}${safeCompany} (${safePhone})${invoiceLine}\n📋 Topic: ${safeReason}\n⚡ Caller requested: Please text them back directly on this cell as soon as possible.`;
-  sendMultiChannelSms({ to: specialistCell, body: alertMsg, preferredSender: isKara ? 'kara' : 'michael' });
+  const alertMsg = `🚨 URGENT TEXT REQUEST FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 ${isGenericCaller ? 'Caller' : safeCallerName}${safeCompany} (${safePhone})${invoiceLine}\n📋 Topic: ${safeReason}\n⚡ Caller requested: Please text them back directly on this cell as soon as possible.`;
+  sendStaffAlertSms(specialistCell, alertMsg, 'executeSpecialistTextRequest').catch(e => {
+    console.warn('[Specialist Text Alert SMS Warning]', e.message);
+  });
 
   // 2. Clean, natural, human interactive SMS to caller via JustCall 10DLC (ZERO internal VIP metadata)
-  if (safePhone && !safePhone.startsWith('SIM_') && safePhone !== 'Unknown') {
+  if (safePhone && !isSimulationOrTest(safePhone) && safePhone !== 'Unknown') {
     const topicPhrase = (invoiceNumber && !cleanCustomerTopic.toLowerCase().includes(invoiceNumber.toLowerCase()))
       ? `${cleanCustomerTopic} (Invoice #${invoiceNumber})`
       : cleanCustomerTopic;
@@ -2529,7 +2829,7 @@ async function executeSpecialistTextRequest(params) {
   // 3. Priority Google Chat Card tagged for the specialist & department
   if (!params.skipChatAlert) {
     postGoogleChat(
-      `<b>📱 Immediate Text Message Requested for ${targetEntity}!</b><br>👤 Caller: <b>${safeCallerName}</b> (${safePhone})<br>🏢 Company: <b>${companyName || 'N/A'}</b><br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}🏢 Department: <b>${departmentLabel}</b><br>📋 Regarding: <b>${escapeXml(safeReason)}</b><br>⚡ <i>Caller requested ${targetEntity} message them now via text ASAP.</i>`,
+      `<b>📱 Immediate Text Message Requested for ${escapeXml(targetEntity)}!</b><br>👤 Caller: <b>${escapeXml(safeCallerName)}</b> (${escapeXml(safePhone)})<br>🏢 Company: <b>${escapeXml(companyName || 'N/A')}</b><br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}🏢 Department: <b>${escapeXml(departmentLabel)}</b><br>📋 Regarding: <b>${escapeXml(safeReason)}</b><br>⚡ <i>Caller requested ${escapeXml(targetEntity)} message them now via text ASAP.</i>`,
       `📱 Urgent Text Message Requested for ${targetEntity}`
     );
   }
@@ -2548,8 +2848,8 @@ async function executeSpecialistTextRequest(params) {
 const executeKaraTextRequest = executeSpecialistTextRequest;
 
 /**
- * Books an exciting, high-status consultation slot directly on Michael or Kara's Google Calendar via DWD.
- * For Kara: mathematically queries her primary calendar free/busy availability and inserts directly onto her calendar.
+ * Books a 15-minute consultation slot directly on Michael or Kara's Google Calendar via DWD.
+ * Mathematically queries real-time Google Calendar free/busy for BOTH Michael and Kara.
  */
 async function executeCallbackBooking(params) {
   const {
@@ -2558,90 +2858,108 @@ async function executeCallbackBooking(params) {
     customerEmail = null,
     targetSpecialist = 'Kara Robinson',
     reason = 'Phone callback inquiry',
-    project = 'Property on file',
+    project = '',
     preferredTimeSlot = null,
-    companyName = null
+    companyName = null,
+    invoiceNumber = '',
+    notes = ''
   } = params;
 
-  const isKara = targetSpecialist.toLowerCase().includes('kara');
+  const isKara = /kara|carrie|cara/i.test(targetSpecialist || '');
   const specialistCell = isKara ? KARA_CELL : MICHAEL_CELL;
   const specialistEmail = isKara ? 'kara@rhiveconstruction.com' : 'michael@rhiveconstruction.com';
+  const isGenericCaller = !callerName || /^(Direct Caller|VIP Caller|Customer|Caller|Unknown|there)$/i.test(String(callerName).trim());
+  const displayCallerName = isGenericCaller ? 'Customer' : String(callerName).trim();
+  const safeSmsName = isGenericCaller ? 'there' : displayCallerName;
+  const hasRealProject = project && !/^(none|property on file|n\/?a)$/i.test(String(project).trim());
+  const cleanProject = hasRealProject ? String(project).trim() : '';
 
   // Auto-normalize spoken email or fallback to null
   const validCustomerEmail = cleanAndNormalizeEmail(customerEmail);
 
-  // Determine verified open 15-minute slot against live Google Calendar availability
+  // Determine verified open 15-minute slot against live Google Calendar availability for BOTH Michael & Kara
+  const openSlots = await findSpecialistAvailableSlots(specialistEmail, {
+    requestedDay: preferredTimeSlot,
+    requestedTime: preferredTimeSlot
+  });
   let chosenSlot = null;
-  if (isKara) {
-    const openSlots = await findKaraAvailableSlots();
-    if (preferredTimeSlot) {
-      const match = openSlots.find(s =>
-        s.spoken.toLowerCase().includes(preferredTimeSlot.toLowerCase()) ||
-        s.timeLabel.toLowerCase().includes(preferredTimeSlot.toLowerCase()) ||
-        s.startISO.includes(preferredTimeSlot)
-      );
-      chosenSlot = match || openSlots[0];
-    } else {
-      chosenSlot = openSlots[0];
-    }
+  if (preferredTimeSlot && openSlots.length > 0) {
+    const filtered = filterSlotsByPreference(openSlots, { preferredTimeSlot });
+    chosenSlot = filtered[0] || openSlots[0];
+  } else {
+    chosenSlot = openSlots[0] || null;
   }
 
   if (!chosenSlot) {
     const businessDays = getNextBusinessDays(1);
     const targetDate = businessDays[0].date;
+    const offset = getDenverOffsetForDate(targetDate);
     chosenSlot = {
       date: targetDate,
-      spoken: 'tomorrow at 10:30 AM',
-      startISO: targetDate + 'T10:30:00-06:00',
-      endISO: targetDate + 'T10:45:00-06:00'
+      dayLabel: businessDays[0].dayName,
+      timeLabel: '10:30 AM',
+      spoken: `${businessDays[0].dayName} at 10:30 AM`,
+      startISO: `${targetDate}T10:30:00${offset}`,
+      endISO: `${targetDate}T10:45:00${offset}`
     };
   }
 
   const slotSpoken = chosenSlot.spoken;
   let excitingTitle = isKara
-    ? `🤝 RHIVE Priority Call | ${callerName}${companyName ? ' (' + companyName + ')' : ''}`
-    : generateExcitingEventTitle(reason, callerName, project, targetSpecialist, false);
+    ? `🤝 RHIVE Priority Call | ${displayCallerName}${companyName ? ' (' + companyName + ')' : ''}`
+    : generateExcitingEventTitle(reason, displayCallerName, cleanProject, targetSpecialist, false);
   if (isMichaelPersonalTest(customerPhone)) {
     excitingTitle = '[MICHAEL TEST - 1HR CLEANUP] ' + excitingTitle;
   }
 
+  // Strictly invite ONLY the assigned specialist + office@ + validCustomerEmail (no cross-specialist attendee pollution!)
   const attendees = [
-    { email: 'kara@rhiveconstruction.com', responseStatus: 'accepted' },
-    { email: 'michael@rhiveconstruction.com', responseStatus: 'accepted' },
+    { email: specialistEmail, responseStatus: 'accepted' },
     { email: 'office@rhiveconstruction.com', responseStatus: 'accepted' }
   ];
-  if (validCustomerEmail) {
-    attendees.push({ email: validCustomerEmail, displayName: `${callerName} (Customer)` });
+  if (validCustomerEmail && validCustomerEmail !== specialistEmail && validCustomerEmail !== 'office@rhiveconstruction.com') {
+    attendees.push({ email: validCustomerEmail, displayName: `${displayCallerName} (Customer)` });
   }
 
+  // Strict Customer vs Staff Privacy Separation: zero Drive URLs, $78.13, DISC, Swarm Engine, or fallback emails
   const cleanCalendarTopic = sanitizeCustomerFacingTopic(reason);
+  const calDescriptionLines = [
+    'R-HIVE CONSTRUCTION — 15-MINUTE PHONE CONSULTATION',
+    '==================================================',
+    `Caller:         ${displayCallerName}`,
+    ...(companyName ? [`Company:        ${companyName}`] : []),
+    `Phone:          ${customerPhone}`,
+    `Email:          ${validCustomerEmail || 'Not provided'}`,
+    ...(cleanProject ? [`Property:       ${cleanProject}`] : []),
+    ...(invoiceNumber ? [`Reference #:    ${invoiceNumber}`] : []),
+    `Specialist:     ${targetSpecialist}`,
+    `Topic:          ${cleanCalendarTopic}`,
+    `Scheduled Slot: ${slotSpoken}`,
+    ...(notes ? [`Notes:          ${notes}`] : []),
+    '',
+    'Questions before your call? Visit https://rhiveconstruction.com or call/text (435) 417-6637.'
+  ];
+
   const calEvent = {
     summary: excitingTitle,
-    location: project || 'Direct Phone Call',
-    description: `RHIVE EXECUTIVE CONSULTATION & OPERATIONS CALL\n` +
-                 `===============================================\n` +
-                 `Event:          ${excitingTitle}\n` +
-                 `Caller:         ${callerName}\n` +
-                 `Company:        ${companyName || 'Not Stated'}\n` +
-                 `Phone:          ${customerPhone}\n` +
-                 `Email:          ${validCustomerEmail || customerEmail || 'Not Provided (michael@rhiveconstruction.com fallback)'}\n` +
-                 `Specialist:     ${targetSpecialist} (${specialistEmail})\n` +
-                 `Topic/Scope:    ${cleanCalendarTopic}\n` +
-                 `Scheduled Slot: ${slotSpoken}\n` +
-                 `Booking Engine: Honey Telephony Fallback (Real-Time Availability Checked)\n`,
+    location: cleanProject || 'Direct Phone Call',
+    description: calDescriptionLines.join('\n'),
     start: { dateTime: chosenSlot.startISO, timeZone: 'America/Denver' },
     end: { dateTime: chosenSlot.endISO, timeZone: 'America/Denver' },
-    attendees: attendees,
+    attendees,
     transparency: 'opaque'
   };
 
   let booked = false;
-  let bookedCalendarId = specialistEmail;
+  let bookedCalendarId = 'primary';
+  let createdEventId = null;
+  let createdEventLink = null;
   const isSimulatedCall = isSimulationOrTest(customerPhone);
 
   if (isSimulatedCall) {
     console.log(`[Google Calendar DWD Simulation Guard] Priority call "${excitingTitle}" is simulated (${customerPhone}). Bypassing calendar insert.`);
     booked = true;
+    bookedCalendarId = specialistEmail;
   } else {
     const specialistCalClient = getSpecialistCalendarClient(specialistEmail);
 
@@ -2653,9 +2971,12 @@ async function executeCallbackBooking(params) {
           sendUpdates: 'all'
         });
         booked = true;
-        console.log(`[Google Calendar DWD] Priority call "${excitingTitle}" booked directly on ${specialistEmail} primary calendar: ${directRes.data.id} (${chosenSlot.spoken})`);
-        if (isMichaelPersonalTest(customerPhone)) {
-          scheduleCalendarEventPurge('primary', directRes.data.id, 3600000);
+        bookedCalendarId = 'primary';
+        createdEventId = directRes.data.id || null;
+        createdEventLink = directRes.data.htmlLink || null;
+        console.log(`[Google Calendar DWD] Priority call "${excitingTitle}" booked directly on ${specialistEmail} primary calendar: ${createdEventId} (${chosenSlot.spoken})`);
+        if (isMichaelPersonalTest(customerPhone) && createdEventId) {
+          scheduleCalendarEventPurge('primary', createdEventId, 3600000, specialistEmail);
         }
       } catch(directErr) {
         console.warn(`[Google Calendar DWD Direct Insert Note] Could not insert to ${specialistEmail} primary:`, directErr.message);
@@ -2671,29 +2992,64 @@ async function executeCallbackBooking(params) {
         });
         booked = true;
         bookedCalendarId = INSPECTION_CALENDAR_ID;
-        console.log(`[Google Calendar DWD] Priority call "${excitingTitle}" booked on INSPECTION_CALENDAR_ID: ${insertRes.data.id}`);
-        if (isMichaelPersonalTest(customerPhone)) {
-          scheduleCalendarEventPurge(INSPECTION_CALENDAR_ID, insertRes.data.id, 3600000);
+        createdEventId = insertRes.data.id || null;
+        createdEventLink = insertRes.data.htmlLink || null;
+        console.log(`[Google Calendar DWD] Priority call "${excitingTitle}" booked on INSPECTION_CALENDAR_ID: ${createdEventId}`);
+        if (isMichaelPersonalTest(customerPhone) && createdEventId) {
+          scheduleCalendarEventPurge(INSPECTION_CALENDAR_ID, createdEventId, 3600000, 'michael@rhiveconstruction.com');
         }
       } catch(insErr) {
         console.error('[Google Calendar Insert Error]', insErr.message);
       }
     }
+
+    if (booked) {
+      await notifySpecialistOfCalendarEvent({
+        action: 'booked',
+        eventType: 'callback',
+        specialistEmail,
+        specialistCell,
+        callerName: displayCallerName,
+        customerPhone,
+        companyName,
+        project: cleanProject,
+        slotSpoken,
+        eventTitle: excitingTitle,
+        notes: [cleanCalendarTopic !== 'your call' ? cleanCalendarTopic : '', invoiceNumber ? `Invoice #${invoiceNumber}` : '', notes].filter(Boolean).join(' | '),
+        eventId: createdEventId,
+        calendarId: bookedCalendarId,
+        eventHtmlLink: createdEventLink
+      });
+    }
   }
 
   // SMS to customer via JustCall (ONLY dispatched after caller explicitly scheduled a 15-min call)
-  if (customerPhone && !customerPhone.startsWith('SIM_')) {
+  if (customerPhone && !isSimulatedCall) {
     const specialistFirst = isKara ? 'Kara' : 'Michael';
+    const invitePhrase = validCustomerEmail ? ' A calendar invite is in your email.' : '';
     sendMultiChannelSms({
       to: customerPhone,
-      body: `RHIVE: Hi ${callerName}, your 15-min call with ${specialistFirst} is confirmed for ${slotSpoken}. A calendar invite is in your email. Text this thread if you need anything sooner.`,
+      body: `RHIVE: Hi ${safeSmsName}, your 15-min call with ${specialistFirst} is confirmed for ${slotSpoken}.${invitePhrase} Text this thread if you need anything sooner.`,
       preferredSender: isKara ? 'kara' : 'michael'
     }).catch(e => console.warn('[Callback Customer SMS Warning]', e.message));
   }
 
   // Note: Executive Summary SMS to Main Office Line (+14354176637) is strictly deferred
   // until the call completes with all data finalized in archiveCallToPhoneFolder.
-  return { success: true, slotSpoken, targetDate: chosenSlot.date, eventTitle: excitingTitle, startISO: chosenSlot.startISO, endISO: chosenSlot.endISO, calendarId: bookedCalendarId };
+  return {
+    success: true,
+    eventId: createdEventId,
+    calendarId: bookedCalendarId,
+    specialistEmail,
+    specialistCell,
+    hasValidEmail: Boolean(validCustomerEmail),
+    slotSpoken,
+    targetDate: chosenSlot.date,
+    eventTitle: excitingTitle,
+    startISO: chosenSlot.startISO,
+    endISO: chosenSlot.endISO,
+    eventHtmlLink: createdEventLink
+  };
 }
 
 const completedCallRecordings = new Map();
@@ -2869,10 +3225,12 @@ function buildScreenWhisperSpokenText({
   const projectPart = (propertyAddress && propertyAddress !== 'None' && propertyAddress !== 'Property on file')
     ? `, regarding project at ${formatAcronymsForTts(propertyAddress)}`
     : '';
-  const cleanReason = formatAcronymsForTts(reason);
+  const trimmedReason = String(reason || '').trim();
+  const cleanReason = formatAcronymsForTts(trimmedReason);
+  const reasonPart = (trimmedReason && !/^(your call|their call)$/i.test(trimmedReason)) ? ` for ${cleanReason}` : '';
   const vipPart = vipNote ? ` ${formatAcronymsForTts(vipNote)}` : '';
   const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
-  return `Hi ${targetFirstName}! Honey here with R hive. ${callLeadIn} ${cleanCaller}${companyPart}${invoicePart}${projectPart} for ${cleanReason}.${vipPart}${phoneClausePlain} Say connect or press 1, or say reject or press 2.`;
+  return `Hi ${targetFirstName}! Honey here with R hive. ${callLeadIn} ${cleanCaller}${companyPart}${invoicePart}${projectPart}${reasonPart}.${vipPart}${phoneClausePlain} Say connect or press 1, or say reject or press 2.`;
 }
 
 // Periodic unreferenced TTL pruning for telephony state (prevents serverless memory bloat)
@@ -3208,7 +3566,7 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       const isTradeOrAdmin = sessionData.leadType === 'Trade Partner / Administrative Transfer' ||
                              sessionData.isTransfer ||
                              sessionData.selection === '5' ||
-                             (conversationTurns && conversationTurns.some(t => /kara|carrie|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text)));
+                             (conversationTurns && conversationTurns.some(t => /kara|carrie|cara|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text)));
 
       let summaryPrompt = '';
       if (isScamRobocall) {
@@ -3371,7 +3729,9 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     });
 
     let postedChatMsgName = null;
-    if (callSid && hasDispatchedPostCallChat.has(callSid)) {
+    if (isScamRobocall || isSilentShortHangup) {
+      console.log(`[Google Chat Safety Guard] Suppressed Google Chat card for call ${callSid} (isScamRobocall=${isScamRobocall}, isSilentShortHangup=${isSilentShortHangup}, duration=${callDurationSec}s).`);
+    } else if (callSid && hasDispatchedPostCallChat.has(callSid)) {
       console.log(`[Google Chat Safety Guard] Suppressed duplicate post-call Google Chat notification for callSid: ${callSid}`);
     } else {
       if (callSid) hasDispatchedPostCallChat.add(callSid);
@@ -3383,11 +3743,18 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       postedChatMsgName = chatRes?.messageName || null;
     }
 
-    // Option A: Save message name and dossier into pendingVerifications for in-place patch
+    // Option A: Save message name and dossier into pendingVerifications + Firestore for cross-instance in-place patch
     if (cleanPhoneKey && pendingVerifications.has(cleanPhoneKey)) {
       const vEntry = pendingVerifications.get(cleanPhoneKey);
       if (postedChatMsgName) vEntry.chatMessageName = postedChatMsgName;
       vEntry.lastDossierText = fullLeadDossier;
+    }
+    if (cleanPhoneKey && postedChatMsgName && !isSimulationOrTest(callerPhone) && !isSyntheticCallSid(callSid)) {
+      safeUpsert('verification_requests', cleanPhoneKey, {
+        chatMessageName: postedChatMsgName,
+        lastDossierText: fullLeadDossier,
+        callSid
+      }).catch(() => {});
     }
 
     // SINGLE AUTHORITATIVE SMS: Suppress on quarantined scam robocalls or <12s zero-speech hangups ($0.207 cost guard!)
@@ -3410,31 +3777,33 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       recordingUrl: recordingFile ? recordingFile.webViewLink : null
     }).catch(err => console.warn('[Firestore Call Log Warning]', err.message));
 
-    // 6. Safety Net: If quote verification SMS was not triggered mid-call, schedule calendar hold
-    const isPre1972Call = Boolean(sessionData?.isPre1972 || sessionData?.slatDeckRisk || (Number(sessionData?.yearBuilt) > 0 && Number(sessionData?.yearBuilt) < 1972));
-    if (!sessionData.isQuoteVerified && (sessionData.verifiedAddress || sessionData.customerName)) {
-      const callDisconnectSummary = '📋 INBOUND CALL SUMMARY (CALL ENDED):\n' +
-        '👤 ' + (sessionData?.callerName || sessionData?.customerName || 'Customer') + ' (' + callerPhone + ')\n' +
-        '📧 ' + (sessionData.customerEmail || 'Not Provided') + '\n' +
-        '📍 ' + (sessionData.verifiedAddress || 'Not Captured') + '\n' +
-        '🏛️ Parcel: ' + (sessionData.parcelId || 'N/A') + ' | Built: ' + (sessionData.yearBuilt || 'N/A') + ' (' + (sessionData.decadeBuilt || 'N/A') + ')' + (sessionData.bldgSqft ? ' | ' + sessionData.bldgSqft + ' sqft' : '') + '\n' +
-        (isPre1972Call ? '⚠️ DECK RISK: Pre-1972 spaced slats ($78.13/sheet re-deck)\n' : '') +
-        (sessionData.materialPreference ? '🏠 Material: ' + sessionData.materialPreference + '\n' : '') +
-        (sessionData.discProfile ? '🎯 DISC: ' + sessionData.discProfile + '\n' : '') +
-        '📁 Drive Dossier: ' + (phoneFolder?.webViewLink || 'Pending');
-
+    // 6. Safety Net: If no booking/quote/note/transfer occurred and caller gave a real address, add lightweight lead reminder
+    const rawSafetyAddress = String(sessionData?.verifiedAddress || '').trim();
+    const hasSafetyRealAddress = Boolean(rawSafetyAddress && !/^(none|property on file|address on file|your property|not stated|n\/?a)$/i.test(rawSafetyAddress));
+    const alreadyHandledOutcome = Boolean(
+      isScamRobocall ||
+      sessionData?.isScamRobocall ||
+      sessionData?.hangupReason === 'solicitor_quarantine' ||
+      sessionData?.isQuoteVerified ||
+      sessionData?.inspectionBooked ||
+      sessionData?.isConsultation ||
+      sessionData?.isNoteTaken ||
+      sessionData?.isTextRequested ||
+      sessionData?.isTransfer
+    );
+    if (!alreadyHandledOutcome && hasSafetyRealAddress) {
       if (calendarClient && !isSimulationOrTest(callerPhone)) {
         try {
-          const todayDate = new Date().toISOString().split('T')[0];
+          const todayDate = getDenverDateString(new Date());
+          const offset = getDenverOffsetForDate(todayDate);
           const calEvent = {
-            summary: '📋 RHIVE Call Lead: ' + (sessionData?.callerName || 'Customer') + ' - ' + (sessionData.verifiedAddress || callerPhone),
-            location: sessionData.verifiedAddress || 'Phone Call',
-            description: fullDocument,
-            start: { dateTime: todayDate + 'T09:00:00-06:00', timeZone: 'America/Denver' },
-            end: { dateTime: todayDate + 'T09:30:00-06:00', timeZone: 'America/Denver' },
+            summary: '📋 RHIVE Call Lead: ' + (sessionData?.callerName || 'Customer') + ' - ' + rawSafetyAddress,
+            location: rawSafetyAddress || 'Phone Call',
+            description: `Inbound call follow-up for ${sessionData?.callerName || 'Customer'} (${callerPhone})\nProperty: ${rawSafetyAddress}`,
+            start: { dateTime: `${todayDate}T09:00:00${offset}`, timeZone: 'America/Denver' },
+            end: { dateTime: `${todayDate}T09:30:00${offset}`, timeZone: 'America/Denver' },
             attendees: [
               { email: 'michael@rhiveconstruction.com', responseStatus: 'accepted' },
-              { email: 'kara@rhiveconstruction.com', responseStatus: 'accepted' },
               { email: 'office@rhiveconstruction.com', responseStatus: 'accepted' }
             ],
             transparency: 'transparent'
@@ -3442,8 +3811,8 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           calendarClient.events.insert({
             calendarId: INSPECTION_CALENDAR_ID,
             requestBody: calEvent,
-            sendUpdates: 'all'
-          }).catch(e => console.warn('[Disconnect Email Dispatch Note]', e.message));
+            sendUpdates: 'none'
+          }).catch(e => console.warn('[Disconnect Calendar Note]', e.message));
         } catch(e) {}
       }
     }
@@ -3539,7 +3908,7 @@ async function resolveCountyParcelYearBuilt(lat, lng, city = '') {
       const isPre1990sCode = yearBuilt ? yearBuilt < 1995 : null;
       const isPre1972 = yearBuilt ? yearBuilt < 1972 : false;
       const slatDeckRisk = isPre1972
-        ? 'High probability of spaced 1x6/1x8 slat board decking under shake/shingles. Violates IRC R905 nailing code on tear-off ($78.13/sheet re-decking budget recommended).'
+        ? 'High probability of spaced 1x6/1x8 slat board decking under shake/shingles. Violates IRC R905 nailing code on tear-off (re-decking evaluation recommended).'
         : 'Standard continuous solid sheathing (OSB/Plywood) expected.';
 
       console.log(`[ArcGIS Parcel] County: ${countyService}, Parcel: ${parcelId}, Year Built: ${yearBuilt || 'N/A'}, SqFt: ${bldgSqft || 'N/A'}, Pre-1972 Slat Risk: ${isPre1972}`);
@@ -3867,17 +4236,15 @@ function getCityZone(cityOrAddress) {
 
 function getNextBusinessDays(count = 5) {
   const days = [];
+  const seen = new Set();
   let cur = new Date();
   while (days.length < count) {
-    cur.setDate(cur.getDate() + 1);
-    const dayOfWeek = cur.getDay(); // 0 is Sunday
+    cur = new Date(cur.getTime() + 86400000);
+    const dayOfWeek = getDenverDayOfWeek(cur); // 0 is Sunday
     if (dayOfWeek !== 0) { // Mon-Sat are active inspection business days
-      const denverStr = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'America/Denver',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      }).format(cur);
+      const denverStr = getDenverDateString(cur);
+      if (seen.has(denverStr)) continue;
+      seen.add(denverStr);
       const dayName = cur.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'America/Denver' });
       days.push({ date: denverStr, dayName, isTomorrow: days.length === 0 });
     }
@@ -3899,8 +4266,10 @@ async function fetchAvailableCalendarWindows(targetDate, callerCityOrAddress = '
   let calendarEvents = [];
   if (calendarClient) {
     try {
-      const start5Days = businessDays[0].date + 'T00:00:00-06:00';
-      const end5Days = businessDays[businessDays.length - 1].date + 'T23:59:59-06:00';
+      const startOffset = getDenverOffsetForDate(businessDays[0].date);
+      const endOffset = getDenverOffsetForDate(businessDays[businessDays.length - 1].date);
+      const start5Days = `${businessDays[0].date}T00:00:00${startOffset}`;
+      const end5Days = `${businessDays[businessDays.length - 1].date}T23:59:59${endOffset}`;
 
       const [inspRes, mRes] = await Promise.all([
         calendarClient.events.list({
@@ -3926,19 +4295,18 @@ async function fetchAvailableCalendarWindows(targetDate, callerCityOrAddress = '
     }
   }
 
-  // Group events by date string (YYYY-MM-DD)
+  // Group events by Denver date string (YYYY-MM-DD)
   const eventsByDate = {};
   for (const day of businessDays) {
     eventsByDate[day.date] = [];
   }
   for (const e of calendarEvents) {
     if (!e.start || !e.end) continue;
-    const sDate = (e.start.dateTime || e.start.date || '').split('T')[0];
+    const rawStart = e.start.dateTime || e.start.date || '';
+    const sDate = e.start.dateTime ? getDenverDateString(new Date(rawStart)) : rawStart.split('T')[0];
     if (eventsByDate[sDate]) {
-      const s = new Date(e.start.dateTime || e.start.date);
-      const end = new Date(e.end.dateTime || e.end.date);
-      const sHour = s.getHours() + s.getMinutes() / 60;
-      const eHour = end.getHours() + end.getMinutes() / 60;
+      const sHour = e.start.dateTime ? getDenverHourFloat(e.start.dateTime) : 8;
+      const eHour = e.end.dateTime ? getDenverHourFloat(e.end.dateTime) : 17;
       const fullText = (e.summary || '') + ' ' + (e.location || '') + ' ' + (e.description || '');
       const eventZoneInfo = getCityZone(fullText);
       eventsByDate[sDate].push({
@@ -4181,7 +4549,7 @@ function buildConsolidatedLeadDossier(data) {
     }
     const isPre1972 = data.isPre1972 || (data.yearBuilt && parseInt(data.yearBuilt, 10) < 1972);
     if (isPre1972) {
-      lines.push(`• Decking Substrate Risk: ⚠️ PRE-1972 SLAT BOARD RISK (Spaced 1x6/1x8 slat boards likely; $78.13/sheet re-decking recommended)`);
+      lines.push(`• Decking Substrate Risk: ⚠️ PRE-1972 SLAT BOARD RISK (Spaced 1x6/1x8 slat boards likely; IRC R905 re-decking evaluation needed)`);
     } else if (data.yearBuilt) {
       lines.push(`• Decking Substrate Risk: 🛡️ Continuous Solid Sheathing Expected (OSB/Plywood)`);
     }
@@ -4245,25 +4613,40 @@ async function executeInspectionBooking(params) {
   try {
     const targetPhone = params.customerPhone || MICHAEL_CELL;
     const propertyAddress = params.propertyAddress || 'Address on file';
-    const callerName = params.callerName || 'Homeowner';
-    const inspectionSlot = params.inspectionSlot || 'Tomorrow Afternoon (1 PM - 4 PM)';
-    const targetDate = params.targetDate || new Date(Date.now() + 86400000).toISOString().split('T')[0];
+    const rawCallerName = params.callerName || 'Homeowner';
+    const isGenericCaller = !rawCallerName || /^(Homeowner|Customer|Caller|Unknown|Unknown Caller|there)$/i.test(String(rawCallerName).trim());
+    const callerName = isGenericCaller ? 'Homeowner' : String(rawCallerName).trim();
+    const inspectionSlot = params.inspectionSlot || 'Tomorrow Morning (8 AM - 11 AM)';
+    const targetDate = params.targetDate || getDenverDateString(new Date(Date.now() + 86400000));
+    const denverOffset = getDenverOffsetForDate(targetDate);
     const accessNotes = params.accessNotes || 'Front & exterior property access granted';
     const projectScope = params.projectScope || 'Certified Roof Inspection';
 
-    // Parse base window start hour
+    // Parse opening hour token only (so "9 AM - 12 PM" resolves to 9 AM, NEVER 12 PM / 1 PM!)
     let baseHour = 13;
-    if (inspectionSlot.includes('8 AM')) baseHour = 8;
-    else if (inspectionSlot.includes('11 AM')) baseHour = 11;
-    else if (inspectionSlot.includes('1 PM') || inspectionSlot.includes('12 PM')) baseHour = 13;
-    else if (inspectionSlot.includes('3 PM') || inspectionSlot.includes('2 PM')) baseHour = 15;
+    const openTokenMatch = String(inspectionSlot || '').match(/\b(8|9|10|11|12|1|2|3|4|5)\s*(?::\d{2})?\s*(AM|PM)\b/i);
+    if (openTokenMatch) {
+      let h = parseInt(openTokenMatch[1], 10);
+      const mer = openTokenMatch[2].toUpperCase();
+      if (mer === 'PM' && h < 12) h += 12;
+      if (mer === 'AM' && h === 12) h = 0;
+      if (h >= 7 && h <= 17) baseHour = h;
+    } else if (/morning/i.test(inspectionSlot)) {
+      baseHour = 8;
+    } else if (/mid[\s-]?day/i.test(inspectionSlot)) {
+      baseHour = 11;
+    } else if (/late\s+afternoon/i.test(inspectionSlot)) {
+      baseHour = 15;
+    } else if (/afternoon/i.test(inspectionSlot)) {
+      baseHour = 13;
+    }
 
     // Check existing count in that window on targetDate to calculate staggered start
     let existingInWindow = 0;
     if (calendarClient) {
       try {
-        const startWindow = `${targetDate}T${String(baseHour).padStart(2, '0')}:00:00-06:00`;
-        const endWindow = `${targetDate}T${String(baseHour + 3).padStart(2, '0')}:00:00-06:00`;
+        const startWindow = `${targetDate}T${String(baseHour).padStart(2, '0')}:00:00${denverOffset}`;
+        const endWindow = `${targetDate}T${String(baseHour + 3).padStart(2, '0')}:00:00${denverOffset}`;
         const existRes = await calendarClient.events.list({
           calendarId: INSPECTION_CALENDAR_ID,
           timeMin: startWindow,
@@ -4279,18 +4662,19 @@ async function executeInspectionBooking(params) {
     // Stagger start: 0 -> +0 min, 1 -> +45 min, 2 -> +60 min
     const offsetMinutes = existingInWindow === 1 ? 45 : existingInWindow >= 2 ? 60 : 0;
     const startTotalMinutes = baseHour * 60 + offsetMinutes;
-    const endTotalMinutes = startTotalMinutes + 60; // 1-Hour appointment slot with 1-hour arrival window
+    const endTotalMinutes = startTotalMinutes + 60; // 1-Hour Certified Inspection within arrival window
 
     const sH = String(Math.floor(startTotalMinutes / 60)).padStart(2, '0');
     const sM = String(startTotalMinutes % 60).padStart(2, '0');
     const eH = String(Math.floor(endTotalMinutes / 60)).padStart(2, '0');
     const eM = String(endTotalMinutes % 60).padStart(2, '0');
 
-    const startISO = `${targetDate}T${sH}:${sM}:00-06:00`;
-    const endISO = `${targetDate}T${eH}:${eM}:00-06:00`;
+    const startISO = `${targetDate}T${sH}:${sM}:00${denverOffset}`;
+    const endISO = `${targetDate}T${eH}:${eM}:00${denverOffset}`;
 
     // 1. Insert Event into 'RHIVE Project Inspections' Google Calendar
     const validCustomerEmail = cleanAndNormalizeEmail(params.customerEmail);
+    const emailNotice = validCustomerEmail ? ' A calendar invite is in your email.' : '';
     let excitingInspectionTitle = generateExcitingEventTitle(projectScope, callerName, propertyAddress, 'Michael Robinson', true);
     if (isMichaelPersonalTest(targetPhone)) {
       excitingInspectionTitle = '[MICHAEL TEST - 1HR CLEANUP] ' + excitingInspectionTitle;
@@ -4300,52 +4684,57 @@ async function executeInspectionBooking(params) {
     const decadeBuilt = params.decadeBuilt || null;
     const bldgSqft = params.bldgSqft || null;
     const isPre1972 = yearBuilt && parseInt(yearBuilt, 10) < 1972;
-    const slatDeckRisk = isPre1972
-      ? '⚠️ PRE-1972 SLAT BOARD DECKING RISK: Home built in ' + yearBuilt + '. Spaced 1x6/1x8 slat boards likely under shake/shingles. Violates modern IRC R905 nailing code on tear-off ($78.13/sheet re-decking budget recommended).'
-      : 'Standard continuous solid sheathing (OSB/Plywood) expected.';
 
     const isSimulatedCall = isSimulationOrTest(targetPhone);
+    let createdEventId = null;
+    let createdEventLink = null;
+    let booked = false;
+
+    // Strict Customer vs Staff Privacy Separation: zero TWILIO_DRIVE_FOLDER_ID URL, $78.13/sheet, DISC Profile, Swarm Engine, or fallback emails
+    const customerCalDescription = [
+      'R-HIVE CONSTRUCTION — CERTIFIED ROOF INSPECTION',
+      '================================================',
+      `Customer Name:       ${callerName}`,
+      `Customer Phone:      ${targetPhone}`,
+      `Customer Email:      ${validCustomerEmail || 'Not provided'}`,
+      `Property Address:    ${propertyAddress}`,
+      `Property Type:       ${params.propertyType || 'Residential'}`,
+      ...(params.solarStatus ? [`Solar Panels:        ${params.solarStatus}${params.solarDetachParty ? ` (Detach: ${params.solarDetachParty})` : ''}`] : []),
+      ...(params.shingleLayers ? [`Existing Layers:     ${params.shingleLayers}`] : []),
+      ...(params.eaveIntake ? [`Eave Intake:         ${params.eaveIntake}`] : []),
+      ...(params.gutterAreas ? [`Gutters:             ${params.gutterAreas}`] : []),
+      ...(params.heatTraceAreas ? [`Ice Dam / Heat:      ${params.heatTraceAreas}`] : []),
+      ...(params.materialPreference ? [`Material Choice:     ${params.materialPreference}`] : []),
+      `Arrival Window:      ${inspectionSlot} (technician texts prior to arrival)`,
+      'Inspection Duration: 1-Hour Certified Inspection',
+      `Scope of Work:       ${projectScope}`,
+      `Access / Gate Code:  ${accessNotes}`,
+      `Emergency Fee:       ${params.emergencyFee ? '$150 Credited Mobilization Fee' : 'None ($0 Free Inspection)'}`,
+      '',
+      'Questions before arrival? Visit https://rhiveconstruction.com or call/text (435) 417-6637.'
+    ].join('\n');
+
+    // Invite only assigned specialist (Michael) + office@ + validCustomerEmail (when valid)
+    const attendees = [
+      { email: 'michael@rhiveconstruction.com', responseStatus: 'accepted' },
+      { email: 'office@rhiveconstruction.com', responseStatus: 'accepted' }
+    ];
+    if (validCustomerEmail && validCustomerEmail !== 'michael@rhiveconstruction.com' && validCustomerEmail !== 'office@rhiveconstruction.com') {
+      attendees.push({ email: validCustomerEmail, displayName: `${callerName} (Customer)` });
+    }
 
     if (isSimulatedCall) {
       console.log(`[Google Calendar DWD Simulation Guard] Simulated call detected (${targetPhone}). Bypassing Google Calendar insert & email dispatches.`);
+      booked = true;
     } else if (calendarClient) {
       try {
         const calEvent = {
           summary: excitingInspectionTitle,
           location: propertyAddress,
-          description: 'RHIVE TOTAL PROTECTION INSPECTION & CONSULTATION\n' +
-                       '========================================\n' +
-                       'Event:             ' + excitingInspectionTitle + '\n' +
-                       'Customer Name:     ' + callerName + '\n' +
-                       'Customer Phone:    ' + targetPhone + '\n' +
-                       'Customer Email:    ' + (validCustomerEmail || params.customerEmail || 'Not Provided (michael@rhiveconstruction.com fallback)') + '\n' +
-                       'Property Address:  ' + propertyAddress + '\n' +
-                       'Property Type:     ' + (params.propertyType || 'Residential') + '\n' +
-                       'County Parcel ID:  ' + (parcelId || 'Not matched') + '\n' +
-                       'Year Built:        ' + (yearBuilt || 'Unknown') + ' (' + (decadeBuilt || 'N/A') + ')' + (bldgSqft ? ' | ' + bldgSqft + ' sqft' : '') + '\n' +
-                       'Decking Substrate: ' + slatDeckRisk + '\n' +
-                       (params.solarStatus ? 'Solar Panels:      ' + params.solarStatus + (params.solarDetachParty ? ' (Detach: ' + params.solarDetachParty + ')' : '') + '\n' : '') +
-                       (params.shingleLayers ? 'Existing Layers:   ' + params.shingleLayers + '\n' : '') +
-                       (params.eaveIntake ? 'Eave Intake:       ' + params.eaveIntake + '\n' : '') +
-                       (params.gutterAreas ? 'Gutters:           ' + params.gutterAreas + '\n' : '') +
-                       (params.heatTraceAreas ? 'Ice Dam / Heat:    ' + params.heatTraceAreas + '\n' : '') +
-                       (params.materialPreference ? 'Material Choice:   ' + params.materialPreference + '\n' : '') +
-                       (params.discProfile ? 'DISC Profile:      ' + params.discProfile + '\n' : '') +
-                       'Arrival Window:    ' + inspectionSlot + ' (1-Hour Arrival Window before/after; technician texts prior to arrival)\n' +
-                       'Inspection Duration: 2-Hour Certified Aerial & Drone Diagnostic\n' +
-                       'Scope of Work:     ' + projectScope + '\n' +
-                       'Access / Gate Code:' + accessNotes + '\n' +
-                       'Emergency Fee:     ' + (params.emergencyFee ? '$150 Credited Tarp Fee' : 'None ($0 Free Inspection)') + '\n' +
-                       'Call Docs Vault:   https://drive.google.com/drive/folders/' + TWILIO_DRIVE_FOLDER_ID + '\n' +
-                       'Swarm Engine:      RHIVE Gemini 3.8 Live Speech-to-Speech\n',
+          description: customerCalDescription,
           start: { dateTime: startISO, timeZone: 'America/Denver' },
           end: { dateTime: endISO, timeZone: 'America/Denver' },
-          attendees: [
-            { email: 'michael@rhiveconstruction.com', responseStatus: 'accepted' },
-            { email: 'kara@rhiveconstruction.com', responseStatus: 'accepted' },
-            { email: 'office@rhiveconstruction.com', responseStatus: 'accepted' },
-            { email: validCustomerEmail || 'office@rhiveconstruction.com', displayName: callerName + ' (Customer)' }
-          ],
+          attendees,
           transparency: 'opaque'
         };
 
@@ -4354,19 +4743,46 @@ async function executeInspectionBooking(params) {
           requestBody: calEvent,
           sendUpdates: 'all'
         });
-        console.log('[Google Calendar DWD] Inserted 2-hr inspection event into RHIVE Project Inspections:', insertRes.data.id);
+        booked = true;
+        createdEventId = insertRes.data.id || null;
+        createdEventLink = insertRes.data.htmlLink || null;
+        console.log('[Google Calendar DWD] Inserted 1-hr inspection event into RHIVE Project Inspections:', createdEventId);
 
-        if (isMichaelPersonalTest(targetPhone)) {
-          console.log(`[Founder Ephemeral Test Mode] Scheduling auto-purge for inspection event ${insertRes.data.id} in 60 minutes.`);
-          scheduleCalendarEventPurge(INSPECTION_CALENDAR_ID, insertRes.data.id, 3600000);
+        if (isMichaelPersonalTest(targetPhone) && createdEventId) {
+          console.log(`[Founder Ephemeral Test Mode] Scheduling auto-purge for inspection event ${createdEventId} in 60 minutes.`);
+          scheduleCalendarEventPurge(INSPECTION_CALENDAR_ID, createdEventId, 3600000, 'michael@rhiveconstruction.com');
         }
       } catch(insErr) {
         console.warn('[Google Calendar Insert Error]', insErr.message);
       }
+
+      if (booked) {
+        const staffNotes = [
+          projectScope,
+          isPre1972 ? `Pre-1972 Slat Risk (Built ${yearBuilt})` : null,
+          params.discProfile ? `DISC: ${params.discProfile}` : null,
+          parcelId ? `Parcel: ${parcelId}` : null
+        ].filter(Boolean).join(' | ');
+        await notifySpecialistOfCalendarEvent({
+          action: 'booked',
+          eventType: 'inspection',
+          specialistEmail: 'michael@rhiveconstruction.com',
+          specialistCell: MICHAEL_CELL,
+          callerName,
+          customerPhone: targetPhone,
+          project: propertyAddress,
+          slotSpoken: `${targetDate} ${inspectionSlot}`,
+          eventTitle: excitingInspectionTitle,
+          notes: staffNotes,
+          eventId: createdEventId,
+          calendarId: INSPECTION_CALENDAR_ID,
+          eventHtmlLink: createdEventLink
+        });
+      }
     }
 
-    // 2. Build Single Consolidated Lead Summary (Option B)
-    const consolidatedMichael = buildConsolidatedLeadDossier({
+    // 2. Build Single Consolidated Lead Summary (Option B) for post-call internal archive
+    buildConsolidatedLeadDossier({
       ...params,
       callerName,
       customerPhone: targetPhone,
@@ -4380,29 +4796,38 @@ async function executeInspectionBooking(params) {
       isInspection: true
     });
 
-    // Note: Executive Summary SMS to Main Office Line (+14354176637) is strictly deferred
-    // until the call completes with all data finalized in archiveCallToPhoneFolder.
-
+    // 3. Prepare 1 deferred post-call customer confirmation SMS (zero duplicates!)
+    let pendingCustomerSms = null;
     if (targetPhone && !isSimulatedCall) {
-      const firstName = params.firstName || (callerName && callerName !== 'Homeowner' && callerName !== 'there' && callerName !== 'Unknown Caller' ? callerName.split(' ')[0] : '');
-      const cleanCustomerName = firstName ? ' ' + firstName : '';
-      const smsCustomer = 'RHIVE: Hi' + cleanCustomerName + ', your roof inspection at ' + propertyAddress + ' is confirmed for ' + inspectionSlot + '.' + emailNotice + ' Our technician will text prior to arrival. Questions? Text or call 801-449-1451.';
-      sendMultiChannelSms({
+      const firstName = params.firstName || (!isGenericCaller ? callerName.split(' ')[0] : '');
+      const cleanCustomerName = firstName ? ' ' + firstName : ' there';
+      const smsCustomer = 'RHIVE: Hi' + cleanCustomerName + ', your roof inspection at ' + propertyAddress + ' is confirmed for ' + inspectionSlot + '.' + emailNotice + ' Our technician will text prior to arrival. Questions? Text or call 435-417-6637.';
+      pendingCustomerSms = {
         to: targetPhone,
         body: smsCustomer,
-        preferredSender: 'michael'
-      }).catch(e => console.warn('[Inspection Customer SMS Warning]', e.message));
+        preferredSender: 'michael',
+        delayMs: POST_CALL_SMS_DELAY_MS
+      };
+      if (!params.deferCustomerSms) {
+        schedulePostCallCustomerSms(pendingCustomerSms);
+      }
     }
-
-    // Note: Inspection booking details are cached on the session and dispatched in the single authoritative post-call dossier
 
     return {
       success: true,
+      eventId: createdEventId,
+      calendarId: INSPECTION_CALENDAR_ID,
+      specialistEmail: 'michael@rhiveconstruction.com',
+      specialistCell: MICHAEL_CELL,
+      eventTitle: excitingInspectionTitle,
+      eventHtmlLink: createdEventLink,
       inspectionSlot,
+      targetDate,
       startISO,
       endISO,
-      duration: '3 Hours',
-      message: 'Inspection booked for a 3-hour window in RHIVE Project Inspections calendar.'
+      duration: '1 Hour',
+      pendingCustomerSms,
+      message: 'Inspection booked for a 1-hour certified appointment within your arrival window in RHIVE Project Inspections calendar.'
     };
   } catch(e) {
     console.error('[Execute Booking Error]', e.message);
@@ -4415,34 +4840,22 @@ async function executeInspectionBooking(params) {
 // ============================================================================
 const DYNAMIC_GREETINGS = {
   direct_switchboard: [
-    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?",
-    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?"
+    "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"
   ],
   '1': [
-    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?",
-    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?"
+    "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"
   ],
   '2': [
-    "R-hive Construction Roofing Specialists! This is Honey on rapid emergency dispatch! Where is your active leak located so we can get tarping scheduled right away?",
-    "R-hive Construction Roofing Specialists rapid dispatch, this is Honey! Where is the active leak located so we can get a crew scheduled immediately?"
+    "Hi! This is Honey on a recorded line, R-hive's emergency dispatch—where is the active leak located?"
   ],
   '3': [
-    "R-hive Construction Roofing Specialists Commercial and Multi-Property Division! This is Honey. How can I assist with your commercial or multi-property project today?"
+    "Hi! This is Honey on a recorded line with R-hive Commercial—how can I assist with your property today?"
   ],
   '4': [
-    "R-hive Construction Roofing Specialists Insurance and Storm Restoration! This is Honey. How can I assist with your insurance claim today?"
+    "Hi! This is Honey on a recorded line with R-hive Storm Restoration—how can I assist with your claim today?"
   ],
   '5': [
-    "R-hive Construction Operations and Billing! This is Honey. How can I assist with your invoice or direct your call today?"
-  ],
-  transfer_fallback_kara: [
-    "Thanks for holding! It looks like Kara is currently tied up. Would you like me to schedule a 15-minute call? Leave me a message I can send to Kara? Or would you like me to have Kara message you now through text and get back to you as soon as possible?"
-  ],
-  transfer_fallback_michael: [
-    "Thanks for holding! It looks like Michael is currently on a project site. Would you like me to schedule a 15-minute call? Leave me a message I can send to Michael? Or would you like me to have Michael message you now through text and get back to you as soon as possible?"
-  ],
-  transfer_fallback_project_team: [
-    "Thanks for holding! Our project design team is currently assisting other property owners. Would you like me to schedule a 15-minute call? Leave me a message I can send to the team? Or would you like me to have a specialist message you now through text?"
+    "Hi! This is Honey on a recorded line with R-hive Operations—how may I direct your call today?"
   ]
 };
 
@@ -4490,7 +4903,8 @@ const AGENT_PROFILES = {
                 propertyAddress: { type: 'STRING', description: 'Verified property address.' },
                 propertyName: { type: 'STRING', description: 'Shorthand property name (e.g. the 9917 South property).' },
                 addressConfirmed: { type: 'BOOLEAN', description: 'Whether address was verbally confirmed by caller.' },
-                inspectionSlot: { type: 'STRING', description: 'Selected arrival window (e.g. Morning 9 AM - 12 PM).' },
+                inspectionSlot: { type: 'STRING', description: 'Selected arrival window (e.g. Morning (8 AM - 11 AM)).' },
+                targetDate: { type: 'STRING', description: 'Optional target inspection date in YYYY-MM-DD format.' },
                 customerPhone: { type: 'STRING', description: 'Direct cell phone number for confirmation SMS.' },
                 customerEmail: { type: 'STRING', description: 'Caller email address for the Google Calendar invite and inspection confirmation.' },
                 propertyType: { type: 'STRING', description: 'Property classification (Residential or Commercial).' },
@@ -4675,7 +5089,7 @@ const AGENT_PROFILES = {
                 },
                 departmentName: {
                   type: 'STRING',
-                  description: 'The specific department name: "our ordering department" for supplier orders/materials, "our accounting department" for billing/invoices/AP/AR, "our operations team" for administrative/operations, or "our project estimation team" for quotes/inspections.'
+                  description: 'The specific department name: "our ordering department" for supplier orders/materials, "our accounting department" for billing/invoices/AP/AR, "our operations team" for administrative/operations, or "our project design team" for quotes/inspections.'
                 },
                 bypassScreening: {
                   type: 'BOOLEAN',
@@ -4693,7 +5107,8 @@ const AGENT_PROFILES = {
               type: 'OBJECT',
               properties: {
                 targetSpecialist: { type: 'STRING', enum: ['kara', 'michael'], description: 'Specialist whose calendar to inspect: "kara" for Kara Robinson or "michael" for Michael Robinson.' },
-                preferredDay: { type: 'STRING', description: 'Optional preferred day or date (e.g. "tomorrow", "Thursday").' }
+                preferredDay: { type: 'STRING', description: 'Optional preferred day or date (e.g. "tomorrow", "Friday").' },
+                preferredTime: { type: 'STRING', description: 'Optional preferred time of day (e.g. "2pm", "10:30 AM").' }
               },
               required: ['targetSpecialist']
             }
@@ -4706,26 +5121,42 @@ const AGENT_PROFILES = {
               properties: {
                 callerName: { type: 'STRING', description: 'Name of the caller.' },
                 customerPhone: { type: 'STRING', description: 'Cell phone number for the callback.' },
-                customerEmail: { type: 'STRING', description: 'Caller email address for the Google Calendar invite and consultation confirmation.' },
+                customerEmail: { type: 'STRING', description: 'Optional caller email address for the Google Calendar invite and consultation confirmation.' },
                 targetSpecialist: { type: 'STRING', enum: ['michael', 'kara'], description: 'Specialist to schedule callback with.' },
                 reason: { type: 'STRING', description: 'Reason for the callback inquiry.' },
                 project: { type: 'STRING', description: 'Property address or project name.' },
-                preferredTimeSlot: { type: 'STRING', description: 'Specific confirmed time slot (e.g. "tomorrow at 9:30 AM", "tomorrow at 10:30 AM", "tomorrow at 1:30 PM").' },
-                companyName: { type: 'STRING', description: 'Company or business name of the caller.' }
+                preferredTimeSlot: { type: 'STRING', description: 'Specific confirmed time slot (e.g. "Friday at 2:00 PM", "tomorrow at 10:30 AM").' },
+                companyName: { type: 'STRING', description: 'Company or business name of the caller.' },
+                invoiceNumber: { type: 'STRING', description: 'Specific invoice, PO, or reference number if applicable.' }
               },
               required: ['callerName']
             }
           },
           {
+            name: 'update_callback_details',
+            description: 'Appends additional caller details or questions to the just-booked Google Calendar callback or inspection event (via calendar.events.patch) and immediately re-notifies the assigned specialist.',
+            parameters: {
+              type: 'OBJECT',
+              properties: {
+                details: { type: 'STRING', description: 'Additional details, notes, or questions the caller wants added to the calendar event.' },
+                customerEmail: { type: 'STRING', description: 'Optional newly provided or corrected customer email address.' }
+              },
+              required: ['details']
+            }
+          },
+          {
             name: 'request_kara_text',
-            description: 'Option 3: Dispatches an urgent priority text request to Kara Robinson asking her to text the caller back directly as soon as possible, sends a confirmation SMS to the caller, and alerts the team on Google Chat.',
+            description: 'Dispatches an urgent priority text request to the assigned specialist (Kara or Michael) asking them to text the caller back right away, sends a confirmation SMS to the caller, and alerts the team on Google Chat.',
             parameters: {
               type: 'OBJECT',
               properties: {
                 callerName: { type: 'STRING', description: 'Full name of the caller.' },
                 customerPhone: { type: 'STRING', description: 'Caller cell phone number to receive the text.' },
                 companyName: { type: 'STRING', description: 'Company or business name if applicable.' },
-                reason: { type: 'STRING', description: 'Specific invoice, project, or topic the caller needs addressed.' }
+                reason: { type: 'STRING', description: 'Specific invoice, project, or topic the caller needs addressed.' },
+                targetSpecialist: { type: 'STRING', enum: ['kara', 'michael'], description: 'Assigned specialist: "kara" or "michael".' },
+                targetEntity: { type: 'STRING', description: 'Department label or requested person name to display.' },
+                invoiceNumber: { type: 'STRING', description: 'Specific invoice, PO, or reference number if applicable.' }
               },
               required: ['callerName']
             }
@@ -4748,13 +5179,13 @@ const AGENT_PROFILES = {
           {
             name: 'switch_specialist_subagent',
             behavior: 'NON_BLOCKING',
-            description: 'Google ADK modular sub-agent state handoff: silently shifts active specialist context mid-call ("residential_storm_estimator", "emergency_leak_dispatch", or "commercial_ap_ar") with zero audio drop.',
+            description: 'Google ADK modular sub-agent state handoff: silently shifts active specialist context mid-call ("residential_storm_estimator", "emergency_leak_dispatch", "commercial_ap_ar", or "municipal_code_and_signs") with zero audio drop.',
             parameters: {
               type: 'OBJECT',
               properties: {
                 subagentId: {
                   type: 'STRING',
-                  enum: ['intake_greeter', 'residential_storm_estimator', 'emergency_leak_dispatch', 'commercial_ap_ar'],
+                  enum: ['intake_greeter', 'residential_storm_estimator', 'emergency_leak_dispatch', 'commercial_ap_ar', 'municipal_code_and_signs'],
                   description: 'Target specialist sub-agent persona to activate.'
                 },
                 handoffSummary: {
@@ -5341,9 +5772,9 @@ class CallSession {
       // Trigger Honey opening greeting immediately with high excitement, fast cadence, and vocal smile
       let triggerPrompt = '';
       if (this.isOutboundHoney) {
-        triggerPrompt = `The homeowner has just answered your outbound follow-up call from R-hive Construction roofing specialists.\n` +
+        triggerPrompt = `The homeowner has just answered your outbound follow-up call from R-hive Construction.\n` +
           `Deliver your opening greeting immediately with high energy, bubbly warmth, fast conversational tempo (~115%), and an unmistakable vocal smile:\n` +
-          `"Hi! This is Honey calling with R-hive Construction roofing specialists. I'm following up regarding your roofing project—am I speaking with the homeowner?"\n` +
+          `"Hi! This is Honey with R-hive Construction following up on your roof quote—am I speaking with the homeowner?"\n` +
           `ACOUSTIC & PROSODY RULES:\n` +
           `- STRICT MAXIMUM 20 WORDS.\n` +
           `- ZERO MONOLOGUES. Keep it punchy, warm, and natural.\n` +
@@ -5354,8 +5785,9 @@ class CallSession {
       } else if (this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael') {
         const isKara = this.selection === 'transfer_fallback_kara';
         const isAfterHoursCall = !isWithinBusinessHours();
-        const knownName = this.sessionData.callerName || this.sessionData.customerName || '';
-        const hasKnownName = knownName && knownName !== 'Customer' && knownName !== 'Caller' && knownName !== 'Unknown' && knownName !== 'Direct Caller';
+        const rawKnownName = (this.sessionData.callerName || this.sessionData.customerName || '').trim();
+        const hasKnownName = Boolean(rawKnownName && !/^(Customer|Caller|Unknown|Direct Caller|there)$/i.test(rawKnownName));
+        const knownName = hasKnownName ? rawKnownName : 'there';
         const knownProperty = (this.sessionData.verifiedAddress && !/^(none|property on file|n\/?a)$/i.test(this.sessionData.verifiedAddress))
           ? this.sessionData.verifiedAddress
           : '';
@@ -5363,49 +5795,58 @@ class CallSession {
 
         // Resolve targetEntity: NEVER say Kara or Michael unless caller explicitly requested them by name!
         const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(this.sessionData.transferReason || '');
-        const explicitMichael = this.sessionData.askedForPerson === 'michael' || /(^|\b)michael\b/i.test(this.sessionData.transferReason || '');
+        const explicitMichael = this.sessionData.askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(this.sessionData.transferReason || '');
 
         const deptLabel = this.sessionData.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
         let targetEntity = this.sessionData.targetEntity || deptLabel;
         if (!targetEntity) {
           targetEntity = explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : deptLabel);
-        } else if (!explicitKara && !explicitMichael && (targetEntity === 'Kara' || targetEntity === 'Kara Robinson')) {
+        } else if (!explicitKara && !explicitMichael && /^(Kara|Kara Robinson|Michael|Michael Robinson)$/i.test(targetEntity)) {
           targetEntity = deptLabel;
         }
 
-        const availabilityIntro = isAfterHoursCall
-          ? `We're currently after hours, and ${targetEntity} isn't able to get to their phone right now.`
-          : `It looks like ${targetEntity} is assisting another customer right now.`;
-        const projectReminder = knownProperty
-          ? `I have your note about ${knownProperty} right here, and `
-          : '';
-        const greetingLine = hasKnownName
-          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! ${availabilityIntro} ${projectReminder}I'm sending a quick note so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I schedule a 15-minute call, message you as soon as they're available, or have them text you right now?`
-          : `Hey there, it's Honey back with you—thanks for holding! ${availabilityIntro} ${projectReminder}I'm sending a quick note so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I schedule a 15-minute call, message you as soon as they're available, or have them text you right now?`;
+        const pronounObj = targetEntity === 'Kara' ? 'her' : (targetEntity === 'Michael' ? 'him' : 'them');
+        const pronounSubjFree = targetEntity === 'Kara' ? "she's free" : (targetEntity === 'Michael' ? "he's free" : "they're free");
+        const pronounSubjBack = targetEntity === 'Kara' ? "she's back in" : (targetEntity === 'Michael' ? "he's back in" : "they're back in");
+        const entityDisplayCap = targetEntity.charAt(0).toUpperCase() + targetEntity.slice(1);
+        const availabilityIntro = `${entityDisplayCap} is assisting another customer right now.`;
+        const greetingLine = isAfterHoursCall
+          ? `Hey ${knownName}, it's Honey back with you. Our office is closed right now and ${targetEntity} couldn't answer, so I can have ${pronounObj} text you, follow up when ${pronounSubjBack}, or book a 15-minute call—which works best?`
+          : `Hey ${knownName}, it's Honey back with you. ${availabilityIntro} I can have ${pronounObj} text you now, follow up when ${pronounSubjFree}, or book a 15-minute call—which works best?`;
 
-        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, genuinely bubbly Utah warmth, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x—brisk and upbeat with zero slow dragging pauses). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
-          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver the availability notice acknowledging who they are and what they called about, and ask how they'd like to proceed:\n` +
+        const specParam = isKara ? 'kara' : 'michael';
+        const safeCallerArg = hasKnownName ? rawKnownName : 'Customer';
+
+        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, warm Utah executive-professional energy, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
+          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver Step 1 as ONE crisp choice-first question (<=30 words) and WAIT for the caller's choice before asking for extra details!\n` +
           (hasKnownName || knownProperty
-            ? `CALLER IDENTITY & PROJECT PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${knownName || 'Caller'}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Property/Project: "${knownProperty || 'N/A'}", Topic: "${knownTopic}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, PROPERTY, PROJECT, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name${knownProperty ? ` and show you remember ${knownProperty}` : ''}.\n`
+            ? `CALLER IDENTITY & PROJECT PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${rawKnownName || 'Caller'}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Property/Project: "${knownProperty || 'N/A'}", Topic: "${knownTopic}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ask for their name, phone number, property, project, invoice number, or company again!\n`
             : '') +
-          'Deliver your exact return line warmly, naturally, and smoothly as the same agent picking right back up:\n' +
-          '"' + greetingLine + '"\n' +
-          'Then listen naturally to the caller and execute cleanly:\n' +
-          '1. OPTION 1 - SCHEDULE A 15-MINUTE CALL:\n' +
-          '   - Execute "check_specialist_availability" with targetSpecialist="' + (isKara ? 'kara' : 'michael') + '" to inspect real-time Google Calendar availability.\n' +
-          '   - Present open 15-minute openings and ask: "And what is the best email address to send your calendar invitation?"\n' +
-          '   - Execute "schedule_callback" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", customerEmail, preferredTimeSlot, targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '".\n' +
-          '2. OPTION 2 - PROACTIVE FILE / MESSAGE OR "MESSAGE ME AS SOON AS AVAILABLE" (POST-CALL DELAYED SMS):\n' +
-          '   - If they give a specific file/property/question to check into OR say yes to "message you as soon as they\'re available": call "take_message" immediately with those details (follow-up text from ' + deptLabel + ' sends ~45 seconds AFTER this call ends so it won\'t buzz while we\'re talking).\n' +
-          '   - Confirm warmly: "Got it, ' + (knownName || 'thanks') + '! I\'ve sent that to ' + deptLabel + ' so they can review it right away, and they\'ll message you right after we wrap up!"\n' +
-          '3. OPTION 3 - IMMEDIATE TEXT FROM ' + deptLabel.toUpperCase() + ' RIGHT NOW (0s DELAY):\n' +
-          '   - ONLY if caller asks for an IMMEDIATE text right now so they can continue over text immediately (e.g. "text me right now", "send an immediate text"): call "request_kara_text" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", targetEntity="' + targetEntity + '".\n' +
-          '   - Confirm warmly: "I\'ve alerted ' + targetEntity + ' and started a direct text thread to your cell phone right now so you can reply anytime. Thank you for calling R-hive Construction, have a wonderful day!"\n' +
-          '   - Call "hangup_call".\n' +
+          'STEP 1 — RETURN FROM HOLD (Speak this exact line warmly and wait):\n' +
+          `"${greetingLine}"\n` +
+          'STEP 2 — CONFIRM CHOSEN OPTION FIRST, THEN ASK FOR EXTRA DETAILS:\n' +
+          '- OPTION A (Text you now):\n' +
+          '  1. Confirm their choice FIRST (e.g., "I\'ll get that text sent right over for you.") and ask: "Are there any other details you\'d like me to add to the message?"\n' +
+          `  2. After they reply, call "request_kara_text" with callerName="${safeCallerArg}", customerPhone="${this.callerPhone}", companyName="${this.sessionData.companyName || ''}", invoiceNumber="${this.sessionData.invoiceNumber || ''}", reason="${knownTopic}", targetSpecialist="${specParam}", targetEntity="${targetEntity}".\n` +
+          `  3. Confirm the text has been started from ${targetEntity}, then proceed to Step 3.\n` +
+          '- OPTION B (Follow up when free / back in, or leave a message):\n' +
+          '  1. Confirm their choice FIRST (e.g., "I\'ll make sure they follow up with you right away.") and ask: "Are there any other details you\'d like me to add to the message?"\n' +
+          `  2. After they reply, call "take_message" with callerName="${safeCallerArg}", targetSpecialist="${specParam}", customerPhone="${this.callerPhone}", propertyAddress="${knownProperty}", messageText=<caller's message & context>.\n` +
+          '  3. Confirm the message was sent (note: follow-up text sends ~45 seconds after wrap-up), then proceed to Step 3.\n' +
+          '- OPTION C (Book a 15-minute call):\n' +
+          `  1. Immediately call "check_specialist_availability" with targetSpecialist="${specParam}" (and preferredDay/preferredTime if caller stated one).\n` +
+          '  2. Present 2-3 live open slots and ask which slot works best (plus optional email address for a calendar invite).\n' +
+          `  3. Once they pick a slot, call "schedule_callback" with callerName="${safeCallerArg}", customerPhone="${this.callerPhone}", customerEmail, preferredTimeSlot, targetSpecialist="${specParam}", reason="${knownTopic}", project="${knownProperty}", companyName="${this.sessionData.companyName || ''}", invoiceNumber="${this.sessionData.invoiceNumber || ''}".\n` +
+          '  4. Confirm FIRST: "I\'ve put that on their calendar and have you scheduled for [Slot]." THEN ask: "Are there any further details you\'d like me to add to the event?"\n' +
+          '  5. If they add any details, call "update_callback_details" with those details, then confirm the event is updated and that they will get a call at [Slot].\n' +
+          '  6. Proceed to Step 3.\n' +
+          'STEP 3 — CLEAN CLOSE:\n' +
+          '- Ask: "Is there anything else I can assist you with today?"\n' +
+          '- Once they say no / goodbye, say: "Thank you for calling R-hive Construction—have a great day!" and call "hangup_call".\n' +
           'STRICT RULES:\n' +
-          '- DYNAMIC ENTITY RULE: Never say "Kara" or "Michael" unless the caller explicitly requested that specific person by name! Otherwise refer strictly to "' + deptLabel + '".\n' +
-          '- NEVER re-ask for the caller\'s name, phone number, property/project, company, or invoice number if already known.\n' +
-          '- Always sound light, feminine, warm, and genuinely bubbly; zero laughter/chuckles; zero banned words ("help", "happy to", "VIP").';
+          `- DYNAMIC ENTITY RULE: Never say "Kara" or "Michael" unless the caller explicitly requested that specific person by name! Otherwise refer strictly to "${deptLabel}".\n` +
+          '- NEVER stack extra-details questions into Step 1.\n' +
+          '- Zero laughter/chuckles; zero banned words ("help", "happy to", "VIP", "concierge").';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
           'Deliver your opening greeting immediately with a light, feminine, genuinely bubbly smiling voice, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x—brisk, energetic, and effortless with zero slow dragging pauses):\n' +
@@ -5647,11 +6088,12 @@ class CallSession {
           toolCalls.map(async (fc) => {
             const result = await this.executeTool(fc.name, fc.args);
             const isSoloProfileUpdate = toolCalls.length === 1 && fc.name === 'update_caller_profile';
-            const scheduling = isSoloProfileUpdate ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
+            const isSoloSubagentSwitch = toolCalls.length === 1 && fc.name === 'switch_specialist_subagent';
+            const scheduling = (isSoloProfileUpdate || isSoloSubagentSwitch) ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
             return {
               id: fc.id,
               name: fc.name,
-              response: { output: result },
+              response: { output: applyG2pToToolOutput(result) },
               ...(scheduling ? { scheduling } : {})
             };
           })
@@ -5715,8 +6157,8 @@ class CallSession {
 
             // Dynamic Stage Evaluation
             const allTranscriptText = honeyRecord.transcripts.map(t => t.text).join(' ').toLowerCase();
-            if (/(schedule|tomorrow|appointment|book|morning|afternoon|10 am|1 pm|calendar|lock in)/i.test(allTranscriptText)) {
-              honeyRecord.stage = 'Stage 5/5: Free Inspection Booking Lock';
+            if (/(quote|aerial|email|schedule|tomorrow|appointment|book|morning|afternoon|10 am|1 pm|calendar|lock in)/i.test(allTranscriptText)) {
+              honeyRecord.stage = 'Stage 5/5: Aerial Quote & Inspection Lock';
             } else if (/(surenail|owens corning|warranty|duration|130 mph|50-year|non-prorated)/i.test(allTranscriptText)) {
               honeyRecord.stage = 'Stage 4/5: Owens Corning SureNail Value Pitch';
             } else if (/(years old|leak|leaking|hail|wind|crease|damage|curling|missing|age|asphalt|shingle)/i.test(allTranscriptText)) {
@@ -5757,7 +6199,7 @@ class CallSession {
         }
 
         // Automatic Model Goodbye Detection: If Honey delivers farewell/goodbye speech, arm graceful hangup
-        if (/(?:goodbye|have a (?:great|wonderful|good) day|have a good one|buh[- ]bye|take care)\b/i.test(text)) {
+        if (/(?:goodbye|have a (?:great|wonderful|good) day|have a good one|buh[- ]bye|take care(?![\s-]+of\b)(?=[\s,!.]*$))\b/i.test(text)) {
           if (!this.pendingHangup) {
             console.log(`[CallSession ${this.callSid}] 🎯 Audible goodbye detected in Honey speech: "${text.trim()}". Arming graceful hangup.`);
             this.armGracefulHangup('spoken_goodbye_detected');
@@ -5902,11 +6344,11 @@ class CallSession {
         this.sessionData.isPre1990sCode = prop.isPre1990sCode;
         this.sessionData.isPre1972 = prop.isPre1972;
         this.sessionData.slatDeckRisk = prop.slatDeckRisk;
-        this.sessionData.addressConfirmed = true;
         console.log('[Address Tool Success] Verified address: ' + prop.formattedAddress + ' -> Property Name: ' + prop.propertyName + ' (Year Built: ' + (prop.yearBuilt || 'N/A') + ', Pre-1972 Slat Risk: ' + prop.isPre1972 + ', Impending Storm: ' + prop.hasImpendingStorm + ')');
+        const digitSpelledAddress = prop.formattedAddress.replace(/\b\d+\b/g, m => m.split('').join(', '));
         const propTypeInstruction = prop.isCommercial 
-          ? `ENRICHMENT NOTICE: Satellite & property mapping identifies this as ${prop.propertyTypeLabel}. Verify naturally: "I have ${prop.formattedAddress}... and looking at our property map, it shows as ${prop.propertyTypeLabel}—does that match your property?" Upon caller confirmation, DO NOT ask if this is residential or commercial; automatically route directly to our Commercial Property Inspection flow!`
-          : `Read back the formatted address "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (e.g. "I have ${prop.formattedAddress.replace(/\b\d+\b/g, m => m.split('').join(', '))}-does that match your property?"). Deliver this address readback approximately 15% slower with calm clarity. As soon as confirmed, return immediately to your normal fast, lively 1.1x conversational speed!`;
+          ? `ENRICHMENT NOTICE: Satellite & property mapping identifies this as ${prop.propertyTypeLabel}. Read back using individual digits (~15% slower): "I have ${digitSpelledAddress}—looking at our property map, it shows as ${prop.propertyTypeLabel}, does that match your property?" Upon caller confirmation, DO NOT ask if this is residential or commercial; automatically route directly to our Commercial Property Inspection flow!`
+          : `Read back the formatted address "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (e.g. "I have ${digitSpelledAddress}-does that match your property?"). Deliver this address readback approximately 15% slower with calm clarity. As soon as confirmed, return immediately to your normal fast, lively 1.1x conversational speed!`;
 
         return {
           verified: prop.verified,
@@ -5962,7 +6404,10 @@ class CallSession {
         const effectiveCallerName = this.sessionData.callerName || this.sessionData.customerName || (passedName && passedName !== 'Unknown Caller' ? passedName : 'Homeowner');
         const propertyAddress = args?.propertyAddress || this.sessionData.verifiedAddress || 'Address on file';
         const propertyName = args?.propertyName || this.sessionData.propertyName || null;
-        const addressConfirmed = args?.addressConfirmed !== undefined ? args.addressConfirmed : (this.sessionData.addressConfirmed || true);
+        if (args?.addressConfirmed !== undefined) {
+          this.sessionData.addressConfirmed = Boolean(args.addressConfirmed);
+        }
+        const addressConfirmed = Boolean(this.sessionData.addressConfirmed);
 
         if (args?.propertyType) this.sessionData.propertyType = args.propertyType;
         if (args?.projectScope) this.sessionData.projectScope = args.projectScope;
@@ -5993,7 +6438,9 @@ class CallSession {
           propertyName,
           addressConfirmed,
           propertyType: args?.propertyType || this.sessionData.propertyType || (args?.projectScope?.toLowerCase().includes('commercial') ? 'Commercial' : 'Residential'),
-          inspectionSlot: args?.inspectionSlot || 'Tomorrow Morning (9 AM - 12 PM)',
+          inspectionSlot: args?.inspectionSlot || 'Tomorrow Morning (8 AM - 11 AM)',
+          targetDate: args?.targetDate || this.sessionData.selectedDate,
+          deferCustomerSms: true,
           projectScope: args?.projectScope || this.sessionData.projectScope || 'Roof Inspection',
           roofAge: args?.roofAge || this.sessionData.roofAge || 'Not specified',
           accessNotes: args?.accessNotes || this.sessionData.accessNotes,
@@ -6027,11 +6474,26 @@ class CallSession {
 
         this.sessionData.outcome = 'inspection';
         this.sessionData.inspectionBooked = true;
-        this.sessionData.inspectionSlot = args?.inspectionSlot;
+        this.sessionData.inspectionSlot = bookingResult.inspectionSlot || args?.inspectionSlot;
+        this.sessionData.lastBookedCalendarEvent = {
+          eventId: bookingResult.eventId || null,
+          calendarId: bookingResult.calendarId || INSPECTION_CALENDAR_ID,
+          specialistEmail: 'michael@rhiveconstruction.com',
+          specialistCell: MICHAEL_CELL,
+          slotSpoken: bookingResult.inspectionSlot || args?.inspectionSlot,
+          eventTitle: bookingResult.eventTitle || 'RHIVE Certified Roof Inspection',
+          callerName: effectiveCallerName,
+          customerPhone: targetPhone,
+          eventType: 'inspection'
+        };
+        if (bookingResult.pendingCustomerSms && !this.sessionData.isTextRequested) {
+          this.sessionData.pendingPostCallCustomerSms = bookingResult.pendingCustomerSms;
+        }
         this.recordJourneyNode('node_stage5_booking');
         this.recordJourneyNode('node_post_sms');
         this.recordJourneyNode('node_post_crm');
-        return bookingResult;
+        const { pendingCustomerSms, ...publicBookingResult } = bookingResult;
+        return publicBookingResult;
       }
 
       if (name === 'record_field_denial') {
@@ -6126,7 +6588,8 @@ class CallSession {
             phone: targetPhone,
             callerName: cleanCallerName,
             propertyAddress,
-            callSid: this.callSid
+            callSid: this.callSid,
+            flaggedQuestions: this.sessionData.flaggedQuestions || []
           });
         }
 
@@ -6137,7 +6600,7 @@ class CallSession {
           customerEmail: args?.customerEmail || this.sessionData.customerEmail,
           propertyAddress,
           propertyName: args?.propertyName || this.sessionData.propertyName || null,
-          addressConfirmed: args?.addressConfirmed !== undefined ? args.addressConfirmed : (this.sessionData.addressConfirmed || true),
+          addressConfirmed: args?.addressConfirmed !== undefined ? Boolean(args.addressConfirmed) : Boolean(this.sessionData.addressConfirmed),
           propertyType: args?.propertyType || this.sessionData.propertyType || 'Residential',
           projectScope: args?.projectScope || this.sessionData.projectScope || 'Certified Roof Replacement Quote',
           parcelId: this.sessionData.parcelId,
@@ -6175,16 +6638,16 @@ class CallSession {
         // 3. Dispatch Email notification to Michael, Kara & Office via Google Calendar DWD
         if (calendarClient && !isSimulationOrTest(targetPhone)) {
           try {
-            const todayDate = new Date().toISOString().split('T')[0];
+            const todayDate = getDenverDateString(new Date());
+            const denverOffset = getDenverOffsetForDate(todayDate);
             const quoteCalEvent = {
               summary: '📋 RHIVE Quote Request: ' + (cleanCallerName || 'Customer') + ' - ' + propertyAddress,
               location: propertyAddress,
               description: consolidatedQuote,
-              start: { dateTime: todayDate + 'T09:00:00-06:00', timeZone: 'America/Denver' },
-              end: { dateTime: todayDate + 'T09:30:00-06:00', timeZone: 'America/Denver' },
+              start: { dateTime: `${todayDate}T09:00:00${denverOffset}`, timeZone: 'America/Denver' },
+              end: { dateTime: `${todayDate}T09:30:00${denverOffset}`, timeZone: 'America/Denver' },
               attendees: [
                 { email: 'michael@rhiveconstruction.com', responseStatus: 'accepted' },
-                { email: 'kara@rhiveconstruction.com', responseStatus: 'accepted' },
                 { email: 'office@rhiveconstruction.com', responseStatus: 'accepted' }
               ],
               transparency: 'transparent'
@@ -6193,8 +6656,12 @@ class CallSession {
               calendarId: INSPECTION_CALENDAR_ID,
               requestBody: quoteCalEvent,
               sendUpdates: 'all'
+            }).then((qRes) => {
+              if (isMichaelPersonalTest(targetPhone) && qRes?.data?.id) {
+                scheduleCalendarEventPurge(INSPECTION_CALENDAR_ID, qRes.data.id, 3600000, 'michael@rhiveconstruction.com');
+              }
             }).catch(calErr => console.warn('[Quote Email Dispatch Note]', calErr.message));
-            console.log('[Google Calendar DWD] Sent quote summary email to Michael, Kara & Office via calendar invite');
+            console.log('[Google Calendar DWD] Sent quote summary email to Michael & Office via calendar invite');
           } catch(calErr) {
             console.warn('[Quote Lead Email Dispatch Note]', calErr.message);
           }
@@ -6213,14 +6680,26 @@ class CallSession {
       }
 
       if (name === 'send_photo_upload_sms') {
+        if (this.sessionData.isScamRobocall || this.sessionData.hangupReason === 'solicitor_quarantine') {
+          return { sent: false, suppressed: true, reason: 'Quarantined caller' };
+        }
         const targetPhone = args?.customerPhone || this.callerPhone;
-        const callerName = args?.callerName || 'there';
-        if (targetPhone && !targetPhone.startsWith('SIM_')) {
+        const callerName = args?.callerName || this.sessionData.callerName || 'there';
+        const safeSmsName = (callerName && !/^(Customer|Caller|Unknown|there)$/i.test(callerName)) ? callerName : 'there';
+        if (targetPhone && !isSimulationOrTest(targetPhone)) {
           sendMultiChannelSms({
             to: targetPhone,
-            body: 'RHIVE: Hi ' + callerName + ', please reply directly with 2 or 3 photos of your roof damage. Our specialist will review your slope and shingle match immediately.',
+            body: 'RHIVE: Hi ' + safeSmsName + ', please reply directly with 2 or 3 photos of your roof damage. Our project design specialist will review your slope and shingle match immediately.',
             preferredSender: 'michael'
           }).catch(e => console.warn('[Photo Upload SMS Warning]', e.message));
+          runtimeState.setSmsRouting(normalizePhoneDigits(targetPhone), {
+            targetSpecialist: 'Michael Robinson',
+            specialistCell: MICHAEL_CELL,
+            senderTitle: 'Michael with RHIVE Construction Project Design',
+            departmentLabel: 'our project design team',
+            callerName: safeSmsName,
+            invoiceNumber: this.sessionData.invoiceNumber || ''
+          });
         }
         return {
           sent: true,
@@ -6230,30 +6709,57 @@ class CallSession {
       }
 
       if (name === 'send_ballpark_sms') {
+        if (this.sessionData.isScamRobocall || this.sessionData.hangupReason === 'solicitor_quarantine') {
+          return { sent: false, suppressed: true, reason: 'Quarantined caller' };
+        }
         const targetPhone = args?.customerPhone || this.callerPhone;
-        const callerName = args?.callerName || 'there';
-        if (targetPhone && !targetPhone.startsWith('SIM_')) {
+        const callerName = args?.callerName || this.sessionData.callerName || 'there';
+        const safeSmsName = (callerName && !/^(Customer|Caller|Unknown|there)$/i.test(callerName)) ? callerName : 'there';
+        if (targetPhone && !isSimulationOrTest(targetPhone)) {
           sendMultiChannelSms({
             to: targetPhone,
-            body: 'RHIVE: Hi ' + callerName + ', here is your 60-second ballpark roof calculator: https://rhiveconstruction.com — Text or call 801-449-1451 with questions.',
+            body: 'RHIVE: Hi ' + safeSmsName + ', here is your 60-second ballpark roof calculator: https://rhiveconstruction.com — Text or call 801-449-1451 with questions.',
             preferredSender: 'michael'
           }).catch(e => console.warn('[Ballpark SMS Warning]', e.message));
+          runtimeState.setSmsRouting(normalizePhoneDigits(targetPhone), {
+            targetSpecialist: 'Michael Robinson',
+            specialistCell: MICHAEL_CELL,
+            senderTitle: 'Michael with RHIVE Construction Project Design',
+            departmentLabel: 'our project design team',
+            callerName: safeSmsName,
+            invoiceNumber: this.sessionData.invoiceNumber || ''
+          });
         }
         return {
           sent: true,
-
           calculatorUrl: 'https://rhiveconstruction.com'
         };
       }
 
       if (name === 'dispatch_emergency_crew') {
         const targetPhone = args?.customerPhone || this.callerPhone;
-        const alertMsg = '🚨 EMERGENCY LEAK DISPATCH:\n👤 ' + args.callerName + ' (' + targetPhone + ')\n📍 ' + args.propertyAddress + '\n💧 Details: ' + (args.leakDetails || 'Active leak') + '\n💵 Fee: $150 Credited Fee Acknowledged';
-        sendCarrierSms(MICHAEL_CELL, alertMsg);
+        const callerName = (args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Caller').trim();
+        const propertyAddress = (args?.propertyAddress || this.sessionData.verifiedAddress || '').trim();
+        if (callerName && !/^(caller|customer|unknown|there)$/i.test(callerName)) {
+          this.sessionData.callerName = callerName;
+          this.sessionData.customerName = callerName;
+        }
+        if (propertyAddress && !/^(none|property on file|n\/?a)$/i.test(propertyAddress)) {
+          this.sessionData.verifiedAddress = propertyAddress;
+        }
+        this.sessionData.outcome = 'emergency';
+        this.sessionData.isEmergency = true;
+        this.sessionData.leadType = 'emergency_leak_dispatch';
+        this.sessionData.emergencyFee = '$150 (100% credited)';
+        this.sessionData.leakDetails = args?.leakDetails || 'Active leak';
+        const alertMsg = '🚨 EMERGENCY LEAK DISPATCH:\n👤 ' + callerName + ' (' + targetPhone + ')\n📍 ' + (propertyAddress || 'Address pending') + '\n💧 Details: ' + (args?.leakDetails || 'Active leak') + '\n💵 Fee: $150 Credited Fee Acknowledged';
+        if (!isSimulationOrTest(targetPhone)) {
+          sendStaffAlertSms(MICHAEL_CELL, alertMsg, 'dispatch_emergency_crew');
+        }
         console.log(`[CallSession ${this.callSid}] 🚨 Active leak dispatch saved to sessionData. Will post single dossier on call completion.`);
         return {
           dispatched: true,
-          crewStatus: 'Emergency response notification dispatched to Michael Robinson.'
+          crewStatus: 'Emergency rapid-response dispatch alert sent to our field team.'
         };
       }
 
@@ -6354,22 +6860,7 @@ class CallSession {
           }
         }
 
-        // 1. STRICT ANTI-SPAM & VENDOR SOLICITOR QUARANTINE GATE (checked FIRST so cold sales & Google Listing robocalls NEVER bypass)
-        const auditString = `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
-        const isSolicitor = detectScamRobocallText(auditString).isScamRobocall ||
-          /\b(seo|software sales|marketing agency|leads|lead gen|roofing leads|homeowner leads|storm leads|appointment setting|pay per appointment|digital marketing|google ads|facebook ads|website redesign|ranking on google|google maps|unclaimed listing|business funding|merchant cash advance|payroll services|workers comp(?:ensation)? quote|fleet tracking|solar partnership|voice broadcast|recruiting|staffing|telemarket|pitch|vendor pitch|promotional|advertising|cold call|merchant services|credit card processing|materials supplier|supplies pitch|experian business credit|line of credit|zoho|hook point)\b/i.test(auditString);
-        if (isSolicitor) {
-          this.sessionData.isScamRobocall = true;
-          this.sessionData.scamReason = detectScamRobocallText(auditString).matchedSignal || 'solicitor_quarantine';
-          console.warn(`[CallSession ${this.callSid}] Blocked solicitor/robocall transfer attempt: ${auditString.slice(0, 160)}`);
-          return {
-            transferInitiated: false,
-            error: 'SOLICITOR_QUARANTINE',
-            instruction: 'This caller is a vendor, marketer, or scam robocall. DO NOT transfer them under any circumstances. Say: "At R-hive Construction, all vendor solicitations and partner proposals must be submitted in writing to info@rhiveconstruction.com for executive review. Thank you, have a great day!" and immediately call the hangup_call tool with reason: "solicitor_quarantine".'
-          };
-        }
-
-        // 2. SILENT VIP COMMERCIAL ACCOUNT & KNOWN CUSTOMER FAST-PASS + STIR/SHAKEN HARDENING
+        // 1. SILENT VIP COMMERCIAL ACCOUNT & KNOWN CUSTOMER FAST-PASS + STIR/SHAKEN HARDENING (checked FIRST so verified VIPs like ABC/SRS/UNPHC are NEVER falsely blocked by keyword filters)
         const gateEval = evaluateTransferAttempt({
           callerPhone: this.callerPhone,
           stirVerstat: this.sessionData.stirVerstat,
@@ -6392,6 +6883,22 @@ class CallSession {
           isEmergency,
           shouldRouteToQuoteFallback
         } = gateEval;
+
+        // 2. STRICT ANTI-SPAM & VENDOR SOLICITOR QUARANTINE GATE (exempt verified VIPs from keyword regex; uses canonical SOLICITOR_KEYWORD_REGEX)
+        const auditString = gateEval.auditString || `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
+        const scamResult = detectScamRobocallText(auditString);
+        const isSolicitor = !isVerifiedVip && (Boolean(vipMatch?.isSolicitor) || scamResult.isScamRobocall || SOLICITOR_KEYWORD_REGEX.test(auditString));
+        if (isSolicitor) {
+          this.sessionData.isScamRobocall = true;
+          this.sessionData.scamReason = scamResult.matchedSignal || 'solicitor_quarantine';
+          console.warn(`[CallSession ${this.callSid}] Blocked solicitor/robocall transfer attempt: ${auditString.slice(0, 160)}`);
+          return {
+            transferInitiated: false,
+            error: 'SOLICITOR_QUARANTINE',
+            instruction: 'This caller is a vendor, marketer, or scam robocall. DO NOT transfer them under any circumstances. Say: "Thanks for reaching out! All vendor proposals must be emailed to info@rhiveconstruction.com. Have a great day!" and immediately call the hangup_call tool with reason: "solicitor_quarantine".'
+          };
+        }
+
         this.screeningAttempts = gateEval.screeningAttempts;
         if ((!propertyAddress || /^(none|property on file|n\/?a)$/i.test(propertyAddress)) && gateEval.propertyAddress) {
           propertyAddress = gateEval.propertyAddress;
@@ -6452,10 +6959,12 @@ class CallSession {
           (!explicitMichael && (
             args?.targetSpecialist === 'kara' ||
             (vipMatch.matched && vipMatch.preferredTarget === 'kara') ||
-            /kara|carrie|billing|payable|receivable|invoice|subcontractor|vendor|unphc|utah nonprofit|order|supplier|material|customer service/i.test(`${reason} ${companyName} ${callerSpokenText}`)
+            /kara|carrie|cara|billing|payable|receivable|invoice|subcontractor|vendor|unphc|utah nonprofit|order|supplier|material|customer service/i.test(`${reason} ${companyName} ${callerSpokenText}`)
           ));
         const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
-        const targetCell = isKara ? KARA_CELL : MICHAEL_CELL;
+        const targetCell = isKara
+          ? KARA_CELL
+          : (cleanPhone10(this.callerPhone) === cleanPhone10(MICHAEL_TRANSFER_NUMBER) ? MICHAEL_CELL : MICHAEL_TRANSFER_NUMBER);
 
         // Determine specific department name
         let departmentLabel = args?.departmentName;
@@ -6503,14 +7012,14 @@ class CallSession {
           };
 
           const quoteLeadIn = isAfterHoursCall
-            ? 'Our office is currently closed, and our project design specialist is away from the desk, but I can take care of you right now!'
-            : 'Our project design specialist is currently on active roofs, but I can take care of you right now!';
+            ? "Our office is closed right now. I can have our design team text you, follow up later, or book a 15-minute call—which works best?"
+            : "Our project design team is on roofs. I can have them text you, follow up when free, or book a 15-minute call—which works best?";
 
           return {
             transferInitiated: false,
             status: 'QUOTE_DIRECT_TO_FALLBACK',
             department: 'our project design team',
-            instruction: `Offer the 3 options FIRST before sending any text. Tell the caller warmly: "${quoteLeadIn} Would you like me to schedule a 15-minute consultation on their calendar, leave them a quick message, or have them reach out to you by text?" Wait for their choice and execute ONLY the option they choose.`
+            instruction: `Speak this choice-first question warmly (<=25 words): "${quoteLeadIn}" After they choose, confirm their choice FIRST, then ask "Are there any other details you'd like me to add?", execute ONLY their chosen tool (check_specialist_availability + schedule_callback [+ update_callback_details if extra details], take_message, or request_kara_text), then ask "Is there anything else I can assist you with today?" and finish with hangup_call.`
           };
         }
 
@@ -6602,31 +7111,25 @@ class CallSession {
       }
 
       if (name === 'check_specialist_availability') {
-        const isKara = args?.targetSpecialist === 'kara' || (this.sessionData.targetSpecialist && this.sessionData.targetSpecialist.toLowerCase().includes('kara'));
-        if (isKara) {
-          const slots = await findKaraAvailableSlots({ requestedDay: args?.preferredDay });
-          const topSlots = slots.slice(0, 3);
-          const spoken = `Kara is open ${topSlots.map(s => s.spoken).join(', or ')}. Which of those works best for you?`;
-          return {
-            available: true,
-            specialist: 'Kara Robinson',
-            slots: topSlots,
-            spoken: spoken
-          };
-        } else {
-          const businessDays = getNextBusinessDays(3);
-          const slots = [
-            { date: businessDays[0].date, timeLabel: '9:30 AM', spoken: `${businessDays[0].dayName} at 9:30 AM` },
-            { date: businessDays[0].date, timeLabel: '1:30 PM', spoken: `${businessDays[0].dayName} at 1:30 PM` },
-            { date: businessDays[1].date, timeLabel: '10:00 AM', spoken: `${businessDays[1].dayName} at 10:00 AM` }
-          ];
-          return {
-            available: true,
-            specialist: 'Project Specialist',
-            slots: slots,
-            spoken: `Our project design specialist is open ${slots.map(s => s.spoken).join(', or ')}. Which of those works best for you?`
-          };
-        }
+        const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && this.sessionData.targetSpecialist && this.sessionData.targetSpecialist.toLowerCase().includes('kara'));
+        const specialistEmail = isKara ? 'kara@rhiveconstruction.com' : 'michael@rhiveconstruction.com';
+        const slots = await findSpecialistAvailableSlots(specialistEmail, {
+          requestedDay: args?.preferredDay,
+          requestedTime: args?.preferredTime
+        });
+        const topSlots = slots.slice(0, 3);
+        const targetLabel = this.sessionData.targetEntity || (isKara ? 'our operations team' : 'our project design team');
+        const spokenEntity = targetLabel.startsWith('our ')
+          ? targetLabel.charAt(0).toUpperCase() + targetLabel.slice(1)
+          : targetLabel;
+        const spoken = `${spokenEntity} is open ${topSlots.map(s => s.spoken).join(', or ')}. Which of those works best for you?`;
+        return {
+          available: topSlots.length > 0,
+          specialist: isKara ? 'Kara Robinson' : 'Michael Robinson',
+          department: targetLabel,
+          slots: topSlots,
+          spoken
+        };
       }
 
       if (name === 'schedule_callback') {
@@ -6634,12 +7137,13 @@ class CallSession {
         const customerPhone = args?.customerPhone || this.callerPhone;
         const customerEmail = args?.customerEmail || this.sessionData.customerEmail || null;
         if (args?.customerEmail) this.sessionData.customerEmail = args.customerEmail;
-        const isKara = args?.targetSpecialist === 'kara';
+        const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && this.sessionData.targetSpecialist?.toLowerCase().includes('kara'));
         const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
-        const reason = args?.reason || 'Strategic project consultation';
-        const project = args?.project || this.sessionData.verifiedAddress || 'Property on file';
+        const reason = args?.reason || this.sessionData.transferReason || 'Strategic project consultation';
+        const project = args?.project || this.sessionData.verifiedAddress || '';
         const preferredTimeSlot = args?.preferredTimeSlot || null;
         const companyName = args?.companyName || this.sessionData.companyName || '';
+        const invoiceNumber = args?.invoiceNumber || this.sessionData.invoiceNumber || '';
 
         const bookRes = await executeCallbackBooking({
           callerName,
@@ -6650,6 +7154,7 @@ class CallSession {
           project,
           preferredTimeSlot,
           companyName,
+          invoiceNumber,
           skipChatAlert: true
         });
 
@@ -6657,36 +7162,125 @@ class CallSession {
         this.sessionData.consultationSpecialist = targetSpecialist;
         this.sessionData.consultationSlot = bookRes.slotSpoken;
         this.sessionData.consultationTitle = bookRes.eventTitle;
+        this.sessionData.lastBookedCalendarEvent = {
+          eventId: bookRes.eventId || null,
+          calendarId: bookRes.calendarId || (isKara ? 'primary' : INSPECTION_CALENDAR_ID),
+          specialistEmail: bookRes.specialistEmail || (isKara ? 'kara@rhiveconstruction.com' : 'michael@rhiveconstruction.com'),
+          specialistCell: bookRes.specialistCell || (isKara ? KARA_CELL : MICHAEL_CELL),
+          slotSpoken: bookRes.slotSpoken,
+          eventTitle: bookRes.eventTitle,
+          callerName,
+          customerPhone,
+          eventType: 'callback'
+        };
 
         return {
           scheduled: true,
+          eventId: bookRes.eventId || null,
+          calendarId: bookRes.calendarId,
           specialist: targetSpecialist,
           slot: bookRes.slotSpoken,
           eventTitle: bookRes.eventTitle,
-          message: `Consultation "${bookRes.eventTitle}" locked in for ${bookRes.slotSpoken}. Calendar invite sent to ${customerEmail || 'email on file'}.`
+          message: `I've put that on their calendar and have you scheduled for ${bookRes.slotSpoken}.${bookRes.hasValidEmail ? ` Calendar invite sent to ${customerEmail}.` : ''}`
+        };
+      }
+
+      if (name === 'update_callback_details') {
+        const details = String(args?.details || '').trim();
+        const lastEvent = this.sessionData.lastBookedCalendarEvent;
+        if (!lastEvent) {
+          return { updated: false, error: 'No booked calendar event found in this call session.' };
+        }
+        if (details) {
+          this.sessionData.callbackNotes = [this.sessionData.callbackNotes, details].filter(Boolean).join('\n');
+          this.sessionData.messageText = [this.sessionData.messageText, details].filter(Boolean).join(' | ');
+        }
+        const newValidEmail = cleanAndNormalizeEmail(args?.customerEmail);
+        if (newValidEmail) this.sessionData.customerEmail = newValidEmail;
+
+        let patchedLink = null;
+        if (!isSimulationOrTest(lastEvent.customerPhone || this.callerPhone) && lastEvent.eventId) {
+          const calClient = getSpecialistCalendarClient(lastEvent.specialistEmail) || calendarClient;
+          const targetCalendarId = lastEvent.calendarId || 'primary';
+          if (calClient) {
+            try {
+              const existing = await calClient.events.get({
+                calendarId: targetCalendarId,
+                eventId: lastEvent.eventId
+              });
+              const prevDesc = String(existing?.data?.description || '');
+              const updatedDesc = details
+                ? `${prevDesc}${prevDesc ? '\n' : ''}Additional Caller Details: ${details}`
+                : prevDesc;
+              const patchBody = { description: updatedDesc };
+              if (newValidEmail) {
+                const currentAttendees = Array.isArray(existing?.data?.attendees) ? [...existing.data.attendees] : [];
+                if (!currentAttendees.some(a => String(a.email || '').toLowerCase() === newValidEmail)) {
+                  currentAttendees.push({ email: newValidEmail, displayName: `${lastEvent.callerName || 'Customer'} (Customer)` });
+                  patchBody.attendees = currentAttendees;
+                }
+              }
+              const patchRes = await calClient.events.patch({
+                calendarId: targetCalendarId,
+                eventId: lastEvent.eventId,
+                requestBody: patchBody,
+                sendUpdates: newValidEmail ? 'all' : 'none'
+              });
+              patchedLink = patchRes?.data?.htmlLink || null;
+              console.log(`[Google Calendar DWD] Patched event ${lastEvent.eventId} on ${targetCalendarId} with extra caller details.`);
+            } catch (patchErr) {
+              console.warn('[Google Calendar Patch Error]', patchErr.message);
+            }
+          }
+          await notifySpecialistOfCalendarEvent({
+            action: 'updated',
+            eventType: lastEvent.eventType || 'callback',
+            specialistEmail: lastEvent.specialistEmail,
+            specialistCell: lastEvent.specialistCell,
+            callerName: lastEvent.callerName || this.sessionData.callerName || 'Customer',
+            customerPhone: lastEvent.customerPhone || this.callerPhone,
+            project: this.sessionData.verifiedAddress || '',
+            slotSpoken: lastEvent.slotSpoken,
+            eventTitle: lastEvent.eventTitle,
+            notes: details || (newValidEmail ? `Email added: ${newValidEmail}` : 'Updated'),
+            eventId: lastEvent.eventId,
+            calendarId: targetCalendarId,
+            eventHtmlLink: patchedLink
+          });
+        }
+
+        return {
+          updated: true,
+          eventId: lastEvent.eventId || null,
+          slot: lastEvent.slotSpoken,
+          specialistEmail: lastEvent.specialistEmail,
+          details,
+          confirmation: `Your calendar event is updated for ${lastEvent.slotSpoken}.`
         };
       }
 
       if (name === 'request_kara_text') {
-        const isKara = args?.targetSpecialist === 'kara' || this.sessionData.targetSpecialist?.toLowerCase().includes('kara') || this.selection === 'transfer_fallback_kara';
+        const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && (this.sessionData.targetSpecialist?.toLowerCase().includes('kara') || this.selection === 'transfer_fallback_kara'));
         const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
         const callerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
         const customerPhone = args?.customerPhone || this.callerPhone;
         const companyName = args?.companyName || this.sessionData.companyName || '';
+        const invoiceNumber = args?.invoiceNumber || this.sessionData.invoiceNumber || '';
         const reason = args?.reason || this.sessionData.transferReason || 'Inquiry';
-        const targetEntity = args?.targetEntity || this.sessionData.targetEntity || (isKara ? 'our ordering department' : 'our project estimation team');
-        const departmentLabel = this.sessionData.departmentLabel || (isKara ? 'our ordering department' : 'our project estimation team');
+        const targetEntity = args?.targetEntity || this.sessionData.targetEntity || (isKara ? 'our operations team' : 'our project design team');
+        const departmentLabel = this.sessionData.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
 
         const textRes = await executeSpecialistTextRequest({
           callerName,
           customerPhone,
           companyName,
+          invoiceNumber,
           reason,
           targetSpecialist,
           targetEntity,
           departmentLabel,
           senderTitle: this.sessionData.senderTitle,
-          skipChatAlert: true
+          askedForPerson: this.sessionData.askedForPerson || 'none'
         });
 
         this.sessionData.isTextRequested = true;
@@ -6698,26 +7292,33 @@ class CallSession {
           specialist: targetSpecialist,
           targetEntity,
           message: textRes.message,
-          instruction: `Tell the caller warmly: "I've alerted ${targetEntity} and started a direct text thread to your cell phone right now so you can reply anytime. Thank you for calling R-hive Construction, have a wonderful day!"`
+          instruction: `Confirm warmly that ${targetEntity} has sent a direct text thread to their phone right now, then ask: "Is there anything else I can assist you with today?"`
         };
       }
 
       if (name === 'take_message') {
-        const isKara = args?.targetSpecialist === 'kara' || this.sessionData.targetSpecialist?.toLowerCase().includes('kara') || this.selection === 'transfer_fallback_kara';
+        const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && (this.sessionData.targetSpecialist?.toLowerCase().includes('kara') || this.selection === 'transfer_fallback_kara'));
         const specialistName = isKara ? 'Kara Robinson' : 'Michael Robinson';
         const specialistFirstName = isKara ? 'Kara' : 'Michael';
         const specialistCell = isKara ? KARA_CELL : MICHAEL_CELL;
         const callerPhone = args?.customerPhone || this.callerPhone || 'Unknown';
-        const callerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
-        const project = args?.propertyAddress || this.sessionData.verifiedAddress || 'Property on file';
+        const rawCallerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
+        const isGenericCaller = !rawCallerName || /^(Direct Caller|VIP Caller|Customer|Caller|Unknown|there)$/i.test(String(rawCallerName).trim());
+        const callerName = isGenericCaller ? 'Customer' : String(rawCallerName).trim();
+        const safeSmsName = isGenericCaller ? 'there' : callerName;
+        const rawProjectArg = (args?.propertyAddress || '').trim();
+        const realProject = (rawProjectArg && !/^(none|property on file|n\/?a)$/i.test(rawProjectArg))
+          ? rawProjectArg
+          : (this.sessionData.verifiedAddress && !/^(none|property on file|n\/?a)$/i.test(this.sessionData.verifiedAddress) ? this.sessionData.verifiedAddress : '');
+        const projectDisplay = realProject || 'Not specified';
         const messageText = args?.messageText || '';
-        const departmentLabel = this.sessionData.departmentLabel || (isKara ? 'our ordering department' : 'our project estimation team');
+        const departmentLabel = this.sessionData.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
         const targetEntity = this.sessionData.targetEntity || departmentLabel;
 
         let senderTitle = this.sessionData.senderTitle;
         if (!senderTitle) {
-          const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(this.sessionData.transferReason || '');
-          const explicitMichael = this.sessionData.askedForPerson === 'michael' || /(^|\b)michael\b/i.test(this.sessionData.transferReason || '');
+          const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(this.sessionData.transferReason || '');
+          const explicitMichael = this.sessionData.askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(this.sessionData.transferReason || '');
           if (isKara) {
             if (explicitKara) senderTitle = 'Kara with RHIVE Construction';
             else if (/order|supplier|material/i.test(departmentLabel)) senderTitle = 'Kara with the RHIVE Construction Ordering Department';
@@ -6733,14 +7334,19 @@ class CallSession {
 
         const isComplaintOrMunicipal = /\[(COMPLAINT|SIGN REMOVAL|MUNICIPAL|UNVERIFIED)\]/i.test(messageText);
 
-        // 1. Instant SMS to specialist's mobile cell
+        // 1. Instant SMS to specialist's mobile cell from JUSTCALL_HUNNI_INTAKE
         const notePrefix = isComplaintOrMunicipal ? '🚨 HIGH-PRIORITY ALERT' : '📝 NEW MESSAGE';
-        const noteMsg = `${notePrefix} FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})\n📍 Project: ${project}\n💬 Note: "${messageText}"\n⏰ Time: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
-        sendCarrierSms(specialistCell, noteMsg);
+        const noteMsg = `${notePrefix} FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})\n📍 Project: ${projectDisplay}\n💬 Note: "${messageText}"\n⏰ Time: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
+        if (!isSimulationOrTest(callerPhone)) {
+          sendStaffAlertSms(specialistCell, noteMsg, 'take_message');
+        }
 
-        // 2. Defer follow-up confirmation SMS to caller until ~45s AFTER the call ends (unless they explicitly chose immediate Option 3 text)
-        if (callerPhone && !callerPhone.startsWith('SIM_') && callerPhone !== 'Unknown' && !isComplaintOrMunicipal) {
-          const directSms = `Hi ${callerName}, this is ${senderTitle}. Honey just forwarded me your message regarding: "${messageText}". You can either text me back right here to move forward, or let me know and I can give you a call back as soon as possible!`;
+        // 2. Defer summarized follow-up confirmation SMS to caller until ~45s AFTER the call ends
+        if (callerPhone && !isSimulationOrTest(callerPhone) && callerPhone !== 'Unknown' && !isComplaintOrMunicipal) {
+          const briefTopic = sanitizeCustomerFacingTopic(this.sessionData.transferReason || messageText).slice(0, 120);
+          const directSms = (briefTopic && briefTopic !== 'your call')
+            ? `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your message regarding ${briefTopic}. Reply right here anytime or let me know when works best for a quick call!`
+            : `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your note from our call—feel free to reply right here anytime or let me know when works best for a call!`;
           this.sessionData.pendingPostCallCustomerSms = {
             to: callerPhone,
             body: directSms,
@@ -6752,18 +7358,22 @@ class CallSession {
             specialistCell,
             senderTitle,
             departmentLabel,
-            callerName,
+            callerName: safeSmsName,
             invoiceNumber: this.sessionData.invoiceNumber || ''
           });
           console.log(`[CallSession ${this.callSid}] ⏳ Queued proactive customer SMS for ${callerPhone} (${POST_CALL_SMS_DELAY_MS}ms post-call delay).`);
         }
 
-        // 3. Register state in sessionData (single authoritative lead dossier dispatched upon call completion)
+        // 3. Register state in sessionData (never overwrite verifiedAddress with placeholder!)
         this.sessionData.isNoteTaken = true;
-        this.sessionData.callerName = callerName;
-        this.sessionData.customerName = callerName;
+        if (!isGenericCaller) {
+          this.sessionData.callerName = callerName;
+          this.sessionData.customerName = callerName;
+        }
         this.sessionData.customerPhone = callerPhone;
-        this.sessionData.verifiedAddress = project;
+        if (realProject) {
+          this.sessionData.verifiedAddress = realProject;
+        }
         this.sessionData.messageText = messageText;
         this.sessionData.targetSpecialist = specialistName;
         this.sessionData.targetEntity = targetEntity;
@@ -6786,7 +7396,7 @@ class CallSession {
           recipient: targetEntity,
           confirmation: isComplaintOrMunicipal
             ? `Note logged for ${targetEntity}. Executive management review required today.`
-            : `Note has been delivered directly to ${targetEntity}. An interactive confirmation text was dispatched to the caller.`
+            : `Note delivered directly to ${targetEntity}. Follow-up text queued for ~45 seconds after wrap-up.`
         };
       }
 
@@ -6993,7 +7603,6 @@ class CallSession {
         const goodbyePhrase = args?.goodbyePhrase || 'Thank you for calling R-hive Construction! Have a great day, goodbye!';
         console.log(`[CallSession ${this.callSid}] 📞 Graceful Hangup initiated (Reason: ${reason}, Spoken Phrase: "${goodbyePhrase}")`);
 
-        this.pendingHangup = true;
         this.hangupReason = reason;
         this.goodbyePhrase = goodbyePhrase;
         // Arm graceful hangup without cutting off speech: waits for turnComplete + 1500ms audio buffer drain
@@ -7025,8 +7634,9 @@ class CallSession {
 
       // FAREWELL BUFFER ABORT CHECK:
       // If a hangup was armed or disconnect timer is running, and the caller speaks (e.g. "Wait!", "Hold on!"),
-      // immediately abort the disconnect countdown, disarm pendingHangup, and yield floor back to caller!
-      if (this.pendingHangup || this.disconnectTimer) {
+      // immediately abort the disconnect countdown, disarm pendingHangup, and yield floor back to caller —
+      // EXCEPT for quarantined solicitor/robocall audio so robocalls can never keep the line open!
+      if ((this.pendingHangup || this.disconnectTimer) && this.hangupReason !== 'solicitor_quarantine') {
         if (energy >= this.BARGE_IN_ENERGY_THRESHOLD) {
           console.log(`[CallSession ${this.callSid}] 🛑 Caller spoke during pending hangup / farewell drain (Energy: ${Math.round(energy)}). Aborting hangup to assist caller!`);
           if (this.disconnectTimer) {
@@ -7682,7 +8292,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
           {
             role: 'user',
             parts: [{
-              text: applyG2pBrandLock('The web audio connection has established with R-hive Construction. Speak your exact opening greeting immediately with high energy, bubbly warmth, fast conversational tempo (~115%), and an audible vocal smile: "Hi! This is Honey! R-hive\'s AI Roof Specialist, how may I assist your call today?" PRONUNCIATION LOCK: Pronounce "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s!')
+              text: applyG2pBrandLock('The web audio connection has established with R-hive Construction. Speak your exact opening greeting immediately with high energy, bubbly warmth, fast conversational tempo (~115%), and an audible vocal smile: "Hi! This is Honey on a recorded line, R-hive\'s AI Roof Specialist—how may I assist your call today?" PRONUNCIATION LOCK: Pronounce "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s!')
             }]
           }
         ],
@@ -7756,11 +8366,12 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
 
           const result = await this.executeTool(fc.name, fc.args);
           const isSoloProfileUpdate = toolCalls.length === 1 && fc.name === 'update_caller_profile';
-          const scheduling = isSoloProfileUpdate ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
+          const isSoloSubagentSwitch = toolCalls.length === 1 && fc.name === 'switch_specialist_subagent';
+          const scheduling = (isSoloProfileUpdate || isSoloSubagentSwitch) ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
           responses.push({
             id: fc.id,
             name: fc.name,
-            response: { output: result },
+            response: { output: applyG2pToToolOutput(result) },
             ...(scheduling ? { scheduling } : {})
           });
 
@@ -7849,8 +8460,30 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
   async executeTool(name, args) {
     this.sessionData.toolsExecuted.push({ name, args, timestamp: new Date().toISOString() });
 
+    if (name === 'switch_specialist_subagent') {
+      const subId = args?.subagentId || 'residential_storm_estimator';
+      const spec = SPECIALIST_SUBAGENTS[subId] || SPECIALIST_SUBAGENTS.residential_storm_estimator;
+      const playbook = SPECIALTY_PLAYBOOKS[subId] || SPECIALTY_PLAYBOOKS[spec.id] || '';
+      this.sessionData.activeSubagent = spec.id;
+      this.sessionData.activeSubagentTitle = spec.title;
+      return {
+        activated: true,
+        subagentId: spec.id,
+        title: spec.title,
+        directive: spec.directive,
+        playbook: playbook || undefined
+      };
+    }
+
     if (name === 'verify_address') {
-      const raw = args?.address || 'Wasatch Front';
+      const raw = String(args?.address || '').trim();
+      if (!raw || raw.length < 6 || /^\d{1,5}$/.test(raw)) {
+        return {
+          verified: false,
+          incompleteFragment: true,
+          instructionsForHoney: 'The caller paused mid-address. Wait warmly and say: "Go ahead with the full street address and city whenever you\'re ready."'
+        };
+      }
       const prop = await resolveGisAddress(raw);
       this.sessionData.verifiedAddress = prop.formattedAddress;
       this.sessionData.propertyName = prop.propertyName;
@@ -7862,11 +8495,18 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       this.sessionData.isPre1972 = prop.isPre1972;
       this.sessionData.slatDeckRisk = prop.slatDeckRisk;
       this.sessionData.countyService = prop.countyService;
-      this.sessionData.addressConfirmed = true;
+      const digitSpelledAddress = prop.formattedAddress.replace(/\b\d+\b/g, m => m.split('').join(', '));
+      const propTypeInstruction = prop.isCommercial
+        ? `ENRICHMENT NOTICE: Satellite & property mapping identifies this as ${prop.propertyTypeLabel}. Read back using individual digits (~15% slower): "I have ${digitSpelledAddress}—looking at our property map, it shows as ${prop.propertyTypeLabel}, does that match your property?"`
+        : `Read back the formatted address "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (e.g. "I have ${digitSpelledAddress}—does that match your property?"). Deliver this address readback approximately 15% slower with calm clarity.`;
       return {
+        verified: prop.verified,
         formattedAddress: prop.formattedAddress,
         propertyName: prop.propertyName,
-        instructionsForHoney: `Read back the formatted address "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (e.g. "I have ${prop.formattedAddress.replace(/\b\d+\b/g, m => m.split('').join(', '))}—does that match your property?"). Deliver this address readback approximately 15% slower with calm clarity. As soon as confirmed or on your next turn, immediately return to your normal, lively, natural conversational speed!`,
+        propertyType: prop.propertyType || 'residential',
+        propertyTypeLabel: prop.propertyTypeLabel || 'a single-family residence',
+        isCommercial: !!prop.isCommercial,
+        instructionsForHoney: propTypeInstruction,
         weatherSummary: prop.weatherSummary,
         inServiceArea: true,
         roofType: prop.roofType || 'Asphalt Architectural Shingle',
@@ -7882,8 +8522,9 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       };
     }
     if (name === 'get_available_windows') {
-      const targetDate = args?.targetDate || 'tomorrow';
-      const windows = await fetchAvailableCalendarWindows(targetDate);
+      const callerCityOrAddress = this.sessionData.verifiedAddress || args?.propertyAddress || 'South Jordan';
+      const windows = await fetchAvailableCalendarWindows(args?.targetDate, callerCityOrAddress);
+      this.sessionData.selectedDate = windows.targetDate;
       return {
         targetDate: windows.targetDate,
         windows: windows.windows,
@@ -7891,11 +8532,138 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       };
     }
     if (name === 'book_inspection') {
+      if (args?.addressConfirmed !== undefined) this.sessionData.addressConfirmed = Boolean(args.addressConfirmed);
+      const simPhone = `SIM_WEB_${this.sessionId}`;
+      const bookingResult = await executeInspectionBooking({
+        callerName: args?.callerName || this.sessionData.callerName || 'Web Tester',
+        customerPhone: simPhone,
+        customerEmail: args?.customerEmail || null,
+        propertyAddress: args?.propertyAddress || this.sessionData.verifiedAddress || 'Address on file',
+        inspectionSlot: args?.inspectionSlot || 'Tomorrow Morning (8 AM - 11 AM)',
+        targetDate: args?.targetDate || this.sessionData.selectedDate,
+        deferCustomerSms: true,
+        projectScope: args?.projectScope || 'Certified Roof Inspection'
+      });
+      this.sessionData.lastBookedCalendarEvent = {
+        eventId: bookingResult.eventId || null,
+        calendarId: bookingResult.calendarId || INSPECTION_CALENDAR_ID,
+        specialistEmail: 'michael@rhiveconstruction.com',
+        specialistCell: MICHAEL_CELL,
+        slotSpoken: bookingResult.inspectionSlot,
+        eventTitle: bookingResult.eventTitle,
+        callerName: args?.callerName || 'Web Tester',
+        customerPhone: simPhone,
+        eventType: 'inspection'
+      };
       return {
         booked: true,
+        simulated: true,
+        mode: 'web_voice_preview',
         callerName: args?.callerName || 'Web Tester',
-        inspectionSlot: args?.inspectionSlot || 'Tomorrow Morning (9 AM - 12 PM)',
-        confirmation: 'Inspection booked successfully in RHIVE Calendar engine.'
+        inspectionSlot: bookingResult.inspectionSlot,
+        targetDate: bookingResult.targetDate,
+        startISO: bookingResult.startISO,
+        endISO: bookingResult.endISO,
+        duration: bookingResult.duration,
+        confirmation: `[Web Voice Preview] Inspection slot simulated for ${bookingResult.inspectionSlot} (${bookingResult.duration || '1 Hour'}).`
+      };
+    }
+    if (name === 'dispatch_emergency_crew') {
+      const callerName = args?.callerName || this.sessionData.callerName || 'Web Tester';
+      const propertyAddress = args?.propertyAddress || this.sessionData.verifiedAddress || '';
+      if (propertyAddress) this.sessionData.verifiedAddress = propertyAddress;
+      this.sessionData.outcome = 'emergency';
+      this.sessionData.isEmergency = true;
+      this.sessionData.leadType = 'emergency_leak_dispatch';
+      return {
+        dispatched: true,
+        simulated: true,
+        crewStatus: `[Web Voice Preview] Emergency rapid-response dispatch simulated for ${callerName}${propertyAddress ? ` at ${propertyAddress}` : ''}.`
+      };
+    }
+    if (name === 'check_specialist_availability') {
+      const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && this.sessionData.targetSpecialist?.toLowerCase().includes('kara'));
+      const specialistEmail = isKara ? 'kara@rhiveconstruction.com' : 'michael@rhiveconstruction.com';
+      const slots = await findSpecialistAvailableSlots(specialistEmail, {
+        requestedDay: args?.preferredDay,
+        requestedTime: args?.preferredTime
+      });
+      const topSlots = slots.slice(0, 3);
+      const targetLabel = this.sessionData.targetEntity || (isKara ? 'our operations team' : 'our project design team');
+      const spokenEntity = targetLabel.startsWith('our ') ? targetLabel.charAt(0).toUpperCase() + targetLabel.slice(1) : targetLabel;
+      return {
+        available: topSlots.length > 0,
+        specialist: isKara ? 'Kara Robinson' : 'Michael Robinson',
+        slots: topSlots,
+        spoken: `${spokenEntity} is open ${topSlots.map(s => s.spoken).join(', or ')}. Which of those works best for you?`
+      };
+    }
+    if (name === 'schedule_callback') {
+      const isKara = args?.targetSpecialist === 'kara';
+      const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
+      const simPhone = `SIM_WEB_${this.sessionId}`;
+      const bookRes = await executeCallbackBooking({
+        callerName: args?.callerName || this.sessionData.callerName || 'Web Tester',
+        customerPhone: simPhone,
+        customerEmail: args?.customerEmail || null,
+        targetSpecialist,
+        reason: args?.reason || 'Web voice callback inquiry',
+        project: args?.project || this.sessionData.verifiedAddress || '',
+        preferredTimeSlot: args?.preferredTimeSlot || null,
+        companyName: args?.companyName || this.sessionData.companyName || '',
+        invoiceNumber: args?.invoiceNumber || this.sessionData.invoiceNumber || ''
+      });
+      this.sessionData.lastBookedCalendarEvent = {
+        eventId: bookRes.eventId || null,
+        calendarId: bookRes.calendarId,
+        specialistEmail: bookRes.specialistEmail,
+        specialistCell: bookRes.specialistCell,
+        slotSpoken: bookRes.slotSpoken,
+        eventTitle: bookRes.eventTitle,
+        callerName: args?.callerName || 'Web Tester',
+        customerPhone: simPhone,
+        eventType: 'callback'
+      };
+      return {
+        scheduled: true,
+        simulated: true,
+        specialist: targetSpecialist,
+        slot: bookRes.slotSpoken,
+        message: `[Web Voice Preview] Scheduled for ${bookRes.slotSpoken}.`
+      };
+    }
+    if (name === 'update_callback_details') {
+      const details = String(args?.details || '').trim();
+      if (!this.sessionData.lastBookedCalendarEvent) {
+        return { updated: false, error: 'No booked calendar event found in this web voice session.' };
+      }
+      this.sessionData.callbackNotes = [this.sessionData.callbackNotes, details].filter(Boolean).join('\n');
+      return {
+        updated: true,
+        simulated: true,
+        slot: this.sessionData.lastBookedCalendarEvent.slotSpoken,
+        details,
+        confirmation: `[Web Voice Preview] Calendar event details updated for ${this.sessionData.lastBookedCalendarEvent.slotSpoken}.`
+      };
+    }
+    if (name === 'request_kara_text') {
+      const isKara = args?.targetSpecialist === 'kara';
+      const targetEntity = args?.targetEntity || (isKara ? 'our operations team' : 'our project design team');
+      return {
+        textRequested: true,
+        simulated: true,
+        targetEntity,
+        instruction: `Confirm warmly that ${targetEntity} has sent a text thread right over, then ask: "Is there anything else I can assist you with today?"`
+      };
+    }
+    if (name === 'take_message') {
+      const isKara = args?.targetSpecialist === 'kara';
+      const targetEntity = isKara ? 'our operations team' : 'our project design team';
+      return {
+        delivered: true,
+        simulated: true,
+        recipient: targetEntity,
+        confirmation: `Note logged for ${targetEntity}. Follow-up text queued for ~45 seconds after wrap-up.`
       };
     }
     if (name === 'update_caller_profile') {
@@ -7910,6 +8678,8 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       };
     }
     if (name === 'transfer_to_specialist') {
+      this.sessionData.targetSpecialist = args?.targetSpecialist === 'kara' ? 'Kara Robinson' : 'Michael Robinson';
+      this.sessionData.targetEntity = args?.departmentName || (args?.targetSpecialist === 'kara' ? 'our operations team' : 'our project design team');
       return {
         status: 'simulated_transfer',
         message: `Web Voice Mode: Handoff to ${args?.targetSpecialist || args?.departmentName || 'Specialist'} simulated with context.`
@@ -8143,7 +8913,7 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
     lineName = 'Kara Work (+1 801-441-0024)';
     lineShort = 'Kara Work (801-441)';
   } else if (combinedNums.includes('8676637')) {
-    lineName = 'Honey AI Concierge (+1 839-867-6637)';
+    lineName = 'Honey AI Roof Specialist (+1 839-867-6637)';
     lineShort = 'Honey AI (839-867)';
     isWorkCell = false;
   } else if (combinedNums.includes('7833317')) {
@@ -8209,7 +8979,7 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
       intent: 'EXECUTIVE_BRIDGE',
       summary: 'Direct executive bridge & field inspection verification on Michael Robinson Google Fi line for 9420 S Granite Ridge Rd.',
       suggested_sms: 'Hi Michael, we are messaging to confirm the field inspection and 38-square Owens Corning Duration delivery review at 9420 S Granite Ridge Rd, Sandy for Friday at 10:30 AM. - RHIVE Roofing',
-      transcript: `[00:01] Honey (AI Concierge): "Thank you for calling RHIVE Construction! This is Honey, your roofing concierge."\n[00:06] Michael Robinson: "Checking the Sandy residential roof inspection notes and ridge cap measurements."\n[00:13] Honey (AI Concierge): "I have the Chad Evenhuis Sandy folder open with 38 squares of Owens Corning Duration."`
+      transcript: `[00:01] Honey (AI Roof Specialist): "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"\n[00:06] Michael Robinson: "Checking the Sandy residential roof inspection notes and ridge cap measurements."\n[00:13] Honey (AI Roof Specialist): "I have the Chad Evenhuis Sandy folder open with 38 squares of Owens Corning Duration."`
     },
     '8015550192': {
       name: 'Chad Evenhuis',
@@ -8868,10 +9638,36 @@ app.all(['/api/telephony/calls/:callSid/suggest-sms', '/api/mobile/calls/:callSi
   }
 });
 
+async function loadVerificationSessionWithFallback(code) {
+  const cleanCode = String(code || '').toLowerCase().trim();
+  if (!cleanCode) return null;
+  let entry = verificationSessions.get(cleanCode) || null;
+  if (!entry) {
+    try {
+      const db = initFirestore();
+      if (db) {
+        const doc = await db.collection('verification_requests').doc(`CODE_${cleanCode}`).get();
+        if (doc && doc.exists) {
+          entry = doc.data();
+          if (entry) {
+            verificationSessions.set(cleanCode, entry);
+            if (entry.phone) {
+              verificationSessions.set(String(entry.phone).replace(/[^0-9]/g, ''), entry);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[Firestore Verification Session Lookup Note]', e.message);
+    }
+  }
+  return entry;
+}
+
 // Domain Short Link Route: /v/:code
-app.get('/v/:code', (req, res) => {
+app.get('/v/:code', async (req, res) => {
   const code = (req.params.code || '').toLowerCase().trim();
-  const entry = verificationSessions.get(code);
+  const entry = await loadVerificationSessionWithFallback(code);
   if (!entry) {
     return res.redirect('/verify?session=' + encodeURIComponent(code));
   }
@@ -8882,9 +9678,9 @@ app.get('/v/:code', (req, res) => {
 });
 
 // Verification Session Status Polling / Real-Time Sync
-app.get('/api/verify/session/:code', (req, res) => {
+app.get('/api/verify/session/:code', async (req, res) => {
   const code = (req.params.code || '').toLowerCase().trim();
-  const entry = verificationSessions.get(code);
+  const entry = await loadVerificationSessionWithFallback(code);
   if (!entry) {
     return res.json({ found: false, expired: false, status: 'unknown' });
   }
@@ -9548,6 +10344,9 @@ app.all(['/twiml/honey-outbound', '/twiml-honey-outbound'], (req, res) => {
   const target = req.query.target || req.body.To || req.body.to || '';
   const callerName = req.query.name || req.body.callerName || 'Homeowner';
   const host = req.get('host') || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+  const wsProto = (process.env.NODE_ENV === 'test' || host.includes('localhost')) ? 'ws' : 'wss';
+  const httpProto = (process.env.NODE_ENV === 'test' || host.includes('localhost')) ? 'http' : 'https';
+  const fallbackUrl = `${httpProto}://${escapeXml(host)}/voice-stream-fallback?callSid=${encodeURIComponent(callSid)}&amp;caller=${encodeURIComponent(target)}`;
 
   console.log(`[TwiML Honey Outbound] Connecting answered call ${callSid} to Honey Media Stream. Target: ${target}`);
 
@@ -9555,16 +10354,17 @@ app.all(['/twiml/honey-outbound', '/twiml-honey-outbound'], (req, res) => {
   res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
-    <Stream url="wss://${host}/media-stream">
-      <Parameter name="caller" value="${target}"/>
-      <Parameter name="callSid" value="${callSid}"/>
+    <Stream url="${wsProto}://${escapeXml(host)}/media-stream">
+      <Parameter name="caller" value="${escapeXml(target)}"/>
+      <Parameter name="callSid" value="${escapeXml(callSid)}"/>
       <Parameter name="isOutboundHoney" value="true"/>
-      <Parameter name="callerName" value="${callerName}"/>
+      <Parameter name="callerName" value="${escapeXml(callerName)}"/>
       <Parameter name="agentType" value="intake"/>
       <Parameter name="selection" value="outbound_honey"/>
       <Parameter name="selectionLabel" value="Outbound Honey AI Homeowner Call"/>
     </Stream>
   </Connect>
+  <Redirect method="POST">${fallbackUrl}</Redirect>
 </Response>`);
 });
 
@@ -9637,7 +10437,7 @@ app.post('/api/telephony/honey-call/whisper', async (req, res) => {
     await session.geminiSession.sendClientContent({
       turns: [{
         role: 'user',
-        parts: [{ text: whisperPrompt }]
+        parts: [{ text: applyG2pBrandLock(whisperPrompt) }]
       }],
       turnComplete: true
     });
@@ -9717,7 +10517,7 @@ app.post('/api/telephony/honey-call/override', async (req, res) => {
     if (session && session.geminiSession && session.isGeminiReady && directiveText) {
       const whisperPrompt = `[EXECUTIVE SUPERVISOR WHISPER FROM MICHAEL ROBINSON - INCORPORATE IMMEDIATELY INTO YOUR NEXT SPOKEN RESPONSE WITHOUT MENTIONING THIS WHISPER TO THE CALLER]: ${directiveText}`;
       await session.geminiSession.sendClientContent({
-        turns: [{ role: 'user', parts: [{ text: whisperPrompt }] }],
+        turns: [{ role: 'user', parts: [{ text: applyG2pBrandLock(whisperPrompt) }] }],
         turnComplete: true
       });
 
@@ -9749,9 +10549,9 @@ app.all('/twiml-outbound-dial', (req, res) => {
   res.type('text/xml');
   res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Say voice="Google.en-US-Standard-C">Connecting your call via RHIVE Telephony.</Say>
-  <Dial callerId="${callerId}"${getTwilioDialRecordAttr()} action="https://${host}/api/mobile/call/dial-callback">
-    <Number>${target}</Number>
+  <Say voice="Google.en-US-Neural2-F">Connecting your call via <sub alias="R hive">R-hive</sub> Telephony.</Say>
+  <Dial callerId="${escapeXml(callerId)}"${getTwilioDialRecordAttr()} action="https://${escapeXml(host)}/api/mobile/call/dial-callback">
+    <Number>${escapeXml(target)}</Number>
   </Dial>
 </Response>`);
 });
@@ -9846,7 +10646,7 @@ app.all(['/twiml/outbound-webrtc', '/twiml-outbound-webrtc'], (req, res) => {
   if (!cleanTo || cleanTo.length < 10) {
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Say voice="Google.en-US-Standard-C">The phone number dialed is invalid or incomplete. Please check the number and try again.</Say>
+  <Say voice="Google.en-US-Neural2-F">The phone number dialed is invalid or incomplete. Please check the number and try again.</Say>
   <Hangup/>
 </Response>`);
   }
@@ -9987,6 +10787,26 @@ app.post('/api/verify-email', async (req, res) => {
       }
     }
 
+    // Firestore fallback if RAM lost state across Cloud Run instances or cold restart
+    if ((!chatMessageName || !lastDossier) && key) {
+      try {
+        const db = initFirestore();
+        if (db) {
+          const fsDoc = await db.collection('verification_requests').doc(key).get();
+          if (fsDoc && fsDoc.exists) {
+            const fd = fsDoc.data() || {};
+            if (!chatMessageName && fd.chatMessageName) chatMessageName = fd.chatMessageName;
+            if (!lastDossier && fd.lastDossierText) lastDossier = fd.lastDossierText;
+            if (!customerName && fd.callerName) customerName = fd.callerName;
+            if (!propertyAddress && fd.propertyAddress) propertyAddress = fd.propertyAddress;
+            if (!callSid && fd.callSid) callSid = fd.callSid;
+          }
+        }
+      } catch (fsLookupErr) {
+        console.warn('[Firestore verify-email fallback Note]', fsLookupErr.message);
+      }
+    }
+
     try {
       await verificationsRepository.completeVerification(key, {
         email,
@@ -10010,41 +10830,54 @@ app.post('/api/verify-email', async (req, res) => {
       console.warn('[Firestore Update Error]', fsErr.message);
     }
 
-    // Option A: Single Spot Call Info — Patch existing Google Chat card in place (ZERO new messages, ZERO replies!)
-    if (chatMessageName) {
-      let patchedDossier = lastDossier || '';
-      const intakeSummary = `\n📋 *CUSTOMER DIGITAL INTAKE SPECS:*\n` +
-        (addressModified ? `• 📍 Property Address: ${propertyAddress} (✏️ Updated by Customer)\n` : '') +
-        `• Property Classification: ${propertyType || 'Residential Home'}\n` +
-        `• Primary Scope: ${projectScope || 'Full Roof Replacement'}\n` +
-        (videoCallInspection && videoCallInspection.includes('Yes') ? `• 📱 Remote Inspection: 📹 YES (15-Min Remote Video Call Requested)\n` : '') +
-        `• Solar Panels: ${solarStatus || 'No Solar'}\n` +
-        `• Skylights: ${skylights || 'No Skylights'}\n` +
-        `• Old Equipment: ${equipmentRemoval || 'Everything Staying'}\n` +
-        `• Existing Layers: ${shingleLayers || '1 Layer (Single Layer)'}\n` +
-        `• Gutters & Drainage: ${gutterScope || 'Existing Gutters OK'}\n` +
-        `• Winter Ice Dams: ${iceDams || 'No Ice Dam Issues'}\n` +
-        `• Selected Priority: ${priority || 'Max Warranty'}` +
-        (notes ? `\n• Special Notes: ${notes}` : '');
+    // Option A: Single Spot Call Info — Patch existing Google Chat card in place (or post new card + Michael alert if null)
+    const intakeSummary = `\n📋 *CUSTOMER DIGITAL INTAKE SPECS:*\n` +
+      (addressModified ? `• 📍 Property Address: ${propertyAddress} (✏️ Updated by Customer)\n` : '') +
+      `• Property Classification: ${propertyType || 'Residential Home'}\n` +
+      `• Primary Scope: ${projectScope || 'Full Roof Replacement'}\n` +
+      (videoCallInspection && videoCallInspection.includes('Yes') ? `• 📱 Remote Inspection: 📹 YES (15-Min Remote Video Call Requested)\n` : '') +
+      `• Solar Panels: ${solarStatus || 'No Solar'}\n` +
+      `• Skylights: ${skylights || 'No Skylights'}\n` +
+      `• Old Equipment: ${equipmentRemoval || 'Everything Staying'}\n` +
+      `• Existing Layers: ${shingleLayers || '1 Layer (Single Layer)'}\n` +
+      `• Gutters & Drainage: ${gutterScope || 'Existing Gutters OK'}\n` +
+      `• Winter Ice Dams: ${iceDams || 'No Ice Dam Issues'}\n` +
+      `• Selected Priority: ${priority || 'Max Warranty'}` +
+      (notes ? `\n• Special Notes: ${notes}` : '');
 
-      if (patchedDossier) {
-        if (patchedDossier.includes('Intake Verification:')) {
-          patchedDossier = patchedDossier.replace(/Intake Verification:.*\n/i, `Intake Verification: ✅ VERIFIED BY CUSTOMER (${email})\n`);
-        } else if (patchedDossier.includes('👤 Customer / Caller:')) {
-          patchedDossier = patchedDossier.replace(/(👤 Customer \/ Caller:[^\n]+)/, `$1\n📧 Verified Customer Email: ${email.toLowerCase()}`);
-        } else {
-          patchedDossier = `📧 Verified Customer Email: ${email.toLowerCase()}\n` + patchedDossier;
-        }
-        patchedDossier += intakeSummary;
+    let patchedDossier = lastDossier || '';
+    if (patchedDossier) {
+      if (patchedDossier.includes('Intake Verification:')) {
+        patchedDossier = patchedDossier.replace(/Intake Verification:.*\n/i, `Intake Verification: ✅ VERIFIED BY CUSTOMER (${email})\n`);
+      } else if (patchedDossier.includes('👤 Customer / Caller:')) {
+        patchedDossier = patchedDossier.replace(/(👤 Customer \/ Caller:[^\n]+)/, `$1\n📧 Verified Customer Email: ${email.toLowerCase()}`);
       } else {
-        patchedDossier = `*📋 RHIVE CERTIFIED QUOTE REQUEST [✅ VERIFIED]*\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n👤 Customer: ${customerName || 'Homeowner'} (${phone || 'N/A'})\n📍 Property: ${propertyAddress || 'Utah Property'}\n📧 Verified Email: ${email}\n⏱️ 10-Min Follow-up Timer: Cancelled` + intakeSummary;
+        patchedDossier = `📧 Verified Customer Email: ${email.toLowerCase()}\n` + patchedDossier;
       }
+      patchedDossier += intakeSummary;
+    } else {
+      patchedDossier = `*📋 RHIVE CERTIFIED QUOTE REQUEST [✅ VERIFIED]*\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n👤 Customer: ${customerName || 'Homeowner'} (${phone || 'N/A'})\n📍 Property: ${propertyAddress || 'Utah Property'}\n📧 Verified Email: ${email}\n⏱️ 10-Min Follow-up Timer: Cancelled` + intakeSummary;
+    }
 
+    if (chatMessageName) {
       await patchGoogleChatMessage({
         messageName: chatMessageName,
         text: patchedDossier,
         title: '📞 RHIVE Call Completed & Lead Archived [✅ INTAKE VERIFIED]'
       });
+    } else if (!isSimulationOrTest(phone || key)) {
+      const chatRes = await postGoogleChat(
+        patchedDossier.replace(/\n/g, '<br>'),
+        '📞 RHIVE Project Verification Completed [✅ VERIFIED]'
+      );
+      if (chatRes?.messageName && key) {
+        safeUpsert('verification_requests', key, {
+          chatMessageName: chatRes.messageName,
+          lastDossierText: patchedDossier
+        }).catch(() => {});
+      }
+      const staffAlert = `✅ QUOTE INTAKE VERIFIED:\n👤 ${customerName || 'Homeowner'} (${phone || key})\n📍 ${propertyAddress || 'Utah Property'}\n📧 ${email}\n🏠 ${projectScope || 'Full Roof Replacement'}`;
+      sendStaffAlertSms(MICHAEL_CELL, staffAlert, 'verify_email_fallback').catch(() => {});
     }
 
     return res.json({ 
@@ -12244,9 +13077,16 @@ app.get('/audio/whisper/:clipId.wav', (req, res) => {
 // RHIVE OPTION-SPECIFIC HOLD MUSIC STREAMING & TWIML ENDPOINTS
 // ============================================================================
 
+function normalizeHoldMusicOption(rawOpt) {
+  const parsed = parseInt(String(rawOpt || '1'), 10) || 1;
+  if (parsed === 5) return 3; // IVR Option 5 (Operations/Billing) -> Option 3 hold track
+  if ([1, 2, 3, 4].includes(parsed)) return parsed;
+  return 1;
+}
+
 // 1. Clean Audio Stream Endpoint: Serves static MP3 audio directly
 app.get('/audio/hold-audio', (req, res) => {
-  const opt = parseInt(req.query.option || '1', 10) || 1;
+  const opt = normalizeHoldMusicOption(req.query.option);
   const suffix = opt === 1 ? 'quotes' : (opt === 2 ? 'emergency' : (opt === 3 ? 'operations' : 'trade'));
   const mp3Path = path.join(__dirname, 'audio', `rhive_hold_option${opt}_${suffix}.mp3`);
   if (fs.existsSync(mp3Path)) {
@@ -12266,7 +13106,7 @@ app.get('/audio/hold-audio', (req, res) => {
 // 2. Hold Music TwiML Endpoint for Twilio Conference waitUrl
 app.all(['/hold-music', '/hold-groove'], (req, res) => {
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
-  const opt = parseInt(req.query.option || req.body.option || '1', 10) || 1;
+  const opt = normalizeHoldMusicOption(req.query.option || req.body.option);
   const callSid = req.query.callSid || req.body.CallSid || req.body.callSid || '';
   const suffix = opt === 1 ? 'quotes' : (opt === 2 ? 'emergency' : (opt === 3 ? 'operations' : 'trade'));
   const mp3Url = `https://${host}/audio/rhive_hold_option${opt}_${suffix}.mp3`;
@@ -12307,9 +13147,9 @@ app.get('/audio/voices/:voiceFile', (req, res) => {
 });
 
 app.get('/audio/rhive_hold_option:opt.:ext', (req, res) => {
-  const opt = req.params.opt;
+  const opt = normalizeHoldMusicOption(req.params.opt);
   const ext = req.params.ext.toLowerCase();
-  const suffix = opt === '1' ? 'quotes' : (opt === '2' ? 'emergency' : (opt === '3' ? 'operations' : 'trade'));
+  const suffix = opt === 1 ? 'quotes' : (opt === 2 ? 'emergency' : (opt === 3 ? 'operations' : 'trade'));
   const filename = `rhive_hold_option${opt}_${suffix}.${ext}`;
   const filePath = path.join(__dirname, 'audio', filename);
 
@@ -12349,9 +13189,9 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
     res.type('text/xml');
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Standard-C">Connecting you directly to RHIVE Construction.</Say>
+    <Say voice="Google.en-US-Neural2-F">Connecting you directly to <sub alias="R hive">R-hive</sub> Construction.</Say>
     <Dial callerId="${escapeXml(caller)}"${getTwilioDialRecordAttr()} timeout="30">
-        <Number>${MICHAEL_CELL}</Number>
+        <Number>${escapeXml(MICHAEL_CELL)}</Number>
     </Dial>
 </Response>`);
   }
@@ -12464,12 +13304,10 @@ app.all('/voice-stream-fallback', async (req, res) => {
   const safeCallerParam = encodeURIComponent(caller);
   return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="dtmf speech" numDigits="1" timeout="6" speechTimeout="auto" action="https://${host}/fallback-decision?callerPhone=${safeCallerParam}&amp;reason=Inbound+Roofing+Inquiry" method="POST">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi! Thanks for calling <sub alias="R hive">R-hive</sub> Construction Roofing Specialists! Press 1 or say callback to lock in an immediate call with our project specialist, press 2 to leave your property address and note, or press 3 and we will text you right now!</Say>
+    <Gather input="dtmf speech" numDigits="1" timeout="6" speechTimeout="1" action="https://${host}/fallback-decision?callerPhone=${safeCallerParam}&amp;reason=Inbound+Roofing+Inquiry" method="POST">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi! Thanks for calling <sub alias="R hive">R-hive</sub> Construction Roofing Specialists! Press 1 or say callback to lock in a 15-minute call, press 2 to leave your property address and note, or press 3 and we will text you right now!</Say>
     </Gather>
-    <Dial callerId="${escapeXml(TWILIO_NUMBER)}"${getTwilioDialRecordAttr()} timeout="22" action="https://${host}/transfer-completed?callerPhone=${safeCallerParam}&amp;reason=Direct+Rescue+Bridge">
-        <Number>${MICHAEL_CELL}</Number>
-    </Dial>
+    <Redirect method="POST">https://${host}/fallback-decision?callerPhone=${safeCallerParam}&amp;reason=Inbound+Roofing+Inquiry&amp;Digits=2</Redirect>
 </Response>`);
 });
 
@@ -12487,9 +13325,15 @@ app.all('/ivr-select', (req, res) => {
 
   res.type('text/xml');
 
-  // Option 9: Repeat Menu
+  // Option 9: Repeat Menu (re-prompts 1-5 choices back into /ivr-select without looping /twiml)
   if (rawDigits === '9' || /repeat|menu|again/i.test(speech)) {
-    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Redirect>/twiml?ambient=' + escapeXml(ambientMode) + '</Redirect></Response>');
+    return res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Gather input="dtmf speech" numDigits="1" timeout="6" speechTimeout="1" action="/ivr-select?ambient=${escapeXml(ambientMode)}" method="POST">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>For a roof quote or inspection, press 1. For an active leak emergency, press 2. For commercial roofing, press 3. For storm or insurance claims, press 4. For billing or operations, press 5.</Say>
+    </Gather>
+    <Redirect method="POST">/twiml?ambient=${escapeXml(ambientMode)}</Redirect>
+</Response>`);
   }
 
   let selection = '1';
@@ -12505,19 +13349,20 @@ app.all('/ivr-select', (req, res) => {
   } else if (rawDigits === '4' || /four|insurance|claim|adjuster|storm|wind|hail/i.test(speech)) {
     selection = '4';
     selectionLabel = 'insurance storm restoration';
-  } else if (rawDigits === '5' || /five|billing|payable|receivable|invoice|vendor|supplier|accounting|operation|kara|carrie/i.test(speech)) {
+  } else if (rawDigits === '5' || /five|billing|payable|receivable|invoice|vendor|supplier|accounting|operation|kara|carrie|cara/i.test(speech)) {
     selection = '5';
-    selectionLabel = 'billing, accounts payable and operations with Kara';
+    selectionLabel = 'billing, accounts payable and operations';
   }
 
   const cloudRunHost = 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
   const directHost = (process.env.NODE_ENV === 'test' || host.includes('localhost')) ? host : cloudRunHost;
   const ringAudioUrl = 'https://' + directHost + '/audio/transfer_ring.wav';
   const wsUrl = (directHost.includes('localhost') ? 'ws://' : 'wss://') + directHost + '/media-stream';
+  const fallbackUrl = 'https://' + directHost + '/voice-stream-fallback?callSid=' + encodeURIComponent(callSid) + '&amp;caller=' + encodeURIComponent(caller);
 
   console.log('[IVR Select] Transferring Call ' + callSid + ' to Honey (Option ' + selection + ': ' + selectionLabel + '). Playing PBX transfer rings first: ' + ringAudioUrl);
 
-  // Play realistic PBX transfer ring (2 rings, ~4.2s), then stream into Honey Live
+  // Play realistic PBX transfer ring, then stream into Honey Live with zero-dead-air fallback
   return res.send('<?xml version="1.0" encoding="UTF-8"?>\n' +
 '<Response>\n' +
 '    <Play>' + ringAudioUrl + '</Play>\n' +
@@ -12531,6 +13376,7 @@ app.all('/ivr-select', (req, res) => {
 '            <Parameter name="ambient" value="' + escapeXml(ambientMode) + '" />\n' +
 '        </Stream>\n' +
 '    </Connect>\n' +
+'    <Redirect method="POST">' + fallbackUrl + '</Redirect>\n' +
 '</Response>');
 });
 
@@ -12610,6 +13456,7 @@ app.all('/screen-whisper', async (req, res) => {
     ? `, regarding project at ${escapeXml(formatAcronymsForTts(propertyAddress))}`
     : '';
   const ttsReason = escapeXml(formatAcronymsForTts(reason));
+  const reasonClause = (reason && !/^(your call|their call)$/i.test(String(reason).trim())) ? ` regarding ${ttsReason}` : '';
   const vipClause = vipNote ? ` ${escapeXml(formatAcronymsForTts(vipNote))}` : '';
   const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
 
@@ -12622,7 +13469,7 @@ app.all('/screen-whisper', async (req, res) => {
   params.set('conf', confName);
   params.set('callSid', callSid);
   const actionUrl = `/screen-decision?${params.toString().replace(/&/g, '&amp;')}`;
-  const fullBriefingSay = `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. ${callLeadIn} ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line regarding ${ttsReason}.${vipClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>`;
+  const fullBriefingSay = `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. ${callLeadIn} ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line${reasonClause}.${vipClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>`;
 
   let primaryWhisperTag = fullBriefingSay;
   const forceFlashTts = String(req.query.tts || '') === 'flash';
@@ -12651,16 +13498,16 @@ app.all('/screen-whisper', async (req, res) => {
   // + 30s of live mobile phone ringing complete without cutting off Kara or Michael before they answer.
   return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
         ${primaryWhisperTag}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
         ${fullBriefingSay}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
         ${fullBriefingSay}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard" action="${actionUrl}" method="POST" timeout="6">
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard" action="${actionUrl}" method="POST" timeout="6">
         <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say connect or press 1 to accept the call from ${ttsCallerName}, or say reject, deny, or press 2 to send them to callback options.</Say>
     </Gather>
     <Redirect>${actionUrl}&amp;noAnswer=true</Redirect>
@@ -12669,7 +13516,7 @@ app.all('/screen-whisper', async (req, res) => {
 
 // 2. Screen Decision Endpoint: 4-Branch Intelligent Router
 //   Branch 1: JustCall Pre-Ring PBX Announcement ("Connecting to Kara... calls may be recorded") -> Absorb & continue ringing
-//   Branch 2: Specialist Accepts (1 / "connect" / "accept" / "take it" / "yes") -> Bridge into Conference
+//   Branch 2: Specialist Accepts (1 / "connect" / "accept" / "take it" / "yes") -> Instant Direct Conference Bridge
 //   Branch 3: Specialist Answered Phone ("Hello?" / "Who is it?" / "What's going on?" / "What's their phone number?") -> Interactive AI briefing while caller stays on hold
 //   Branch 4: Explicit Reject / Deny / Disregard (2 / "reject" / "deny" / "disregard" / "decline" / "busy"), Voicemail, or Timeout -> Pull caller off hold immediately back to Honey (/transfer-fallback)
 app.all('/screen-decision', async (req, res) => {
@@ -12684,6 +13531,7 @@ app.all('/screen-decision', async (req, res) => {
   const invoiceNumber = req.query.invoiceNumber || req.body.invoiceNumber || '';
   const reason = req.query.reason || req.body.reason || 'their call';
   const vipNote = req.query.vipNote || req.body.vipNote || '';
+  const isAfterHours = String(req.query.afterHours || req.body.afterHours || '') === 'true';
   const propertyAddress = req.query.propertyAddress || req.body.propertyAddress || '';
   const targetSpecialist = req.query.target || req.body.target || 'Specialist';
   const isKara = targetSpecialist.toLowerCase().includes('kara');
@@ -12691,7 +13539,7 @@ app.all('/screen-decision', async (req, res) => {
   const retryCount = parseInt(req.query.retry || '0', 10) || 0;
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
 
-  console.log(`[Screen Decision] Recipient input: Digits="${digits}", Speech="${speech}", Retry=${retryCount}, NoAnswer=${req.query.noAnswer}, Conf="${confName}", CallSid="${callSid}"`);
+  console.log(`[Screen Decision] Recipient input: Digits="${digits}", Speech="${speech}", Retry=${retryCount}, AfterHours=${isAfterHours}, NoAnswer=${req.query.noAnswer}, Conf="${confName}", CallSid="${callSid}"`);
 
   res.type('text/xml');
 
@@ -12737,7 +13585,7 @@ app.all('/screen-decision', async (req, res) => {
 
   // 4. Explicit Decline / Disregard / Reject / Deny (Press 2 or say reject / deny / disregard / decline / busy / voicemail / no)
   const isExplicitDecline = (digits !== '' && digits !== '1') ||
-    /\b(2|two|reject|rejected|deny|denied|refuse|decline|disregard|ignore|pass|busy|voicemail|can't|cannot|not right now|not available|no thanks|nope|don't connect|do not connect|send a text|take a message|tied up)\b/i.test(speech);
+    /\b(2|two|reject|rejected|deny|denied|refuse|decline|disregard|ignore|busy|voicemail|cannot|not right now|not available|no thanks|nope|don't connect|do not connect|send a text|take a message|tied up)\b/i.test(speech);
 
   const isNoAnswerTimeout = req.query.noAnswer === 'true' || String(req.body.noAnswer || '') === 'true';
 
@@ -12745,20 +13593,17 @@ app.all('/screen-decision', async (req, res) => {
     if (callSid) {
       runtimeState.markTransferAccepted(callSid, confName);
     }
-    console.log(`[Screen Decision] ✅ Specialist accepted call! Playing ring-ring bridge earcon to caller ${callSid} & joining silent live conference: ${confName}`);
+    console.log(`[Screen Decision] ✅ Specialist accepted call! Bridging caller ${callSid} & specialist directly into live conference: ${confName}`);
 
-    // Move caller out of hold conference (RHIVE_HOLD_*) -> play 1.85s crisp "ring... ring..." earcon -> join silent live bridge (beep="false")!
+    // Instant live conference bridge for caller (no transfer_ring_bridge.wav 1.85s wait!)
     if (callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid)) {
       const qParamsStr = params.toString();
       const xmlQParams = qParamsStr.replace(/&/g, '&amp;');
       const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
       const callerBridgeTwiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Play>https://${host}/audio/transfer_ring_bridge.wav</Play>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
-        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>
-            ${confName}
-        </Conference>
+        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>${confName}</Conference>
     </Dial>
 </Response>`;
       axios.post(
@@ -12771,20 +13616,12 @@ app.all('/screen-decision', async (req, res) => {
           },
           timeout: 5000
         }
-      ).catch(err => console.warn('[Screen Decision Caller Ring-Bridge Redirect Warning]', err.message));
+      ).catch(err => console.warn('[Screen Decision Caller Direct Bridge Warning]', err.message));
     }
 
-    const connectClipId = (!isSyntheticCallSid(callSid) && process.env.NODE_ENV !== 'test')
-      ? getWhisperClipId('Connecting you now!')
-      : null;
-    const connectProto = host.includes('localhost') ? 'http' : 'https';
-    const connectPromptTag = (connectClipId && getWhisperClip(connectClipId))
-      ? `<Play>${connectProto}://${host}/audio/whisper/${connectClipId}.wav</Play>`
-      : `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Connecting you now!</Say>`;
-
+    // Instant live conference bridge for specialist (no "Connecting you now!" delay!)
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    ${connectPromptTag}
     <Dial>
         <Conference beep="false" endConferenceOnExit="true">${confName}</Conference>
     </Dial>
@@ -12804,20 +13641,22 @@ app.all('/screen-decision', async (req, res) => {
       ? `, regarding project at ${escapeXml(formatAcronymsForTts(propertyAddress))}`
       : '';
     const ttsReason = escapeXml(formatAcronymsForTts(reason));
+    const reasonClause = (reason && !/^(your call|their call)$/i.test(String(reason).trim())) ? ` regarding ${ttsReason}` : '';
     const vipClause = vipNote ? ` ${escapeXml(formatAcronymsForTts(vipNote))}` : '';
     const callerPhoneParam = req.query.callerPhone || req.body.callerPhone || '';
     const wantsNumber = /\b(number|phone|callback|caller id)\b/i.test(speech);
     const phoneClause = (wantsNumber && callerPhoneParam)
       ? ` Their phone number is ${escapeXml(callerPhoneParam.replace(/^\+1/, '').split('').join(' '))}.`
       : '';
+    const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
 
     console.log(`[Screen Decision] 🎙️ Specialist conversed: "${speech}" (Turn ${retryCount + 1}). Briefing specialist while caller stays on hold.`);
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline, take, busy, number, who is it" action="${retryActionUrl}" method="POST" timeout="10">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. I have ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line regarding ${ttsReason}.${vipClause}${phoneClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline, take, busy, number, who is it" action="${retryActionUrl}" method="POST" timeout="10">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. ${callLeadIn} ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line${reasonClause}.${vipClause}${phoneClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="auto" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline" action="${retryActionUrl}" method="POST" timeout="8">
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline" action="${retryActionUrl}" method="POST" timeout="8">
         <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say connect or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send to callback options.</Say>
     </Gather>
     <Redirect>${retryActionUrl}&amp;noAnswer=true</Redirect>
@@ -12828,7 +13667,7 @@ app.all('/screen-decision', async (req, res) => {
   // Immediately take caller off hold music and return them straight to Honey Live (/transfer-fallback) BEFORE hanging up screening leg!
   console.log(`[Screen Decision] Specialist rejected/declined, voicemail, or timed out (ExplicitDecline=${isExplicitDecline}, Voicemail=${isVoicemailGreeting}, NoAnswer=${isNoAnswerTimeout}). Pulling caller ${callSid} off hold straight back to Honey.`);
   const alreadyDisconnected = callSid ? (await runtimeState.isCallerDisconnected(callSid)) : false;
-  if (callSid && !alreadyDisconnected && !callSid.startsWith('SIM_') && !runtimeState.hasFallbackTriggered(callSid)) {
+  if (callSid && !alreadyDisconnected && !callSid.startsWith('SIM_') && !(await runtimeState.hasFallbackTriggered(callSid))) {
     runtimeState.markFallbackTriggered(callSid);
     const qParams = new URLSearchParams(req.query).toString();
     const xmlQParams = qParams.replace(/&/g, '&amp;');
@@ -12867,15 +13706,19 @@ app.all('/screen-status-callback', async (req, res) => {
   const callStatus = (req.body.CallStatus || req.query.CallStatus || '').toLowerCase();
   const callSid = req.query.callSid || '';
   const confName = req.query.conf || '';
-  const wasAccepted = await runtimeState.isTransferAccepted(callSid);
-  console.log(`[Screen Status Callback] Outbound screening call status: ${callStatus} for inbound call ${callSid} (Conf: ${confName}, Accepted: ${wasAccepted})`);
+  const [wasAccepted, alreadyDisconnected, alreadyFallback] = await Promise.all([
+    runtimeState.isTransferAccepted(callSid),
+    callSid ? runtimeState.isCallerDisconnected(callSid) : Promise.resolve(false),
+    callSid ? runtimeState.hasFallbackTriggered(callSid) : Promise.resolve(false)
+  ]);
+  console.log(`[Screen Status Callback] Outbound screening call status: ${callStatus} for inbound call ${callSid} (Conf: ${confName}, Accepted: ${wasAccepted}, Disconnected: ${alreadyDisconnected})`);
 
   const shouldPullCallerOffHold = (
     ['busy', 'no-answer', 'failed', 'canceled'].includes(callStatus) ||
     (callStatus === 'completed' && !wasAccepted)
   );
 
-  if (shouldPullCallerOffHold && callSid && !callSid.startsWith('SIM_') && !runtimeState.hasFallbackTriggered(callSid)) {
+  if (shouldPullCallerOffHold && callSid && !alreadyDisconnected && !callSid.startsWith('SIM_') && !alreadyFallback) {
     runtimeState.markFallbackTriggered(callSid);
     console.log(`[Screen Status Callback] ⚠️ Specialist did not accept (${callStatus}, accepted=${wasAccepted}). Pulling caller ${callSid} off hold music -> Honey Live (/transfer-fallback).`);
     try {
@@ -12977,8 +13820,8 @@ app.all('/transfer-fallback', async (req, res) => {
   const isKara = targetSpecialist.toLowerCase().includes('kara');
 
   const askedForPerson = (req.query.askedForPerson || '').toLowerCase();
-  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(reason);
-  const explicitMichael = askedForPerson === 'michael' || /(^|\b)michael\b/i.test(reason);
+  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(reason);
+  const explicitMichael = askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(reason);
 
   let departmentLabel = req.query.departmentLabel || '';
   if (!departmentLabel) {
@@ -13157,12 +14000,21 @@ app.all('/fallback-decision', async (req, res) => {
   const isKara = targetSpecialist.toLowerCase().includes('kara');
 
   const askedForPerson = (req.query.askedForPerson || '').toLowerCase();
-  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(reason) || /(^|\b)(kara|carrie)\b/i.test(targetSpecialist);
-  const explicitMichael = askedForPerson === 'michael' || /(^|\b)michael\b/i.test(reason);
+  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(reason) || /(^|\b)(kara|carrie|cara)\b/i.test(targetSpecialist);
+  const explicitMichael = askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(reason);
 
-  let departmentLabel = req.query.departmentLabel || (isKara ? 'our accounting department' : 'our project design team');
+  let departmentLabel = req.query.departmentLabel || '';
+  if (!departmentLabel) {
+    if (/order|supplier|material|delivery|deliveries|shingle|tpo|underlayment/i.test(reason)) {
+      departmentLabel = 'our ordering department';
+    } else if (/billing|payable|receivable|invoice|payment|draw|check|w9|coi/i.test(reason)) {
+      departmentLabel = 'our accounting department';
+    } else {
+      departmentLabel = isKara ? 'our operations team' : 'our project design team';
+    }
+  }
   let targetEntity = req.query.targetEntity || (explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : departmentLabel));
-  let senderTitle = req.query.senderTitle || (isKara ? 'Kara with RHIVE Construction' : 'Michael with RHIVE Construction Project Design');
+  let senderTitle = req.query.senderTitle || (isKara ? 'Kara with RHIVE Construction Operations' : 'Michael with RHIVE Construction Project Design');
 
   const xmlQParams = new URLSearchParams(req.query).toString().replace(/&/g, '&amp;');
 
@@ -13170,7 +14022,7 @@ app.all('/fallback-decision', async (req, res) => {
 
   res.type('text/xml');
 
-  const isTextRequest = rawDigits === '3' || /text|message now|sms|text her|text kara|text me/i.test(speech);
+  const isTextRequest = rawDigits === '3' || /text|message now|sms|text me|text back/i.test(speech);
   const isMessage = (rawDigits === '2' || /message|note|leave|tell|pass|voicemail/i.test(speech)) && !isTextRequest;
   const isCallback = (rawDigits === '1' || /callback|schedule|call|appointment|time|calendar|reach|talk/i.test(speech) || req.query.noInput === 'true') && !isMessage && !isTextRequest;
 
@@ -13180,13 +14032,15 @@ app.all('/fallback-decision', async (req, res) => {
       callerName,
       customerPhone,
       companyName: req.query.companyName || '',
+      invoiceNumber: req.query.invoiceNumber || '',
       reason,
       targetSpecialist,
       targetEntity,
       departmentLabel,
-      senderTitle
+      senderTitle,
+      askedForPerson
     });
-    const confirmSpoken = `<break time="150ms"/>I have notified ${escapeXml(targetEntity)} to text you directly on this number as soon as possible. Thank you for calling R-Hive Construction, have a wonderful day!`;
+    const confirmSpoken = `<break time="150ms"/>I have notified ${escapeXml(targetEntity)} to text you directly on this number as soon as possible. Thank you for calling <sub alias="R hive">R-hive</sub> Construction, have a wonderful day!`;
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Say voice="Google.en-US-Neural2-F">${confirmSpoken}</Say>
@@ -13196,7 +14050,7 @@ app.all('/fallback-decision', async (req, res) => {
 
   if (isMessage && !isCallback) {
     console.log(`[Fallback Decision] Caller selected to leave a message for ${targetEntity}. Prompting conversationally...`);
-    const promptMessage = `<break time="150ms"/>Great, go ahead and just let me know what you want me to say to ${targetEntity}, and I'll send it right over!`;
+    const promptMessage = `<break time="150ms"/>Great, go ahead and just let me know what you want me to say to ${escapeXml(targetEntity)}, and I'll send it right over!`;
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Gather input="speech" action="/message-recorded?${xmlQParams}" method="POST" timeout="15" speechTimeout="auto">
@@ -13208,6 +14062,7 @@ app.all('/fallback-decision', async (req, res) => {
 
   // Default to High-Status Strategic Consultation
   const customerEmail = req.query.customerEmail || req.body.customerEmail || null;
+  const validCustomerEmail = cleanAndNormalizeEmail(customerEmail);
   try {
     const bookResult = await executeCallbackBooking({
       callerName,
@@ -13216,10 +14071,12 @@ app.all('/fallback-decision', async (req, res) => {
       targetSpecialist,
       reason,
       project,
-      companyName: req.query.companyName || ''
+      companyName: req.query.companyName || '',
+      invoiceNumber: req.query.invoiceNumber || ''
     });
 
-    const confirmationSpoken = `<break time="150ms"/>Your consultation "${escapeXml(bookResult.eventTitle)}" with ${escapeXml(targetEntity)} is locked in for ${escapeXml(bookResult.slotSpoken)}. A calendar invite has been sent to your email. Thank you for calling R-Hive Construction Roofing Specialists! Goodbye!`;
+    const emailInviteNotice = validCustomerEmail ? ' A calendar invite has been sent to your email.' : '';
+    const confirmationSpoken = `<break time="150ms"/>Your 15-minute call with ${escapeXml(targetEntity)} is confirmed for ${escapeXml(bookResult.slotSpoken)}.${emailInviteNotice} Thank you for calling <sub alias="R hive">R-hive</sub> Construction—have a great day!`;
 
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -13230,7 +14087,7 @@ app.all('/fallback-decision', async (req, res) => {
     console.error('[Fallback Decision Booking Error]', err.message);
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>We have notified ${escapeXml(targetEntity)} to call you back as soon as possible. Thank you for calling R-Hive Construction, goodbye!</Say>
+    <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>We have notified ${escapeXml(targetEntity)} to call you back as soon as possible. Thank you for calling <sub alias="R hive">R-hive</sub> Construction, goodbye!</Say>
     <Hangup/>
 </Response>`);
   }
@@ -13240,17 +14097,21 @@ app.all('/fallback-decision', async (req, res) => {
 app.all('/message-recorded', async (req, res) => {
   const messageText = (req.body.SpeechResult || req.query.SpeechResult || '').trim();
   const callerPhone = req.body.From || req.query.callerPhone || req.query.From || 'Unknown';
-  const callerName = req.query.callerName || 'Customer';
+  const rawCallerName = req.query.callerName || 'Customer';
+  const isGenericCaller = !rawCallerName || /^(Direct Caller|VIP Caller|Customer|Caller|Unknown|there)$/i.test(String(rawCallerName).trim());
+  const callerName = isGenericCaller ? 'Customer' : String(rawCallerName).trim();
+  const safeSmsName = isGenericCaller ? 'there' : callerName;
   const invoiceNumber = req.query.invoiceNumber || req.body.invoiceNumber || '';
   const targetSpecialist = req.query.target || 'Michael Robinson';
-  const project = req.query.propertyAddress || 'Property on file';
-  const isKara = targetSpecialist.toLowerCase().includes('kara');
+  const project = req.query.propertyAddress || '';
+  const projectDisplay = (project && !/^(none|property on file|n\/?a)$/i.test(project)) ? project : 'Not specified';
+  const isKara = /kara|carrie|cara/i.test(targetSpecialist);
 
   const askedForPerson = (req.query.askedForPerson || '').toLowerCase();
-  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(req.query.reason || '');
-  const explicitMichael = askedForPerson === 'michael' || /(^|\b)michael\b/i.test(req.query.reason || '');
+  const explicitKara = askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(req.query.reason || '');
+  const explicitMichael = askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(req.query.reason || '');
 
-  const departmentLabel = req.query.departmentLabel || (isKara ? 'our accounting department' : 'our project design team');
+  const departmentLabel = req.query.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
   const targetEntity = req.query.targetEntity || (explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : departmentLabel));
   const specialistFirstName = isKara ? 'Kara' : 'Michael';
   const specialistCell = isKara ? KARA_CELL : MICHAEL_CELL;
@@ -13271,18 +14132,19 @@ app.all('/message-recorded', async (req, res) => {
   console.log(`[Message Recorded] SpeechResult="${messageText}", TargetEntity="${targetEntity}", Caller=${callerName} (${callerPhone}), Invoice="${invoiceNumber}"`);
 
   if (messageText) {
-    // 1. Instant carrier SMS to specialist's personal mobile cell
+    // 1. Instant carrier SMS to specialist's personal mobile cell from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
     const invoiceLine = invoiceNumber ? `\n📄 Invoice: #${invoiceNumber}` : '';
-    const noteMsg = `📝 NEW MESSAGE FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})${invoiceLine}\n📍 Project: ${project}\n💬 Note: "${messageText}"\n⏰ Received: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
-    sendMultiChannelSms({
-      to: specialistCell,
-      body: noteMsg,
-      preferredSender: isKara ? 'kara' : 'michael'
-    }).catch(e => console.warn('[Specialist Note SMS Warning]', e.message));
+    const noteMsg = `📝 NEW MESSAGE FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})${invoiceLine}\n📍 Project: ${projectDisplay}\n💬 Note: "${messageText}"\n⏰ Received: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
+    if (!isSimulationOrTest(callerPhone)) {
+      sendStaffAlertSms(specialistCell, noteMsg, 'message_recorded').catch(e => console.warn('[Specialist Note SMS Warning]', e.message));
+    }
 
-    // 2. Defer interactive confirmation SMS to caller ~45s after the call completes
-    if (callerPhone && !callerPhone.startsWith('SIM_') && callerPhone !== 'Unknown') {
-      const directSms = `Hi ${callerName}, this is ${senderTitle}. Honey just forwarded me your message regarding: "${messageText}". You can either text me back right here to move forward, or let me know and I can give you a call back as soon as possible!`;
+    // 2. Defer summarized interactive confirmation SMS to caller ~45s after the call completes
+    if (callerPhone && !isSimulationOrTest(callerPhone) && callerPhone !== 'Unknown') {
+      const briefTopic = sanitizeCustomerFacingTopic(req.query.reason || messageText).slice(0, 120);
+      const directSms = (briefTopic && briefTopic !== 'your call')
+        ? `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your message regarding ${briefTopic}. Reply right here anytime or let me know when works best for a quick call!`
+        : `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your note from our call—feel free to reply right here anytime or let me know when works best for a quick call!`;
       schedulePostCallCustomerSms({
         to: callerPhone,
         body: directSms,
@@ -13294,41 +14156,27 @@ app.all('/message-recorded', async (req, res) => {
         specialistCell,
         senderTitle,
         departmentLabel,
-        callerName,
+        callerName: safeSmsName,
         invoiceNumber
       });
     }
 
     // 3. Google Chat card in operations channel
     postGoogleChat(
-      `<b>📝 Note Taken for ${specialistFirstName} (${targetEntity})</b><br>👤 Caller: <b>${callerName}</b> (${callerPhone})<br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}📍 Project: ${project}<br>🏢 Department: <b>${departmentLabel}</b><br>💬 Message: <i>"${escapeXml(messageText)}"</i>`,
+      `<b>📝 Note Taken for ${escapeXml(specialistFirstName)} (${escapeXml(targetEntity)})</b><br>👤 Caller: <b>${escapeXml(callerName)}</b> (${escapeXml(callerPhone)})<br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}📍 Project: ${escapeXml(projectDisplay)}<br>🏢 Department: <b>${escapeXml(departmentLabel)}</b><br>💬 Message: <i>"${escapeXml(messageText)}"</i>`,
       '📝 RHIVE Direct Note Taken'
     );
   }
 
   res.type('text/xml');
+  const safeEntityXml = escapeXml(targetEntity);
   const closingSpoken = messageText
-    ? `<break time="150ms"/>Got it! I've sent that message directly to ${targetEntity}. Thank you for calling <sub alias="R hive">R-hive</sub> Construction! Have a wonderful day, goodbye!`
-    : `<break time="150ms"/>We have notified ${targetEntity} that you called. Thank you for calling <sub alias="R hive">R-hive</sub> Construction! Have a wonderful day, goodbye!`;
+    ? `<break time="150ms"/>Got it! I've sent that message directly to ${safeEntityXml}. Thank you for calling <sub alias="R hive">R-hive</sub> Construction! Have a wonderful day, goodbye!`
+    : `<break time="150ms"/>We have notified ${safeEntityXml} that you called. Thank you for calling <sub alias="R hive">R-hive</sub> Construction! Have a wonderful day, goodbye!`;
 
   return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Say voice="Google.en-US-Neural2-F">${closingSpoken}</Say>
-    <Hangup/>
-</Response>`);
-});
-
-// 6. Voicemail Record Endpoint
-app.all('/voicemail-record', (req, res) => {
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
-  const targetSpecialist = req.query.target || 'our team';
-  const xmlQParams = new URLSearchParams(req.query).toString().replace(/&/g, '&amp;');
-
-  res.type('text/xml');
-  return res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Please leave your name, phone number, and a detailed message for our team after the tone. Press pound when you are finished.</Say>
-    <Record action="https://${host}/voicemail-completed?${xmlQParams}" finishOnKey="#" maxLength="120" playBeep="true" trim="trim-silence" />
     <Hangup/>
 </Response>`);
 });
@@ -13340,25 +14188,23 @@ app.all('/voicemail-completed', async (req, res) => {
   const callerPhone = req.body.From || req.query.callerPhone || 'Unknown';
   const callerName = req.query.callerName || 'Customer';
   const targetSpecialist = req.query.target || 'Michael Robinson';
-  const project = req.query.propertyAddress || 'Property on file';
+  const project = req.query.propertyAddress || 'Not specified';
   const reason = req.query.reason || 'Voicemail inquiry';
 
   console.log(`[Voicemail Completed] RecordingSid=${recordingSid}, Url=${recordingUrl}, Caller=${callerPhone}`);
 
-  const isKara = targetSpecialist.toLowerCase().includes('kara');
+  const isKara = /kara|carrie|cara/i.test(targetSpecialist);
   const specialistCell = isKara ? KARA_CELL : MICHAEL_CELL;
 
-  // SMS alert to specialist
+  // SMS alert to specialist from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
   const vmMsg = `🎙️ NEW VOICEMAIL FOR ${targetSpecialist.toUpperCase()}:\n👤 ${callerName} (${callerPhone})\n📍 Project: ${project}\n📋 Topic: ${reason}\n🔊 Listen: ${recordingUrl}.mp3`;
-  sendMultiChannelSms({
-    to: specialistCell,
-    body: vmMsg,
-    preferredSender: isKara ? 'kara' : 'michael'
-  }).catch(e => console.warn('[Voicemail Alert SMS Warning]', e.message));
+  if (!isSimulationOrTest(callerPhone)) {
+    sendStaffAlertSms(specialistCell, vmMsg, 'voicemail_completed').catch(e => console.warn('[Voicemail Alert SMS Warning]', e.message));
+  }
 
   // Google Chat Card
   postGoogleChat(
-    `<b>🎙️ New Voicemail Received!</b><br>👤 Caller: <b>${callerName}</b> (${callerPhone})<br>👨‍💼 For: <b>${targetSpecialist}</b><br>📍 Project: ${project}<br>📋 Topic: ${reason}<br>🔊 <a href="${recordingUrl}.mp3">Listen to Voicemail Audio</a>`,
+    `<b>🎙️ New Voicemail Received!</b><br>👤 Caller: <b>${escapeXml(callerName)}</b> (${escapeXml(callerPhone)})<br>👨‍💼 For: <b>${escapeXml(targetSpecialist)}</b><br>📍 Project: ${escapeXml(project)}<br>📋 Topic: ${escapeXml(reason)}<br>🔊 <a href="${escapeXml(recordingUrl)}.mp3">Listen to Voicemail Audio</a>`,
     '🎙️ RHIVE Voicemail Received',
     recordingUrl ? `${recordingUrl}.mp3` : null
   );
@@ -13385,6 +14231,43 @@ app.all('/incoming-sms', async (req, res) => {
     return res.send('<?xml version="1.0" encoding="UTF-8"?><Response></Response>');
   }
 
+  // 0A. Standard Carrier STOP / Opt-Out Handling (never forward opt-out commands to staff)
+  if (/^(stop|stopall|unsubscribe|cancel|end|quit)\b/i.test(body)) {
+    console.log(`[Incoming SMS Opt-Out] Carrier STOP keyword received from ${from}. Logging opt-out and suppressing forwarding.`);
+    const optKey = normalizePhoneDigits(from);
+    if (optKey && !isSimulationOrTest(from)) {
+      safeUpsert('contacts', `CUST_${optKey}`, { smsOptOut: true, smsOptOutAt: new Date().toISOString() }).catch(() => {});
+      recordSmsLogToFirestore({
+        from,
+        to,
+        body,
+        status: 'opt_out',
+        direction: 'inbound',
+        provider: 'justcall',
+        messageSid
+      }).catch(() => {});
+    }
+    res.type('text/xml');
+    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response></Response>');
+  }
+
+  // 0B. Inbound SMS Anti-Spam / Solicitor Guard (never buzz staff cell or Google Chat on SMS spam)
+  const smsScamCheck = detectScamRobocallText(body);
+  if (smsScamCheck.isScamRobocall || SOLICITOR_KEYWORD_REGEX.test(body)) {
+    console.log(`[Incoming SMS Spam Guard] Suppressed spam/solicitor SMS from ${from} (${smsScamCheck.matchedSignal || 'solicitor_keyword'}).`);
+    recordSmsLogToFirestore({
+      from,
+      to,
+      body,
+      status: 'spam_suppressed',
+      direction: 'inbound',
+      provider: 'justcall',
+      messageSid
+    }).catch(() => {});
+    res.type('text/xml');
+    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response></Response>');
+  }
+
   const normFrom = normalizePhoneDigits(from);
   const routing = await runtimeState.getSmsRouting(normFrom);
 
@@ -13406,13 +14289,13 @@ app.all('/incoming-sms', async (req, res) => {
   }
 
   if (!specialistCell) {
-    const isMichaelIntent = /\b(estimate|quote|bid|inspect|inspection|leak|leaking|leakage|drip|dripping|water|roof|roofing|shingle|shingles|repair|repairing|flat roof|tpo|michael)\b/i.test(body);
-    const isKaraIntent = /\b(order|orders|ordering|supplier|material|materials|delivery|deliveries|invoice|invoices|billing|bill|pay|payment|check|w9|coi|kara|carrie)\b/i.test(body);
+    const isMichaelIntent = /\b(estimate|quote|bid|inspect|inspection|leak|leaking|leakage|drip|dripping|water|roof|roofing|shingle|shingles|repair|repairing|flat roof|tpo|michael|mike)\b/i.test(body);
+    const isKaraIntent = /\b(order|orders|ordering|supplier|material|materials|delivery|deliveries|invoice|invoices|billing|bill|pay|payment|check|w9|coi|kara|carrie|cara)\b/i.test(body);
 
     if (isMichaelIntent && !isKaraIntent) {
       targetSpecialist = 'Michael Robinson';
       specialistCell = MICHAEL_CELL;
-      departmentLabel = 'Project Estimation';
+      departmentLabel = 'Project Design';
     } else {
       targetSpecialist = 'Kara Robinson';
       specialistCell = KARA_CELL;

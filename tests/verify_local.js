@@ -521,7 +521,7 @@ async function runTests() {
     assert(lexRes.status === 200 && lexRes.data.normalized.includes('R-HIVE Construction') && lexRes.data.normalized.includes('Owens Corning Duration FLEX') && lexRes.data.normalized.includes('SureNail') && lexRes.data.normalized.includes('Gentile Street') && lexRes.data.normalized.includes('Tooele'), `POST /api/workspace/lexicon-normalize corrects 5 domain homophones: "${lexRes.data.normalized}"`);
 
     const subRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/subagents`);
-    assert(subRes.status === 200 && Array.isArray(subRes.data.subagents) && subRes.data.subagents.length === 4 && subRes.data.nonBlockingToolScheduling?.verify_address === 'WHEN_IDLE' && subRes.data.nonBlockingToolScheduling?.update_caller_profile === 'SILENT', 'GET /api/telephony/subagents exposes 4 ADK specialist sub-agents and NON_BLOCKING WHEN_IDLE/SILENT tool matrix');
+    assert(subRes.status === 200 && Array.isArray(subRes.data.subagents) && subRes.data.subagents.length === 5 && subRes.data.subagents.some(s => s.id === 'municipal_code_and_signs') && subRes.data.nonBlockingToolScheduling?.verify_address === 'WHEN_IDLE' && subRes.data.nonBlockingToolScheduling?.update_caller_profile === 'SILENT', 'GET /api/telephony/subagents exposes 5 ADK specialist sub-agents (including municipal_code_and_signs) and NON_BLOCKING WHEN_IDLE/SILENT tool matrix');
 
     const canaryRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-canary`);
     assert(canaryRes.status === 200 && canaryRes.data.canaryStatus === 'LIVE_VOICE_VERIFIED' && canaryRes.data.handshakeLatencyMs > 0, `POST /api/telephony/aqua-canary verifies live Gemini 3.8 handshake (${canaryRes.data.handshakeLatencyMs}ms)`);
@@ -635,8 +635,8 @@ async function runTests() {
       { SpeechResult: 'Hello?' }
     );
     assert(
-      helloRes.status === 200 && helloRes.data.includes('<Gather') && helloRes.data.includes('Joe with SRS') && helloRes.data.includes('Active project invoice inquiry') && !helloRes.data.includes('<Hangup/>'),
-      'Scenario B: When Kara answers saying "Hello?", agent immediately briefs her on who is calling (Joe with SRS) & why without hanging up'
+      helloRes.status === 200 && helloRes.data.includes('<Gather') && helloRes.data.includes('Joe with S R S') && helloRes.data.includes('Active project invoice inquiry') && !helloRes.data.includes('<Hangup/>'),
+      'Scenario B: When Kara answers saying "Hello?", agent immediately briefs her on who is calling (Joe with S R S) & why without hanging up'
     );
 
     const whoRes = await axios.post(
@@ -644,7 +644,7 @@ async function runTests() {
       { SpeechResult: "Who is it and what's going on?" }
     );
     assert(
-      whoRes.status === 200 && whoRes.data.includes('<Gather') && whoRes.data.includes('Joe with SRS') && !whoRes.data.includes('<Hangup/>'),
+      whoRes.status === 200 && whoRes.data.includes('<Gather') && whoRes.data.includes('Joe with S R S') && !whoRes.data.includes('<Hangup/>'),
       'Scenario C: When Kara asks "Who is it and what\'s going on?", agent repeats caller identity & reason and awaits decision'
     );
 
@@ -653,8 +653,11 @@ async function runTests() {
       { SpeechResult: 'Connect me' }
     );
     assert(
-      connectVoiceRes.status === 200 && connectVoiceRes.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>'),
-      'Scenario D: When Kara says "Connect me", agent bridges her into silent <Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>'
+      connectVoiceRes.status === 200 &&
+      connectVoiceRes.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>') &&
+      !connectVoiceRes.data.includes('Connecting you now') &&
+      !connectVoiceRes.data.includes('transfer_ring_bridge.wav'),
+      'Scenario D: When Kara says "Connect me", agent bridges her INSTANTLY into silent <Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference> with zero Connecting-you-now/WAV delay'
     );
 
     const disregardRes = await axios.post(
@@ -992,18 +995,27 @@ async function runTests() {
 
     const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
     const intakeSrc = fs.readFileSync(path.join(__dirname, '..', 'prompts', 'honeyIntake.js'), 'utf8');
+    const deployPs1Src = fs.readFileSync(path.join(__dirname, '..', 'deploy_honey_live.ps1'), 'utf8');
+    const flashWhisperSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'flashTtsWhisper.js'), 'utf8');
     assert(
       intakeSrc.includes('light, feminine, genuinely bubbly') &&
       intakeSrc.includes('~1.12x–1.15x') &&
       intakeSrc.includes('CALL-WIDE MEMORY & VERIFICATION RULE') &&
+      intakeSrc.includes('on a recorded line') &&
+      intakeSrc.includes("R-hive's AI Roof Specialist") &&
       serverSrc.includes('temperature: 0.9') &&
       serverSrc.includes('isSoloProfileUpdate') &&
       serverSrc.includes('POST_CALL_SMS_DELAY_MS') &&
       serverSrc.includes('schedulePostCallCustomerSms') &&
       serverSrc.includes('flushDeferredCustomerSms') &&
-      serverSrc.includes("currently after hours") &&
-      serverSrc.includes('specific file or detail'),
-      'Voice prosody tuned (light/feminine/bubbly ~1.12x-1.15x, temp 0.9), solo update_caller_profile SILENT freeze fixed, 45s post-call SMS delay wired, and after-hours/proactive fallback rules active'
+      serverSrc.includes('Our office is closed right now') &&
+      serverSrc.includes('text you now, follow up when') &&
+      serverSrc.includes('book a 15-minute call—which works best?') &&
+      serverSrc.includes('Are there any other details') &&
+      serverSrc.includes('add to the message?') &&
+      serverSrc.includes('put that on their calendar and have you scheduled for') &&
+      serverSrc.includes('update_callback_details'),
+      'Voice prosody tuned (~1.12x-1.15x, temp 0.9), recorded-line greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
     );
 
     // OmniVoice Adaptive Screening Memory, Handoff Sync & Post-Reject Fallback Continuity Checks
@@ -1074,6 +1086,148 @@ async function runTests() {
       serverSrc.includes('!sessionData.isFallbackResume') &&
       serverSrc.includes('completedFallbackLegs'),
       'Source invariants verified: post-tool handoff audio gate, sync sendClientContent Promise.resolve guard, clean fallback session init, completedFallbackLegs tracking & SMS Cost Guard fallback exemption'
+    );
+
+    // =========================================================================
+    // V2.1 AUDIT REGRESSION SUITE (G2P Email/Domain, Calendar Privacy & Alerts,
+    // Auto-Goodbye/Solicitor Guards, Instant Transfer Bridge & Cornerstone Flow)
+    // =========================================================================
+    const { applyG2pBrandLock, SPECIALIST_SUBAGENTS } = require('../services/roofingLexicon');
+    const { SOLICITOR_KEYWORD_REGEX } = require('../services/vipDirectory');
+
+    // 1. applyG2pBrandLock email & domain rewrites + tool output / Flash TTS G2P wiring
+    const g2pSample = applyG2pBrandLock('Email info@rhiveconstruction.com or office@rhiveconstruction.com or visit https://rhiveconstruction.com for R-HIVE, rhive, and r-hive\'s quotes.');
+    assert(
+      g2pSample.includes('info at Ar-hive construction dot com') &&
+      g2pSample.includes('office at Ar-hive construction dot com') &&
+      g2pSample.includes('Ar-hive construction dot com') &&
+      g2pSample.includes("Ar-hive's") &&
+      !g2pSample.includes('@rhiveconstruction.com') &&
+      !g2pSample.includes('https://rhiveconstruction.com') &&
+      serverSrc.includes('applyG2pToToolOutput(result)') &&
+      flashWhisperSrc.includes('applyG2pBrandLock'),
+      `applyG2pBrandLock converts info@/office@/domain & brand variants phonetically and wires tool outputs + Flash TTS whispers`
+    );
+
+    // 2. Calendar privacy separation, specialist notifications, non-self-to-self staff SMS,
+    //    live Michael & Kara free/busy, update_callback_details, America/Denver DST & emailNotice
+    const callbackBlockStart = serverSrc.indexOf('const calDescriptionLines = [');
+    const callbackBlock = callbackBlockStart > -1 ? serverSrc.slice(callbackBlockStart, callbackBlockStart + 1200) : '';
+    const inspBlockStart = serverSrc.indexOf("'R-HIVE CONSTRUCTION — CERTIFIED ROOF INSPECTION'");
+    const inspBlock = inspBlockStart > -1 ? serverSrc.slice(inspBlockStart, inspBlockStart + 1600) : '';
+    assert(
+      callbackBlock.length > 0 &&
+      inspBlock.length > 0 &&
+      !callbackBlock.includes('TWILIO_DRIVE_FOLDER_ID') &&
+      !callbackBlock.includes('$78.13') &&
+      !callbackBlock.includes('DISC Profile') &&
+      !callbackBlock.includes('Swarm Engine') &&
+      !callbackBlock.includes('fallback)') &&
+      !inspBlock.includes('TWILIO_DRIVE_FOLDER_ID') &&
+      !inspBlock.includes('$78.13') &&
+      !inspBlock.includes('DISC Profile') &&
+      !inspBlock.includes('Swarm Engine') &&
+      !inspBlock.includes('fallback)'),
+      'Calendar customer-facing descriptions strictly separate privacy (zero Drive folder URL, $78.13, DISC Profile, Swarm Engine, or fallback emails)'
+    );
+
+    const regTimerStart = serverSrc.indexOf('function registerVerificationTimer(');
+    const regTimerBlock = regTimerStart > -1 ? serverSrc.slice(regTimerStart, regTimerStart + 1800) : '';
+    const sendStaffStart = serverSrc.indexOf('async function sendStaffAlertSms(');
+    const sendStaffBlock = sendStaffStart > -1 ? serverSrc.slice(sendStaffStart, sendStaffStart + 1100) : '';
+    const findSlotsStart = serverSrc.indexOf('async function findSpecialistAvailableSlots(');
+    const findSlotsBlock = findSlotsStart > -1 ? serverSrc.slice(findSlotsStart, findSlotsStart + 4000) : '';
+    assert(
+      serverSrc.includes('async function notifySpecialistOfCalendarEvent(') &&
+      (serverSrc.match(/notifySpecialistOfCalendarEvent\(/g) || []).length >= 4 &&
+      sendStaffBlock.includes('JUSTCALL_HUNNI_INTAKE') &&
+      serverSrc.includes("sendStaffAlertSms(specialistCell, alertMsg, 'executeSpecialistTextRequest')") &&
+      serverSrc.includes("sendStaffAlertSms(specialistCell, noteMsg, 'message_recorded')") &&
+      serverSrc.includes("sendStaffAlertSms(specialistCell, vmMsg, 'voicemail_completed')") &&
+      findSlotsBlock.includes('freebusy.query') &&
+      findSlotsBlock.includes('INSPECTION_CALENDAR_ID') &&
+      serverSrc.includes("name: 'update_callback_details'") &&
+      serverSrc.includes('.events.patch(') &&
+      serverSrc.includes('function getDenverOffsetForDate(') &&
+      !serverSrc.includes("T09:00:00-06:00") &&
+      !serverSrc.includes("T10:30:00-06:00") &&
+      !serverSrc.includes("T00:00:00-06:00") &&
+      serverSrc.includes('const emailNotice = validCustomerEmail') &&
+      regTimerBlock.includes('flaggedQuestions') &&
+      !regTimerBlock.includes('this.sessionData.flaggedQuestions'),
+      'Calendar notifications (notifySpecialistOfCalendarEvent), non-self-to-self JUSTCALL_HUNNI_INTAKE staff SMS, live Michael & Kara free/busy, update_callback_details (events.patch), America/Denver DST offset, emailNotice & registerVerificationTimer verified'
+    );
+
+    // 3. Auto-goodbye guard ("take care of you"), solicitor guard ("steep pitch"), hangup_call & municipal_code_and_signs
+    const goodbyeRegex = /(?:goodbye|have a (?:great|wonderful|good) day|have a good one|buh[- ]bye|take care(?![\s-]+of\b)(?=[\s,!.]*$))\b/i;
+    const hangupHandlerStart = serverSrc.indexOf("if (name === 'hangup_call')");
+    const hangupHandlerBlock = hangupHandlerStart > -1 ? serverSrc.slice(hangupHandlerStart, hangupHandlerStart + 1100) : '';
+    assert(
+      !goodbyeRegex.test('I can take care of you right now!') &&
+      !goodbyeRegex.test("We'll take care of that right away.") &&
+      goodbyeRegex.test('Thank you for calling R-hive Construction—have a great day!') &&
+      goodbyeRegex.test('Take care!') &&
+      goodbyeRegex.test('Goodbye!') &&
+      !SOLICITOR_KEYWORD_REGEX.test('We have a steep pitch roof on our house') &&
+      !SOLICITOR_KEYWORD_REGEX.test('Calling from ABC Supply materials supplier about delivery') &&
+      !detectScamRobocallText('4/12 pitch shingle replacement estimate').isScamRobocall &&
+      SOLICITOR_KEYWORD_REGEX.test('Calling with a cold sales pitch for roofing leads') &&
+      hangupHandlerBlock.includes('this.armGracefulHangup(reason)') &&
+      !hangupHandlerBlock.includes('this.pendingHangup = true;') &&
+      Boolean(SPECIALIST_SUBAGENTS.municipal_code_and_signs) &&
+      serverSrc.includes("'municipal_code_and_signs'"),
+      'Auto-goodbye ignores "take care of you", "steep pitch" & materials suppliers are NOT quarantined, hangup_call delegates cleanly to armGracefulHangup, and municipal_code_and_signs is registered'
+    );
+
+    // 4. Decisions Auditor accepts spoken email & catches expanded I-16 banned vocab
+    const spokenQuarantineAudit = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/decisions-audit`, {
+      callSid: 'CA_TEST_SPOKEN_EMAIL_I17',
+      callerPhone: '+18015551111',
+      durationSec: 20,
+      turns: [
+        { role: 'user', text: 'Hi, calling with a cold sales pitch for exclusive roofing leads.' },
+        { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Ar-hive construction dot com. Have a great day!' }
+      ]
+    });
+    const spokenViolations = (spokenQuarantineAudit.data.audit?.violations || []).map(v => v.id);
+    assert(
+      spokenQuarantineAudit.status === 200 &&
+      spokenQuarantineAudit.data.audit?.scamRobocallDetected === true &&
+      !spokenViolations.includes('I-17'),
+      'Decisions Auditor I-17 accepts spoken "info at Ar-hive construction dot com" solicitor redirect'
+    );
+
+    // 5. Instant accept bridge (speechTimeout="1", zero WAV/Connecting delay) + MICHAEL_TRANSFER_NUMBER (+18019284434) self-call guard
+    const acceptBranchStart = serverSrc.indexOf('if (isAccepted && confName)');
+    const acceptBranchBlock = acceptBranchStart > -1 ? serverSrc.slice(acceptBranchStart, acceptBranchStart + 1800) : '';
+    const acceptBranchCodeOnly = acceptBranchBlock.replace(/\/\/[^\n]*/g, '');
+    assert(
+      swMulti.data.includes('speechTimeout="1"') &&
+      swMulti.data.includes('speechModel="phone_call"') &&
+      swMulti.data.includes('enhanced="true"') &&
+      acceptBranchCodeOnly.includes('<Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"') &&
+      acceptBranchCodeOnly.includes('<Conference beep="false" endConferenceOnExit="true"') &&
+      !acceptBranchCodeOnly.includes('transfer_ring_bridge.wav') &&
+      !acceptBranchCodeOnly.includes('Connecting you now') &&
+      serverSrc.includes("const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || '+18019284434'") &&
+      serverSrc.includes('cleanPhone10(this.callerPhone) === cleanPhone10(MICHAEL_TRANSFER_NUMBER) ? MICHAEL_CELL : MICHAEL_TRANSFER_NUMBER') &&
+      deployPs1Src.includes('"MICHAEL_TRANSFER_NUMBER"'),
+      'Instant accept bridge (<Conference beep="false" endConferenceOnExit="true"> w/ speechTimeout="1", zero bridge WAV delay) & MICHAEL_TRANSFER_NUMBER (+18019284434) with self-call guard + deploy sync verified'
+    );
+
+    // 6. Rescue endpoint hardening: /voice-stream-fallback no unscreened <Dial>, /fallback-decision <sub alias="R hive"> & XML escape
+    const fallbackDecTextRes = await axios.post(
+      `http://localhost:${TEST_PORT}/fallback-decision?target=Kara+Robinson&targetEntity=Operations+%26+Accounting&callerName=Alex&callerPhone=SIM_FB_DEC`,
+      { Digits: '3' }
+    );
+    assert(
+      !silentRescueRes.data.includes('<Dial') &&
+      silentRescueRes.data.includes('Digits=2') &&
+      fallbackDecTextRes.status === 200 &&
+      fallbackDecTextRes.data.includes('Operations &amp; Accounting') &&
+      fallbackDecTextRes.data.includes('<sub alias="R hive">R-hive</sub>') &&
+      !fallbackDecTextRes.data.includes('R-Hive'),
+      'Rescue endpoints hardened: /voice-stream-fallback routes timeout to message capture (zero unscreened <Dial>), /fallback-decision escapes & entities and locks <sub alias="R hive">R-hive</sub> pronunciation'
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);

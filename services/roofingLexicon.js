@@ -11,7 +11,6 @@
 const LEXICON_REPLACEMENTS = [
   // 1. Brand Phonetics ("R-hive" / "R-hive's" & G2P wire "Ar-hive" / "Ar-hive's" -> crisp "R-HIVE" written transcript)
   { pattern: /\b(?:r[\s-]+hive'?s|ar[\s-]+hive'?s|are[\s-]+hive'?s|arhive'?s|archive'?s|rive'?s|rye[\s-]*hive'?s|ry[\s-]*hive'?s|re[\s-]*hive'?s)(?=\s+(?:ai\s+roof(?:ing)?|roof(?:ing)?|construction|project|specialist|team|certified))/gi, replacement: "R-HIVE's" },
-  { pattern: /\bai\s+roofing\s+specialist\b/gi, replacement: 'AI Roof Specialist' },
   { pattern: /\b(?:arhive|archive|r[\s-]+hive|ar[\s-]+hive|are[\s-]+hive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\s+(?:roofing|construction)\b/gi, replacement: 'R-HIVE Construction' },
   { pattern: /\b(?:r-hive's|ar[\s-]+hive'?s|are[\s-]+hive'?s)\b/gi, replacement: "R-HIVE's" },
   { pattern: /\b(?:r-hive|ar[\s-]+hive|are[\s-]+hive|arhive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\b/gi, replacement: 'R-HIVE' },
@@ -110,6 +109,12 @@ const SPECIALIST_SUBAGENTS = {
     title: 'Commercial Flat-Roof & Trade Accounting Coordinator',
     focus: 'TPO/EPDM commercial properties, HOA/GC bids, and supplier/invoice transfers (UNPHC, ABC Supply, Beacon) to Operations & Accounting.',
     directive: 'Capture caller full name, company, and PO/invoice reference once without repeating questions, never name-drop executives before answer, update_caller_profile silently, and execute screened whisper transfer_to_specialist.'
+  },
+  municipal_code_and_signs: {
+    id: 'municipal_code_and_signs',
+    title: 'Municipal Code & Yard Sign Escalation Coordinator',
+    focus: 'Calm, empathetic Professional Secretary handling for city/county code enforcement inquiries and roadside or private-property yard sign complaints with zero live transfer.',
+    directive: 'Never transfer code enforcement or yard-sign complaints. Keep calm, empathetic Laomedeia voice, ask strictly one question per turn to log full name, badge/role or location, and contact info via take_message for office@rhiveconstruction.com management review, then call hangup_call.'
   }
 };
 
@@ -135,8 +140,9 @@ const NON_BLOCKING_TOOL_SCHEDULING = {
 function applyG2pBrandLock(text) {
   if (!text || typeof text !== 'string') return text || '';
   return text
-    .replace(/\b(?:RHIVE's|R-hive's|R-Hive's|Rhive's)\b/g, "Ar-hive's")
-    .replace(/\b(?:RHIVE|R-hive|R-Hive|Rhive)\b(?!@|\.[a-z])/g, 'Ar-hive');
+    .replace(/\b([a-z0-9._%+-]+)@rhiveconstruction\.com\b/gi, '$1 at Ar-hive construction dot com')
+    .replace(/\b(?:https?:\/\/)?(?:www\.)?rhiveconstruction\.com\b/gi, 'Ar-hive construction dot com')
+    .replace(/(\b)r-?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "Ar-hive's" : 'Ar-hive'));
 }
 
 module.exports = {

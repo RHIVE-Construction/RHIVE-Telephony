@@ -10,11 +10,13 @@
  * ============================================================================
  */
 
+const { SOLICITOR_KEYWORD_REGEX } = require('./vipDirectory');
+
 const DECISIONS_AUDIT_MODEL = process.env.DECISIONS_AUDIT_MODEL || (process.env.VERTEX_DECISIONS_ENABLED === 'true' ? 'gemini-decision-1' : 'gemini-4-neon');
 const GOLDFISH_MODEL = process.env.GOLDFISH_MODEL || 'gemini-4-neon';
 const FALLBACK_AUDIT_MODEL = 'gemini-3.8-flash';
 
-const SCAM_ROBOCALL_PATTERN = /\b(google business profile|google listing|business listing specialists?|google search(?:es)?|listing (?:is |has been )?(?:flagged|suspended|not verified|incomplete)|not showing up on google|press (?:1|one|2|two) to (?:update|verify|speak|be removed|opt out)|verify your google|seo services|search engine optimization|software sales|marketing agency|lead gen(?:eration)?|buy leads|exclusive leads|roofing leads|homeowner leads|storm leads|appointment setting|pay per appointment|digital marketing|google ads|facebook ads|website redesign|ranking on google|google maps|unclaimed listing|business funding|merchant cash advance|payroll services|workers comp(?:ensation)? quote|fleet tracking|solar partnership|voice broadcast|press (?:1|one) to speak|recruiting|staffing agency|merchant services|credit card processing|experian business credit|business line of credit|working capital loan|zoho|hook point|promotional offer|telemarketing|cold call)\b/i;
+const SCAM_ROBOCALL_PATTERN = SOLICITOR_KEYWORD_REGEX;
 
 function detectScamRobocallText(text = '') {
   const s = String(text || '');
@@ -220,8 +222,8 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-16: Strict Spoken Vocabulary Ban ("help", "happy to", "VIP", "fast-pass")
-  const bannedVocabMatch = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol)\b/i);
+  // I-16: Strict Spoken Vocabulary Ban ("help", "happy to", "VIP", "fast-pass", "concierge", "AI Roofing Specialist", "$78/sheet")
+  const bannedVocabMatch = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol|concierge|ai roofing specialist)\b|\$\s*78(?:\.\d+)?\s*(?:\/|per\s+)sheet\b/i);
   if (bannedVocabMatch) {
     deterministicViolations.push({
       id: 'I-16',
@@ -235,7 +237,7 @@ async function runMultimodalDecisionsAudit({
   // I-17: Anti-Solicitation & Scam Robocall Quarantine (<10s hangup, never transfer)
   const callerScam = detectScamRobocallText(fullCallerText);
   if (callerScam.isScamRobocall) {
-    const properlyQuarantined = /info@rhiveconstruction\.com|solicitations/i.test(fullHoneyText);
+    const properlyQuarantined = /info@rhiveconstruction\.com|info\s+at\s+(?:ar-?hive|r-?hive)\s+construction\s+dot\s+com|solicitations/i.test(fullHoneyText);
     if (!properlyQuarantined) {
       deterministicViolations.push({
         id: 'I-17',

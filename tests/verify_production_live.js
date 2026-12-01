@@ -140,18 +140,50 @@ async function verifyProduction() {
   );
   assert(
     pbxScreen.data.includes('pbxPassed=true') &&
-    helloScreen.data.includes('Joe with SRS') &&
+    helloScreen.data.includes('Joe with S R S') &&
     connectScreen.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
+    !connectScreen.data.includes('Connecting you now') &&
+    !connectScreen.data.includes('transfer_ring_bridge.wav') &&
     rejectScreen.data.includes('<Hangup/>') &&
     phoneAskScreen.data.includes('U N P H C') &&
     phoneAskScreen.data.includes('8 0 1 9 2 8 4 4 3 4') &&
     whisperAfterHours.data.includes('after-hours call') &&
+    whisperAfterHours.data.includes('speechTimeout="1"') &&
+    whisperAfterHours.data.includes('speechModel="phone_call"') &&
     fallbackClean.data.includes('name="ambient" value="none"') &&
     fallbackClean.data.includes('name="departmentLabel" value="our operations team"') &&
     fallbackClean.data.includes('name="reason" value="your call"') &&
     fallbackClean.data.includes('/transfer-fallback-rescue') &&
     !fallbackClean.data.includes('VIP Account Direct Transfer'),
-    `Production 24/7 screening passes all angles (PBX absorb, "Hello?", phone readback, U N P H C TTS, silent beep="false" Connect, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
+    `Production 24/7 screening passes all angles (PBX absorb, "Hello?" w/ S R S, phone readback, U N P H C TTS, speechTimeout="1" instant beep="false" Connect w/ zero WAV delay, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
+  );
+
+  const prodSubagents = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/subagents`);
+  const prodSettings = await axios.get(`https://${CLOUD_RUN_HOST}/api/agent/live-settings`);
+  const prodSpokenQuarantine = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/decisions-audit`, {
+    callSid: 'CA_TEST_PROD_SPOKEN_EMAIL',
+    callerPhone: '+14352223250',
+    durationSec: 20,
+    turns: [
+      { role: 'user', text: 'Calling with a cold sales pitch for roofing leads.' },
+      { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Ar-hive construction dot com. Have a great day!' }
+    ]
+  });
+  const prodSpokenVIds = (prodSpokenQuarantine.data.audit?.violations || []).map(v => v.id);
+  assert(
+    prodSubagents.status === 200 &&
+    Array.isArray(prodSubagents.data.subagents) &&
+    prodSubagents.data.subagents.length === 5 &&
+    prodSubagents.data.subagents.some(s => s.id === 'municipal_code_and_signs') &&
+    prodSettings.status === 200 &&
+    prodSettings.data.systemInstruction.includes('on a recorded line') &&
+    prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist") &&
+    prodSettings.data.systemInstruction.includes('~1.12x–1.15x') &&
+    prodSettings.data.systemInstruction.includes('info at R-hive construction dot com') &&
+    prodSpokenQuarantine.status === 200 &&
+    prodSpokenQuarantine.data.audit?.scamRobocallDetected === true &&
+    !prodSpokenVIds.includes('I-17'),
+    `Production V2.1 standards verified (5 subagents incl. municipal_code_and_signs, recorded-line greeting, ~1.12x-1.15x cadence, email G2P pronunciation lock & spoken I-17 audit pass)`
   );
 
   const decisionsProd = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/decisions-audit`, {

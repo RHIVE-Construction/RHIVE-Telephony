@@ -9,6 +9,7 @@
  * ============================================================================
  */
 const crypto = require('crypto');
+const { applyG2pBrandLock } = require('./roofingLexicon');
 
 const FLASH_TTS_MODEL = process.env.FLASH_TTS_MODEL || 'gemini-3.8-flash-tts';
 const WHISPER_VOICE_NAME = process.env.HONEY_VOICE_NAME || 'Laomedeia';
@@ -55,7 +56,7 @@ function pruneWhisperCache() {
 }
 
 function getWhisperClipId(spokenText) {
-  const cleanText = String(spokenText || '').trim();
+  const cleanText = applyG2pBrandLock(String(spokenText || '').trim());
   if (!cleanText) return null;
   return crypto.createHash('sha1').update(`${WHISPER_VOICE_NAME}:${cleanText}`).digest('hex').slice(0, 20);
 }
@@ -76,7 +77,7 @@ function getWhisperClip(clipId) {
  * Safely falls back on timeout/API errors so telephony whispers never stall.
  */
 async function synthesizeHoneyWhisperClip(aiClient, spokenText, { timeoutMs = 4500, persistent = false } = {}) {
-  const cleanText = String(spokenText || '').trim();
+  const cleanText = applyG2pBrandLock(String(spokenText || '').trim());
   if (!aiClient || !cleanText) {
     return { ok: false, error: 'missing_ai_or_text' };
   }

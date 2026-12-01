@@ -25,6 +25,8 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 const INTERNAL_TEST_PHONES = new Set(['8019284434', '7275376637', '8017833317']);
 
+const SOLICITOR_KEYWORD_REGEX = /\b(google business profile|google listing|business listing specialists?|google search(?:es)?|listing (?:is |has been )?(?:flagged|suspended|not verified|incomplete)|not showing up on google|press (?:1|one|2|two) to (?:update|verify|speak|be removed|opt out)|verify your google|seo(?: services)?|search engine optimization|software sales|marketing agency|lead gen(?:eration)?|buy leads|exclusive leads|roofing leads|homeowner leads|storm leads|appointment setting|pay per appointment|digital marketing|google ads|facebook ads|website redesign|ranking on google|google maps|unclaimed listing|business funding|merchant cash advance|payroll services|workers comp(?:ensation)? quote|fleet tracking|solar partnership|voice broadcast|press (?:1|one) to speak|recruiting|staffing(?: agency| recruiter)?|merchant services|credit card processing|experian business credit|(?:business )?line of credit|pre-qualified for|working capital loan|zoho|hook point|promotional offer|telemarket(?:ing|er)?|cold call|(?:sales|vendor|marketing|cold)\s+pitch)\b/i;
+
 const IGNORE_FUZZY_WORDS = new Set([
   'construction', 'roofing', 'specialists', 'company', 'service', 'services',
   'group', 'corp', 'corporation', 'inc', 'llc', 'calling', 'called', 'call',
@@ -79,7 +81,7 @@ const COMMERCIAL_VIP_SEEDS = [
   {
     accountName: 'ICON National',
     canonicalCode: 'ICON National',
-    aliases: ['icon national', 'icon'],
+    aliases: ['icon national'],
     knownPhones: [],
     knownContacts: [],
     defaultSpecialist: 'michael'
@@ -95,7 +97,7 @@ const COMMERCIAL_VIP_SEEDS = [
   {
     accountName: 'Mint Construction',
     canonicalCode: 'Mint Construction',
-    aliases: ['mint construction', 'mint'],
+    aliases: ['mint construction'],
     knownPhones: [],
     knownContacts: [],
     defaultSpecialist: 'michael'
@@ -381,13 +383,70 @@ function isKnownCommercialCompany(companyText) {
  */
 function resolveVipTarget(defaultSpecialist, combinedText) {
   const txt = String(combinedText || '').toLowerCase();
-  if (/\b(kara|carrie|cara|billing|invoice|payable|receivable|accounting|payment|order|supplier|delivery|customer service)\b/i.test(txt)) {
+  if (/\b(kara|carrie|cara)\b/i.test(txt)) {
     return 'kara';
   }
-  if (/\b(michael|mike|leak|water|estimate|quote|inspection|roof|tarp|repair|commercial roof)\b/i.test(txt)) {
+  if (/\b(michael|mike)\b/i.test(txt)) {
+    return 'michael';
+  }
+  if (/\b(billing|invoice|payable|receivable|accounting|payment|order|supplier|delivery|customer service)\b/i.test(txt)) {
+    return 'kara';
+  }
+  if (/\b(leak|water|estimate|quote|inspection|roof|tarp|repair|commercial roof)\b/i.test(txt)) {
     return 'michael';
   }
   return defaultSpecialist || 'michael';
+}
+
+function matchGoogleContact({ phone10, combinedNorm, combinedText, phoneOnly = false }) {
+  for (const c of directoryCache.googleContacts) {
+    const phoneHit = phone10 && !INTERNAL_TEST_PHONES.has(phone10) && Array.isArray(c.phones) && c.phones.some(p => p.clean === phone10);
+    const orgHit = !phoneOnly && combinedNorm && c.organization && c.organization.length >= 4 && hasTokenMatch(combinedNorm, c.organization);
+    const fullNameHit = !phoneOnly && combinedNorm && c.givenName && c.familyName && c.familyName.length >= 3 &&
+      hasTokenMatch(combinedNorm, `${c.givenName} ${c.familyName}`);
+
+    if (phoneHit || orgHit || fullNameHit) {
+      const target = resolveVipTarget('michael', combinedText);
+      const acctLabel = c.organization ? `${c.name} (${c.organization})` : c.name;
+      return {
+        matched: true,
+        matchConfidence: 'exact',
+        tier: c.organization ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
+        accountName: c.organization || c.name,
+        canonicalCode: c.organization || c.name,
+        matchedContactName: c.name,
+        matchedBy: phoneHit ? 'google_contacts_phone' : (orgHit ? 'google_contacts_org' : 'google_contacts_name'),
+        preferredTarget: target,
+        privacyShield: true,
+        whisperSummary: `Known Contact ${acctLabel}`
+      };
+    }
+  }
+  return null;
+}
+
+function matchFirestoreContact({ phone10, combinedText }) {
+  if (!phone10 || INTERNAL_TEST_PHONES.has(phone10)) return null;
+  for (const fc of directoryCache.firestoreContacts) {
+    const isTrustedFirestoreVip = Boolean(fc.vipVerified) || isKnownCommercialCompany(fc.company);
+    if (fc.phone10 === phone10 && isTrustedFirestoreVip && (fc.company || (fc.name && fc.name.includes(' ')))) {
+      const target = resolveVipTarget('kara', combinedText);
+      const acctLabel = fc.company ? `${fc.name || 'Caller'} (${fc.company})` : fc.name;
+      return {
+        matched: true,
+        matchConfidence: 'exact',
+        tier: fc.company ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
+        accountName: fc.company || fc.name,
+        canonicalCode: fc.company || fc.name,
+        matchedContactName: fc.name || '',
+        matchedBy: 'firestore_contact_phone',
+        preferredTarget: target,
+        privacyShield: true,
+        whisperSummary: `Returning Account ${acctLabel}`
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -412,13 +471,10 @@ function matchVipOrCustomer({
   const phone10 = cleanPhone10(phone);
   const combinedText = [callerName, companyName, propertyAddress, reason, transcript].filter(Boolean).join(' ');
   const combinedNorm = normalizeMatchText(combinedText);
+  const isSolicitorText = SOLICITOR_KEYWORD_REGEX.test(combinedText);
+  const companyLooksSolicitor = Boolean(companyName && SOLICITOR_KEYWORD_REGEX.test(companyName));
 
-  // Never VIP-fast-pass obvious spam/cold-sales solicitors
-  if (/\b(seo|software sales|marketing agency|lead gen|experian business credit|line of credit|pre-qualified for|merchant services|staffing recruiter|zoho|hook point)\b/i.test(combinedText)) {
-    return { matched: false, isSolicitor: true };
-  }
-
-  // 1. Check Commercial VIP Seeds (Phone -> Alias/Acronym -> Known Contact)
+  // 1. Check Commercial VIP Seeds (Phone -> Alias/Acronym -> Known Contact; verified VIPs exempt from keyword block)
   for (const seed of COMMERCIAL_VIP_SEEDS) {
     if (phone10 && seed.knownPhones.includes(phone10)) {
       const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
@@ -435,7 +491,7 @@ function matchVipOrCustomer({
         whisperSummary: `VIP Commercial Account ${seed.accountName}${callerName ? ' — ' + callerName : ''}`
       };
     }
-    if (combinedNorm) {
+    if (combinedNorm && !companyLooksSolicitor) {
       const matchedAlias = seed.aliases.find(a => hasTokenMatch(combinedNorm, a));
       if (matchedAlias) {
         const target = resolveVipTarget(seed.defaultSpecialist, combinedText);
@@ -469,6 +525,13 @@ function matchVipOrCustomer({
         };
       }
     }
+  }
+
+  // Never VIP-fast-pass obvious spam/cold-sales solicitors unless verified by trusted VIP phone
+  if (isSolicitorText) {
+    const phoneMatch = matchGoogleContact({ phone10, combinedNorm, combinedText, phoneOnly: true }) ||
+      matchFirestoreContact({ phone10, combinedText });
+    return phoneMatch || { matched: false, isSolicitor: true };
   }
 
   // 2. Check Live Google Drive Commercial Shared Drive Folders (auto-discovers any newly added commercial accounts!)
@@ -522,52 +585,12 @@ function matchVipOrCustomer({
   }
 
   // 4. Check Live Google Contacts (by phone, full name, or organization)
-  for (const c of directoryCache.googleContacts) {
-    const phoneHit = phone10 && !INTERNAL_TEST_PHONES.has(phone10) && Array.isArray(c.phones) && c.phones.some(p => p.clean === phone10);
-    const orgHit = combinedNorm && c.organization && c.organization.length >= 4 && hasTokenMatch(combinedNorm, c.organization);
-    const fullNameHit = combinedNorm && c.givenName && c.familyName && c.familyName.length >= 3 &&
-      hasTokenMatch(combinedNorm, `${c.givenName} ${c.familyName}`);
-
-    if (phoneHit || orgHit || fullNameHit) {
-      const target = resolveVipTarget('michael', combinedText);
-      const acctLabel = c.organization ? `${c.name} (${c.organization})` : c.name;
-      return {
-        matched: true,
-        matchConfidence: 'exact',
-        tier: c.organization ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
-        accountName: c.organization || c.name,
-        canonicalCode: c.organization || c.name,
-        matchedContactName: c.name,
-        matchedBy: phoneHit ? 'google_contacts_phone' : (orgHit ? 'google_contacts_org' : 'google_contacts_name'),
-        preferredTarget: target,
-        privacyShield: true,
-        whisperSummary: `Known Contact ${acctLabel}`
-      };
-    }
-  }
+  const googleContactMatch = matchGoogleContact({ phone10, combinedNorm, combinedText });
+  if (googleContactMatch) return googleContactMatch;
 
   // 5. Check Firestore Contacts ONLY if not an internal test phone AND explicitly verified VIP or matched to a known commercial account
-  if (!INTERNAL_TEST_PHONES.has(phone10)) {
-    for (const fc of directoryCache.firestoreContacts) {
-      const isTrustedFirestoreVip = Boolean(fc.vipVerified) || isKnownCommercialCompany(fc.company);
-      if (phone10 && fc.phone10 === phone10 && isTrustedFirestoreVip && (fc.company || (fc.name && fc.name.includes(' ')))) {
-        const target = resolveVipTarget('kara', combinedText);
-        const acctLabel = fc.company ? `${fc.name || 'Caller'} (${fc.company})` : fc.name;
-        return {
-          matched: true,
-          matchConfidence: 'exact',
-          tier: fc.company ? 'KNOWN_COMMERCIAL_CONTACT' : 'KNOWN_CONTACT',
-          accountName: fc.company || fc.name,
-          canonicalCode: fc.company || fc.name,
-          matchedContactName: fc.name || '',
-          matchedBy: 'firestore_contact_phone',
-          preferredTarget: target,
-          privacyShield: true,
-          whisperSummary: `Returning Account ${acctLabel}`
-        };
-      }
-    }
-  }
+  const firestoreContactMatch = matchFirestoreContact({ phone10, combinedText });
+  if (firestoreContactMatch) return firestoreContactMatch;
 
   // 6. Fuzzy / Phonetic Account Pass for slightly unclear audio (e.g. "UMPHC", "Woodman", "Ken Garf")
   if (combinedNorm) {
@@ -683,6 +706,9 @@ function evaluateTransferAttempt({
 
   const isStirFailed = /failed|c$/i.test(String(stirVerstat || ''));
   const isVerifiedVip = Boolean(vipMatch.matched && !isStirFailed);
+  const solicitorMatch = !isVerifiedVip ? auditString.match(SOLICITOR_KEYWORD_REGEX) : null;
+  const isSolicitor = Boolean((!isVerifiedVip && vipMatch.isSolicitor) || solicitorMatch);
+  const solicitorSignal = solicitorMatch ? solicitorMatch[0] : (!isVerifiedVip && vipMatch.isSolicitor ? 'vip_directory_solicitor' : null);
   const nextAttempts = (screeningAttempts || 0) + 1;
   const isGenericName = !rawCallerName ||
     /^(caller|customer|unknown|anonymous|user|homeowner|n\/?a|none|someone|person|guest|client|direct caller)$/i.test(rawCallerName);
@@ -698,7 +724,7 @@ function evaluateTransferAttempt({
   if (!hasCompanyOrProperty) missingFields.push('companyOrProperty');
   if (!hasSpecificReason && !hasCompanyOrProperty) missingFields.push('reason');
 
-  let screeningQuestion = 'Of course! Who may I say is calling, and what company, property, or project is this regarding?';
+  let screeningQuestion = 'Of course! Who may I say is calling?';
   if (!hasCallerName && hasCompanyOrProperty) {
     const contextPhrase = hasPropertyAddress
       ? (/^the\s+/i.test(propertyAddress)
@@ -709,9 +735,9 @@ function evaluateTransferAttempt({
       : `with ${companyName}`;
     screeningQuestion = `Of course! Who may I say is calling ${contextPhrase}?`;
   } else if (!hasCallerName && !hasCompanyOrProperty && hasSpecificReason) {
-    screeningQuestion = 'Of course! Who may I say is calling, and what company or property are you with?';
+    screeningQuestion = 'Of course! Who may I say is calling?';
   } else if (hasCallerName && !hasCompanyOrProperty && !hasSpecificReason) {
-    screeningQuestion = `Of course, ${rawCallerName}! What company or property are you with, and what is this regarding?`;
+    screeningQuestion = `Of course, ${rawCallerName}! What company or project is this regarding?`;
   }
 
   const shouldEnforceAttempt1Screening = !isVerifiedVip && nextAttempts === 1 && (!hasCallerName || (!hasCompanyOrProperty && !hasSpecificReason));
@@ -747,6 +773,8 @@ function evaluateTransferAttempt({
     vipMatch,
     isStirFailed,
     isVerifiedVip,
+    isSolicitor,
+    solicitorSignal,
     screeningAttempts: nextAttempts,
     isGenericName,
     isGenericReason,
@@ -773,6 +801,7 @@ function evaluateTransferAttempt({
 module.exports = {
   COMMERCIAL_VIP_SEEDS,
   INTERNAL_TEST_PHONES,
+  SOLICITOR_KEYWORD_REGEX,
   syncVipDirectory,
   matchVipOrCustomer,
   getVipDirectorySummary,
