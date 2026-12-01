@@ -657,8 +657,17 @@ function evaluateTransferAttempt({
 } = {}) {
   const rawCallerName = (args?.callerName || sessionData.callerName || sessionData.customerName || '').trim();
   let companyName = (args?.companyName || args?.vendorName || sessionData.companyName || '').trim();
-  const propertyAddress = (args?.propertyAddress || sessionData.verifiedAddress || '').trim();
+  let propertyAddress = (args?.propertyAddress || sessionData.verifiedAddress || '').trim();
   const rawReason = (args?.reason || sessionData.transferReason || '').trim();
+  if (!propertyAddress || /^(none|property on file|n\/?a)$/i.test(propertyAddress)) {
+    const propMatch = `${rawReason} ${callerSpokenText}`.match(/\b([A-Z0-9][A-Za-z0-9'.-]*(?:\s+[A-Z0-9][A-Za-z0-9'.-]*){0,3}\s+(?:property|project|building|site|plaza|apartments))\b/i);
+    if (propMatch && propMatch[1]) {
+      const candidateProp = propMatch[1].replace(/^(?:the|my|a|our|this|that)\s+/i, '').trim();
+      if (candidateProp && !/^(?:new|roof|roofing|commercial|residential|active|current|specific)\s+(?:property|project|building|site)$/i.test(candidateProp)) {
+        propertyAddress = candidateProp;
+      }
+    }
+  }
   const auditString = `${rawCallerName} ${companyName} ${rawReason} ${propertyAddress} ${callerSpokenText}`.toLowerCase();
 
   const vipMatch = existingVipMatch?.matched
@@ -679,8 +688,33 @@ function evaluateTransferAttempt({
     /^(caller|customer|unknown|anonymous|user|homeowner|n\/?a|none|someone|person|guest|client|direct caller)$/i.test(rawCallerName);
   const isGenericReason = !rawReason ||
     /^(your call|their call|transfer|general|call|speak to (?:michael|kara)|talk to (?:michael|kara)|connect(?: me)?)$/i.test(rawReason);
+  const hasCallerName = !isGenericName;
+  const hasPropertyAddress = Boolean(propertyAddress && !/^(none|property on file|n\/?a)$/i.test(propertyAddress));
+  const hasCompanyOrProperty = Boolean(companyName || hasPropertyAddress);
+  const hasSpecificReason = !isGenericReason;
 
-  const shouldEnforceAttempt1Screening = !isVerifiedVip && nextAttempts === 1 && (isGenericName || (!companyName && isGenericReason));
+  const missingFields = [];
+  if (!hasCallerName) missingFields.push('callerName');
+  if (!hasCompanyOrProperty) missingFields.push('companyOrProperty');
+  if (!hasSpecificReason && !hasCompanyOrProperty) missingFields.push('reason');
+
+  let screeningQuestion = 'Of course! Who may I say is calling, and what company, property, or project is this regarding?';
+  if (!hasCallerName && hasCompanyOrProperty) {
+    const contextPhrase = hasPropertyAddress
+      ? (/^the\s+/i.test(propertyAddress)
+          ? `about ${propertyAddress}`
+          : (/property|project|building|site/i.test(propertyAddress)
+              ? `about the ${propertyAddress}`
+              : `about ${propertyAddress}`))
+      : `with ${companyName}`;
+    screeningQuestion = `Of course! Who may I say is calling ${contextPhrase}?`;
+  } else if (!hasCallerName && !hasCompanyOrProperty && hasSpecificReason) {
+    screeningQuestion = 'Of course! Who may I say is calling, and what company or property are you with?';
+  } else if (hasCallerName && !hasCompanyOrProperty && !hasSpecificReason) {
+    screeningQuestion = `Of course, ${rawCallerName}! What company or property are you with, and what is this regarding?`;
+  }
+
+  const shouldEnforceAttempt1Screening = !isVerifiedVip && nextAttempts === 1 && (!hasCallerName || (!hasCompanyOrProperty && !hasSpecificReason));
 
   const explicitKara = Boolean(
     args?.askedForPerson === 'kara' ||
@@ -716,6 +750,12 @@ function evaluateTransferAttempt({
     screeningAttempts: nextAttempts,
     isGenericName,
     isGenericReason,
+    hasCallerName,
+    hasPropertyAddress,
+    hasCompanyOrProperty,
+    hasSpecificReason,
+    missingFields,
+    screeningQuestion,
     shouldEnforceAttempt1Screening,
     explicitKara,
     explicitMichael,
@@ -725,6 +765,7 @@ function evaluateTransferAttempt({
     auditString,
     rawCallerName,
     companyName,
+    propertyAddress,
     rawReason
   };
 }

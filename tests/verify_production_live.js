@@ -97,8 +97,13 @@ async function verifyProduction() {
     StirVerstat: 'TN-Validation-Passed-A'
   });
   assert(
-    twiml.status === 200 && twiml.data.includes('/voice-stream-fallback') && !twiml.data.includes('<Play>') && twiml.data.includes('name="stirVerstat" value="TN-Validation-Passed-A"'),
-    `Production POST /twiml opens <Connect><Stream> immediately (0ms lag), propagates StirVerstat & arms Zero-Dead-Air /voice-stream-fallback`
+    twiml.status === 200 &&
+    twiml.data.includes('/voice-stream-fallback') &&
+    twiml.data.includes('<Play>') &&
+    twiml.data.includes('/audio/transfer_ring.wav') &&
+    twiml.data.indexOf('<Play>') < twiml.data.indexOf('<Connect>') &&
+    twiml.data.includes('name="stirVerstat" value="TN-Validation-Passed-A"'),
+    `Production POST /twiml plays 1 crisp inbound ring (/audio/transfer_ring.wav) before <Connect><Stream>, propagates StirVerstat & arms Zero-Dead-Air /voice-stream-fallback`
   );
 
   const bridgeWav = await axios.get(`https://${CLOUD_RUN_HOST}/audio/transfer_ring_bridge.wav`, { responseType: 'arraybuffer' });
@@ -144,8 +149,9 @@ async function verifyProduction() {
     fallbackClean.data.includes('name="ambient" value="none"') &&
     fallbackClean.data.includes('name="departmentLabel" value="our operations team"') &&
     fallbackClean.data.includes('name="reason" value="your call"') &&
+    fallbackClean.data.includes('/transfer-fallback-rescue') &&
     !fallbackClean.data.includes('VIP Account Direct Transfer'),
-    `Production 24/7 screening passes all angles (PBX absorb, "Hello?", phone readback, U N P H C TTS, silent beep="false" Connect, Reject pull-off-hold, ambient="none" & operations default fallback)`
+    `Production 24/7 screening passes all angles (PBX absorb, "Hello?", phone readback, U N P H C TTS, silent beep="false" Connect, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
   );
 
   const decisionsProd = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/decisions-audit`, {
@@ -218,62 +224,82 @@ async function verifyProduction() {
     `Production POST /api/telephony/aqua-nightly-sweep dryRun responds 200 OK (recordingsAudited=${prodSweepDry.data.recordingsAudited})`
   );
 
-  // 6. LIVE PRODUCTION WSS /media-stream HONEY VOICE AUDIO SYNTHESIS PROOF
-  let frames = 0;
-  let ttfaMs = null;
-  const t0 = Date.now();
+  // 6. LIVE PRODUCTION WSS /media-stream HONEY VOICE AUDIO SYNTHESIS PROOF (OPENING + POST-REJECT FALLBACK)
+  async function runWssAudioCheck(streamSid, callSid, customParameters) {
+    let chunkCount = 0;
+    let firstFrameMs = null;
+    const startedAt = Date.now();
+    await new Promise((resolve) => {
+      const ws = new WebSocket(`wss://${CLOUD_RUN_HOST}/media-stream`);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch (_) {}
+        resolve();
+      }, 9000);
 
-  await new Promise((resolve) => {
-    const ws = new WebSocket(`wss://${CLOUD_RUN_HOST}/media-stream`);
-    const timer = setTimeout(() => {
-      try { ws.close(); } catch (_) {}
-      resolve();
-    }, 9000);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({
+          event: 'start',
+          start: { streamSid, callSid, customParameters }
+        }));
+      });
 
-    ws.on('open', () => {
-      ws.send(JSON.stringify({
-        event: 'start',
-        start: {
-          streamSid: 'MZ_PROD_CANARY_TEST',
-          callSid: 'CA_PROD_CANARY_TEST',
-          customParameters: {
-            caller: '+18015550199',
-            callSid: 'CA_PROD_CANARY_TEST',
-            agentType: 'intake',
-            selection: 'direct_switchboard',
-            selectionLabel: 'direct executive switchboard',
-            ambient: 'none'
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.event === 'media' && msg.media?.payload) {
+            chunkCount++;
+            if (firstFrameMs === null) firstFrameMs = Date.now() - startedAt;
+            if (chunkCount >= 35) {
+              clearTimeout(timer);
+              ws.send(JSON.stringify({ event: 'stop' }));
+              setTimeout(() => {
+                try { ws.close(); } catch (_) {}
+                resolve();
+              }, 250);
+            }
           }
-        }
-      }));
-    });
+        } catch (_) {}
+      });
 
-    ws.on('message', (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString());
-        if (msg.event === 'media' && msg.media?.payload) {
-          frames++;
-          if (ttfaMs === null) ttfaMs = Date.now() - t0;
-          if (frames >= 35) {
-            clearTimeout(timer);
-            ws.send(JSON.stringify({ event: 'stop' }));
-            setTimeout(() => {
-              try { ws.close(); } catch (_) {}
-              resolve();
-            }, 250);
-          }
-        }
-      } catch (_) {}
+      ws.on('error', (err) => {
+        console.error('  [WS Error]', err.message);
+        clearTimeout(timer);
+        resolve();
+      });
     });
+    return { frames: chunkCount, ttfaMs: firstFrameMs };
+  }
 
-    ws.on('error', (err) => {
-      console.error('  [WS Error]', err.message);
-      clearTimeout(timer);
-      resolve();
-    });
+  const openingWss = await runWssAudioCheck('MZ_PROD_CANARY_TEST', 'CA_PROD_CANARY_TEST', {
+    caller: '+18015550199',
+    callSid: 'CA_PROD_CANARY_TEST',
+    agentType: 'intake',
+    selection: 'direct_switchboard',
+    selectionLabel: 'direct executive switchboard',
+    ambient: 'none'
   });
+  assert(openingWss.frames >= 25, `LIVE PRODUCTION Honey (wss://${CLOUD_RUN_HOST}/media-stream) synthesized ${openingWss.frames} G.711u RTP audio frames (TTFA: ${openingWss.ttfaMs}ms)!`);
 
-  assert(frames >= 25, `LIVE PRODUCTION Honey (wss://${CLOUD_RUN_HOST}/media-stream) synthesized ${frames} G.711u RTP audio frames (TTFA: ${ttfaMs}ms)!`);
+  const fallbackWss = await runWssAudioCheck('MZ_PROD_FALLBACK_TEST', 'CA_PROD_FALLBACK_TEST', {
+    caller: '+18015550199',
+    callSid: 'CA_PROD_FALLBACK_TEST',
+    agentType: 'intake',
+    selection: 'transfer_fallback_michael',
+    selectionLabel: 'Michael busy fallback',
+    ambient: 'none',
+    targetSpecialist: 'Michael Robinson',
+    targetEntity: 'Michael',
+    departmentLabel: 'our project design team',
+    senderTitle: 'Michael with RHIVE Construction',
+    askedForPerson: 'michael',
+    callerName: 'Joseph',
+    propertyAddress: 'Homegrown property',
+    reason: 'Speaking about the Homegrown property'
+  });
+  assert(
+    fallbackWss.frames >= 25 && fallbackWss.ttfaMs !== null && fallbackWss.ttfaMs < 5000,
+    `LIVE PRODUCTION Honey POST-REJECT FALLBACK (transfer_fallback_michael) synthesized ${fallbackWss.frames} G.711u RTP audio frames with zero dead air (TTFA: ${fallbackWss.ttfaMs}ms)!`
+  );
 
   console.log('==================================================================');
   console.log(` PRODUCTION VERIFICATION: ${passed} / ${total} Passed (${Math.round((passed / total) * 100)}%)`);

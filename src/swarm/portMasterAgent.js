@@ -181,11 +181,72 @@ async function twilioRequestJson(url, { method = 'GET', headers = {}, body = und
 
 /**
  * Initializes Gmail API client for michael@rhiveconstruction.com using:
- *   1. RHIVE_GMAIL_TOKEN_BASE64 env var (Cloud Run production secret)
- *   2. config/rhive_token.json (confirmed gmail.modify scope)
- *   3. /tmp/rhive_gmail_token.json fallback
+ *   1. Domain-Wide Delegation (DWD) Service Account impersonating michael@rhiveconstruction.com:
+ *      - GOOGLE_WORKSPACE_DWD_SA_BASE64 env var (Cloud Run production secret)
+ *      - GOOGLE_WORKSPACE_DWD_SA_PATH env var or omni-clone/auth/service-account.json
+ *   2. RHIVE_GMAIL_TOKEN_BASE64 env var (OAuth token fallback)
+ *   3. /tmp/rhive_gmail_token.json or config/rhive_token.json fallback
  */
 function getGmailClient() {
+  if (!google) return null;
+
+  // 1. Prefer Workspace DWD Service Account impersonating michael@rhiveconstruction.com
+  //    (config/rhive_token.json was empirically verified to belong to personal mjrob14@gmail.com)
+  const dwdSubject =
+    process.env.RHIVE_GMAIL_IMPERSONATE_EMAIL || 'michael@rhiveconstruction.com';
+  let dwdSaCreds = null;
+
+  if (process.env.GOOGLE_WORKSPACE_DWD_SA_BASE64) {
+    try {
+      const decoded = Buffer.from(
+        process.env.GOOGLE_WORKSPACE_DWD_SA_BASE64,
+        'base64'
+      ).toString('utf8');
+      dwdSaCreds = JSON.parse(decoded);
+    } catch (err) {
+      console.warn('[PortMaster] Failed decoding GOOGLE_WORKSPACE_DWD_SA_BASE64:', err.message);
+    }
+  }
+
+  if (!dwdSaCreds) {
+    const dwdCandidatePaths = [
+      process.env.GOOGLE_WORKSPACE_DWD_SA_PATH || '',
+      path.join(__dirname, '..', '..', 'omni-clone', 'auth', 'service-account.json'),
+      path.join(__dirname, '..', '..', '..', 'omni-clone', 'auth', 'service-account.json'),
+      path.join(process.cwd(), 'omni-clone', 'auth', 'service-account.json'),
+      path.join(process.cwd(), '..', 'omni-clone', 'auth', 'service-account.json')
+    ].filter(Boolean);
+    const foundSaPath = dwdCandidatePaths.find((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch (_) {
+        return false;
+      }
+    });
+    if (foundSaPath) {
+      try {
+        dwdSaCreds = JSON.parse(fs.readFileSync(foundSaPath, 'utf8'));
+      } catch (err) {
+        console.warn(`[PortMaster] Failed reading DWD service account at ${foundSaPath}:`, err.message);
+      }
+    }
+  }
+
+  if (dwdSaCreds && dwdSaCreds.client_email && dwdSaCreds.private_key && google.auth?.JWT) {
+    try {
+      const jwtAuth = new google.auth.JWT({
+        email: dwdSaCreds.client_email,
+        key: dwdSaCreds.private_key,
+        scopes: ['https://www.googleapis.com/auth/gmail.modify'],
+        subject: dwdSubject
+      });
+      return google.gmail({ version: 'v1', auth: jwtAuth });
+    } catch (err) {
+      console.warn('[PortMaster] Failed initializing DWD JWT Gmail client:', err.message);
+    }
+  }
+
+  // 2. Fallback to OAuth2 token (RHIVE_GMAIL_TOKEN_BASE64 or local token JSON)
   let tokenData = null;
 
   if (process.env.RHIVE_GMAIL_TOKEN_BASE64) {
@@ -212,7 +273,7 @@ function getGmailClient() {
     }
   }
 
-  if (tokenData && google && (tokenData.refresh_token || tokenData.access_token)) {
+  if (tokenData && (tokenData.refresh_token || tokenData.access_token)) {
     const oAuth2Client = new google.auth.OAuth2(
       tokenData.client_id || process.env.GOOGLE_OAUTH_CLIENT_ID,
       tokenData.client_secret || process.env.GOOGLE_OAUTH_CLIENT_SECRET

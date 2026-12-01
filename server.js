@@ -72,10 +72,38 @@ const {
 } = require('./services/flashTtsWhisper');
 const { createRuntimeStateStore } = require('./services/runtimeStateStore');
 
+// RHIVE Sovereign Telephony OS V2 Modules (RBAC, Zero-Tax Audio, Carrier Router, FCM, Swarm, Co-Pilot)
+const {
+  requireAuth: v2RequireAuth,
+  defaultFirestoreStore: v2FirestoreStore
+} = require('./src/auth/firebaseAuthMiddleware');
+const { createUsersRouter } = require('./src/routes/usersRoutes');
+const { createNumbersRouter } = require('./src/routes/numbersRoutes');
+const { createApprovalsRouter } = require('./src/routes/approvalsRoutes');
+const { mountSwarmRoutes } = require('./src/routes/swarmRoutes');
+const carrierRouter = require('./src/services/carrierRouter');
+const fcmPushService = require('./src/services/fcmPushService');
+const { createCallRecorder, createRecordingsRouter } = require('./src/voice/zeroTaxRecorder');
+const { createCopilotStreamBridge } = require('./src/voice/copilotStreamBridge');
+
 try { require('dotenv').config(); } catch(e) {}
 
 const LIVE_VOICE_MODEL = process.env.LIVE_VOICE_MODEL || 'gemini-3.8-live';
 const TWILIO_TWIML_APP_SID = process.env.TWILIO_TWIML_APP_SID || 'AP5cbc2ac9c93cd200821821ba09cc9198';
+
+// Zero-Tax Recording Gate: Twilio paid recording ($0.0025/min + perpetual storage) is OFF by default.
+// Cloud Run ZeroTaxCallRecorder + client uploads archive straight to Google Drive at $0.0000/min Twilio cost.
+function isTwilioPaidRecordingEnabled() {
+  return process.env.TWILIO_PAID_RECORDING === 'true';
+}
+function getTwilioDialRecordAttr() {
+  return isTwilioPaidRecordingEnabled() ? ' record="record-from-answer-dual"' : '';
+}
+function getTwilioConfRecordAttr(host) {
+  return isTwilioPaidRecordingEnabled()
+    ? ` record="record-from-start" recordingStatusCallback="https://${host}/recording-callback"`
+    : '';
+}
 
 // ============================================================================
 // SOVEREIGN AUTHENTICATION & CRYPTOGRAPHIC SESSION ENGINE
@@ -127,7 +155,12 @@ function verifySessionToken(tokenString) {
       return null;
     }
   } else if (parts.length === 1) {
-    // Backwards compatibility with unsigned legacy tokens in dev/test mode
+    // Hardened Fail-Closed Gate: reject unsigned legacy 1-part base64 tokens everywhere
+    // EXCEPT the explicit local test harness (NODE_ENV === 'test' || PORT === '8996').
+    const isExplicitLocalTest = process.env.NODE_ENV === 'test' || String(process.env.PORT) === '8996';
+    if (!isExplicitLocalTest) {
+      return null;
+    }
     try {
       const payload = JSON.parse(Buffer.from(tokenString, 'base64url').toString('utf8'));
       if (payload.exp && (payload.exp < Date.now())) return null;
@@ -1585,9 +1618,9 @@ function pcm24kToMuLaw8kWithAmbient(pcm24kBuf, ambientMode = 'composite', sessio
 // ============================================================================
 // CARRIER SMS, RECORDING & PSTN HELPERS (HTTPS / AXIOS)
 // ============================================================================
-// JustCall 10DLC Registered Numbers & API Credentials
-const JUSTCALL_API_KEY = process.env.JUSTCALL_API_KEY || 'a17cfb9db5b7c22cea29a7137fa8155747fa7f3a';
-const JUSTCALL_API_SECRET = process.env.JUSTCALL_API_SECRET || '6a26fc50edf3b5444898c311e4c8b13c9af42615';
+// JustCall 10DLC Registered Numbers & API Credentials (ZERO hardcoded secrets)
+const JUSTCALL_API_KEY = process.env.JUSTCALL_API_KEY || '';
+const JUSTCALL_API_SECRET = process.env.JUSTCALL_API_SECRET || '';
 const JUSTCALL_KARA_NUMBER = '+18014410024';
 const JUSTCALL_MICHAEL_NUMBER = '+18014491451';
 const JUSTCALL_MAIN_NUMBER = '+14354176637';
@@ -1595,7 +1628,7 @@ const JUSTCALL_HUNNI_INTAKE = '+13149376637';
 
 /**
  * Dispatches executive lead summary directly to the Main Office line (+14354176637)
- * from Hunni Intake (+13149376637). Populates immediately inside the JustCall Main Line
+ * from Hunni Intake (+13149376637). Populates immediately inside the Main Line
  * feed without buzzing Michael and Kara's personal cell phones.
  */
 async function sendExecutiveSummarySms(body) {
@@ -1607,6 +1640,18 @@ async function sendExecutiveSummarySms(body) {
     let cleanBody = body || '';
     if (cleanBody.length > 1500) {
       cleanBody = cleanBody.substring(0, 1470) + '...\n[Full lead in Google Drive]';
+    }
+    if (process.env.CARRIER_ROUTER_ENABLED !== 'false' && carrierRouter && typeof carrierRouter.sendSms === 'function') {
+      const routed = await carrierRouter.sendSms({
+        from: JUSTCALL_HUNNI_INTAKE,
+        to: JUSTCALL_MAIN_NUMBER,
+        body: cleanBody,
+        metadata: { source: 'executive_summary_sms' }
+      });
+      if (routed && routed.success) {
+        console.log(`[Executive Summary SMS] Delivered via carrierRouter (${routed.provider}) to Main Line feed (435-417-6637)`);
+        return routed;
+      }
     }
     const res = await sendJustCallSms({
       fromNumber: JUSTCALL_HUNNI_INTAKE,
@@ -1623,6 +1668,10 @@ async function sendExecutiveSummarySms(body) {
 
 async function sendJustCallSms({ fromNumber, toNumber, body }) {
   try {
+    if (!JUSTCALL_API_KEY || !JUSTCALL_API_SECRET) {
+      console.warn('[JustCall SMS Skipped] JUSTCALL_API_KEY / JUSTCALL_API_SECRET env vars are not configured.');
+      return null;
+    }
     const from = fromNumber || JUSTCALL_MAIN_NUMBER;
     const cleanTo = (toNumber || '').replace(/[^0-9+]/g, '');
     let cleanBody = body || '';
@@ -1649,18 +1698,25 @@ async function sendJustCallSms({ fromNumber, toNumber, body }) {
 }
 
 async function sendCarrierSms(to, body) {
-  // Primary: JustCall 10DLC (from Main Office line +14354176637, 100% carrier delivery)
-  try {
-    const jcRes = await sendJustCallSms({ fromNumber: JUSTCALL_MAIN_NUMBER, toNumber: to, body });
-    if (jcRes && (jcRes.status === 'success' || jcRes.status === 'sent' || jcRes.id || jcRes.data)) {
-      console.log(`[Carrier SMS] Delivered via JustCall 10DLC to ${to}`);
-      return jcRes;
+  // Primary: Dynamic Per-DID Sovereign Carrier Router (Twilio A2P 10DLC -> JustCall transitional fallback)
+  if (process.env.CARRIER_ROUTER_ENABLED !== 'false' && carrierRouter && typeof carrierRouter.sendSms === 'function') {
+    try {
+      const routed = await carrierRouter.sendSms({
+        from: JUSTCALL_MAIN_NUMBER,
+        to,
+        body,
+        metadata: { source: 'sendCarrierSms' }
+      });
+      if (routed && routed.success) {
+        console.log(`[Carrier SMS] Delivered via carrierRouter (${routed.provider}) to ${to}`);
+        return routed;
+      }
+    } catch (routerErr) {
+      console.warn(`[Carrier SMS Router Warning] ${routerErr.message}, falling back...`);
     }
-  } catch (jcErr) {
-    console.warn(`[Carrier SMS JustCall Warning] ${jcErr.message}, falling back to Twilio...`);
   }
 
-  // Secondary Fallback: Twilio REST API
+  // Secondary Fallback: Twilio REST API (A2P 10DLC Messaging Service)
   try {
     const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
     const postData = querystring.stringify({
@@ -1691,9 +1747,9 @@ async function sendCarrierSms(to, body) {
 
 
 /**
- * Multi-Channel SMS Dispatcher (Pure JustCall 10DLC Architecture):
- * Dispatches strictly through JustCall active 10DLC numbers (Kara, Michael, or Main Office)
- * and logs to Firestore sms_logs. Eliminates duplicate Twilio carrier SMS to callers.
+ * Multi-Channel SMS Dispatcher (Dynamic Per-DID Sovereign Carrier Router):
+ * Dispatches via src/services/carrierRouter.js (auto-routes Twilio-ported DIDs via
+ * A2P 10DLC MG9e8bff30d3f2a2807c01157822c3a16d and transitional JustCall DIDs via env creds).
  */
 async function sendMultiChannelSms({ to, body, preferredSender = 'kara' }) {
   if (isSimulationOrTest(to)) {
@@ -1709,10 +1765,34 @@ async function sendMultiChannelSms({ to, body, preferredSender = 'kara' }) {
     fromNumber = JUSTCALL_MICHAEL_NUMBER;
   }
 
-  // 1. Dispatch strictly via JustCall 10DLC active registered number
-  const jcRes = await sendJustCallSms({ fromNumber, toNumber: to, body });
+  // 1. Primary: Dispatch via Sovereign Carrier Router (automatically logs to Firestore)
+  if (process.env.CARRIER_ROUTER_ENABLED !== 'false' && carrierRouter && typeof carrierRouter.sendSms === 'function') {
+    const routed = await carrierRouter.sendSms({
+      from: fromNumber,
+      to,
+      body,
+      metadata: { source: 'sendMultiChannelSms', preferredSender }
+    });
+    if (routed && routed.success) {
+      return routed;
+    }
+    // If JustCall env creds are absent on a transitional DID, fall back to live Twilio Sovereign Honey DID
+    if (routed && routed.code === 'MISSING_CREDENTIALS' && TWILIO_NUMBER) {
+      const twilioFallback = await carrierRouter.sendSms({
+        from: TWILIO_NUMBER,
+        to,
+        body,
+        metadata: { source: 'sendMultiChannelSms_twilio_fallback', preferredSender, originalFrom: fromNumber }
+      });
+      if (twilioFallback && twilioFallback.success) {
+        return twilioFallback;
+      }
+    }
+    return routed;
+  }
 
-  // 2. Log outbound SMS to Firestore sms_logs
+  // 2. Legacy Fallback if carrierRouter explicitly disabled
+  const jcRes = await sendJustCallSms({ fromNumber, toNumber: to, body });
   recordSmsLogToFirestore({
     from: fromNumber,
     to: to,
@@ -1857,6 +1937,7 @@ function isSyntheticCallSid(callSid) {
 }
 
 async function startCallRecording(callSid) {
+  if (!isTwilioPaidRecordingEnabled()) return null;
   if (isSyntheticCallSid(callSid)) return null;
   try {
     const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
@@ -2090,7 +2171,7 @@ async function executeScreenedTransfer(options) {
     const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
-        <Conference beep="false" waitUrl="https://${host}/hold-music?option=${opt}&amp;callSid=${callSid}" startConferenceOnEnter="true" endConferenceOnExit="false" record="record-from-start" recordingStatusCallback="https://${host}/recording-callback">
+        <Conference beep="false" waitUrl="https://${host}/hold-music?option=${opt}&amp;callSid=${callSid}" startConferenceOnEnter="true" endConferenceOnExit="false"${getTwilioConfRecordAttr(host)}>
             ${holdConfName}
         </Conference>
     </Dial>
@@ -2756,6 +2837,7 @@ function addToBoundedSet(set, value, maxSize = 500) {
 const phoneFolderCache = new Map();
 const uploadedRecordingSids = new Set();
 const completedCallSessions = new Map();
+const completedFallbackLegs = new Map();
 const SILENCE_PCM_16K_B64 = Buffer.alloc(640).toString('base64'); // Pre-allocated 20ms @ 16kHz 16-bit PCM digital silence for noise gating
 
 const runtimeState = createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid });
@@ -3111,7 +3193,7 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       sessionData.hangupReason === 'solicitor_quarantine' ||
       transcriptScamCheck.isScamRobocall
     );
-    const isSilentShortHangup = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer && callDurationSec < 12;
+    const isSilentShortHangup = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer && !sessionData.isFallbackResume && callDurationSec < 12;
     const hasZeroCallerSpeech = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer;
 
     let summaryText = 'No conversation recorded.';
@@ -4333,12 +4415,12 @@ async function executeInspectionBooking(params) {
 // ============================================================================
 const DYNAMIC_GREETINGS = {
   direct_switchboard: [
-    "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?",
-    "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?",
+    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?"
   ],
   '1': [
-    "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?",
-    "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?",
+    "Hi! This is Honey, R-hive's AI Roof Specialist—how may I assist your call today?"
   ],
   '2': [
     "R-hive Construction Roofing Specialists! This is Honey on rapid emergency dispatch! Where is your active leak located so we can get tarping scheduled right away?",
@@ -4372,7 +4454,7 @@ const AGENT_PROFILES = {
     name: 'Honey Intake Specialist',
     version: '2.0.0',
     voice: 'Laomedeia',
-    speed: 1.1,
+    speed: 1.15,
     tone: 'smiling_high_energy',
     bargeInThreshold: 2200,
     systemInstruction: HONEY_CORE_SYSTEM_INSTRUCTION,
@@ -4904,6 +4986,7 @@ class CallSession {
     this.pendingTransferOptions = null;
     this.pendingTransferTimer = null;
     this.pendingTransferExecuted = false;
+    this.pendingTransferAudioBaseline = 0;
     this.isFallbackResume = this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael';
 
     // Disconnect and carrier termination state
@@ -5055,7 +5138,7 @@ class CallSession {
       // Pre-record completed session BEFORE closing WebSocket or terminating PSTN leg
       // so /voice-stream-fallback never mistakes a graceful hangup for a 0-frame silent crash!
       if (this.callSid) {
-        setBoundedMap(completedCallSessions, this.callSid, {
+        const completionRecord = {
           callSid: this.callSid,
           callerPhone: this.callerPhone,
           conversationTurns: this.conversationTurns,
@@ -5065,7 +5148,11 @@ class CallSession {
           firstAudioLatencyMs: this.firstAudioLatencyMs,
           hangupReason: this.hangupReason || 'customer_goodbye',
           closedAt: Date.now()
-        }, 150);
+        };
+        setBoundedMap(completedCallSessions, this.callSid, completionRecord, 150);
+        if (this.isFallbackResume) {
+          setBoundedMap(completedFallbackLegs, this.callSid, completionRecord, 150);
+        }
       }
       await terminateTwilioCall(this.callSid);
       if (this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
@@ -5081,6 +5168,9 @@ class CallSession {
     this.streamSid = streamSid;
     this.callSid = callSid;
     this.callerPhone = callerPhone;
+    this.zeroTaxRecorder = (!isSyntheticCallSid(callSid) && process.env.NODE_ENV !== 'test')
+      ? createCallRecorder({ callSid, callerPhone, channels: 2 })
+      : null;
 
     // Automatic Identity Initialization for Founder Line (+18019284434)
     if (isMichaelPersonalTest(callerPhone)) {
@@ -5184,21 +5274,12 @@ class CallSession {
         console.log(`[CallSession ${callSid}] 🛡️ Injected Founder Admin Tools (propose_live_system_update, confirm_and_apply_system_update, trigger_git_sync_and_deploy) exclusively for Michael Robinson.`);
       }
 
-      // Resolve any saved Google Gemini Live sessionResumption handle across hold/fallback legs (memory -> Firestore)
-      let savedResumptionHandle = null;
+      // Use a fresh clean Gemini Live session with full injected continuity context on /transfer-fallback
+      // rather than restoring a pre-hold sessionResumption handle right after a toolCall turn, which can
+      // deadlock on 0 audio frames.
+      const savedResumptionHandle = null;
       if (this.isFallbackResume && this.callSid) {
-        const memHandle = sessionResumptionHandles.get(this.callSid);
-        if (memHandle && memHandle.handle) {
-          savedResumptionHandle = memHandle.handle;
-        } else {
-          const persisted = await readTransferRuntimeState(this.callSid);
-          if (persisted && persisted.sessionResumptionHandle) {
-            savedResumptionHandle = persisted.sessionResumptionHandle;
-          }
-        }
-        if (savedResumptionHandle) {
-          console.log(`[CallSession ${callSid}] 🔄 Restoring Gemini Live sessionResumption handle for single-session continuity after hold.`);
-        }
+        console.log(`[CallSession ${callSid}] 🔄 Initializing fresh Gemini Live session for fallback continuity after hold (Caller="${this.sessionData.callerName || 'Unknown'}", Project="${this.sessionData.verifiedAddress || 'N/A'}", Target="${this.sessionData.targetEntity || 'specialist'}").`);
       }
 
       const session = await ai.live.connect({
@@ -5275,6 +5356,10 @@ class CallSession {
         const isAfterHoursCall = !isWithinBusinessHours();
         const knownName = this.sessionData.callerName || this.sessionData.customerName || '';
         const hasKnownName = knownName && knownName !== 'Customer' && knownName !== 'Caller' && knownName !== 'Unknown' && knownName !== 'Direct Caller';
+        const knownProperty = (this.sessionData.verifiedAddress && !/^(none|property on file|n\/?a)$/i.test(this.sessionData.verifiedAddress))
+          ? this.sessionData.verifiedAddress
+          : '';
+        const knownTopic = sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call');
 
         // Resolve targetEntity: NEVER say Kara or Michael unless caller explicitly requested them by name!
         const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(this.sessionData.transferReason || '');
@@ -5291,13 +5376,18 @@ class CallSession {
         const availabilityIntro = isAfterHoursCall
           ? `We're currently after hours, and ${targetEntity} isn't able to get to their phone right now.`
           : `It looks like ${targetEntity} is assisting another customer right now.`;
+        const projectReminder = knownProperty
+          ? `I have your note about ${knownProperty} right here, and `
+          : '';
         const greetingLine = hasKnownName
-          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! ${availabilityIntro} I'm sending them a message so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I message you as soon as they're available or have them text you right now?`
-          : `Hey there, it's Honey back with you—thanks for holding! ${availabilityIntro} I'm sending them a message so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I message you as soon as they're available or have them text you right now?`;
+          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! ${availabilityIntro} ${projectReminder}I'm sending a quick note so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I schedule a 15-minute call, message you as soon as they're available, or have them text you right now?`
+          : `Hey there, it's Honey back with you—thanks for holding! ${availabilityIntro} ${projectReminder}I'm sending a quick note so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I schedule a 15-minute call, message you as soon as they're available, or have them text you right now?`;
 
-        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, genuinely bubbly Utah warmth and natural contractions (~1.05x subtle pace). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
-          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver the availability notice and ask proactively if there's a specific file or detail to look into before reaching back out:\n` +
-          (hasKnownName ? `CALLER IDENTITY PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${knownName}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name.\n` : '') +
+        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, genuinely bubbly Utah warmth, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x—brisk and upbeat with zero slow dragging pauses). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
+          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver the availability notice acknowledging who they are and what they called about, and ask how they'd like to proceed:\n` +
+          (hasKnownName || knownProperty
+            ? `CALLER IDENTITY & PROJECT PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${knownName || 'Caller'}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Property/Project: "${knownProperty || 'N/A'}", Topic: "${knownTopic}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, PROPERTY, PROJECT, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name${knownProperty ? ` and show you remember ${knownProperty}` : ''}.\n`
+            : '') +
           'Deliver your exact return line warmly, naturally, and smoothly as the same agent picking right back up:\n' +
           '"' + greetingLine + '"\n' +
           'Then listen naturally to the caller and execute cleanly:\n' +
@@ -5314,15 +5404,15 @@ class CallSession {
           '   - Call "hangup_call".\n' +
           'STRICT RULES:\n' +
           '- DYNAMIC ENTITY RULE: Never say "Kara" or "Michael" unless the caller explicitly requested that specific person by name! Otherwise refer strictly to "' + deptLabel + '".\n' +
-          '- NEVER re-ask for the caller\'s name, phone number, company, or invoice number if already known.\n' +
+          '- NEVER re-ask for the caller\'s name, phone number, property/project, company, or invoice number if already known.\n' +
           '- Always sound light, feminine, warm, and genuinely bubbly; zero laughter/chuckles; zero banned words ("help", "happy to", "VIP").';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
-          'Deliver your opening greeting immediately with a light, feminine, genuinely bubbly smiling voice, natural contractions, and a subtly quicker conversational pace (~1.05x, effortless and warm):\n' +
+          'Deliver your opening greeting immediately with a light, feminine, genuinely bubbly smiling voice, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x—brisk, energetic, and effortless with zero slow dragging pauses):\n' +
           '"' + chosenGreeting + '"\n' +
           'ACOUSTIC & PROSODY RULES:\n' +
           '- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and possessive "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s. Your official concise title is strictly "AI Roof Specialist".\n' +
-          '- Light, feminine, bubbly warmth—smiling naturally through the phone (never stiff, flat, or robotic).\n' +
+          '- Light, feminine, bubbly, brisk warmth—smiling naturally through the phone (never slow, stiff, flat, or robotic).\n' +
           '- ZERO NAME-DROPPING: Never say "Michael" or "Kara" in your opening greeting.\n' +
           '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally.\n' +
           '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.';
@@ -5348,14 +5438,21 @@ class CallSession {
       this.firstAudioNudgeTimer = setTimeout(() => {
         if (this.isClosed || this.honeyAudioChunksSent > 0 || !this.geminiSession || !this.isGeminiReady) return;
         console.warn(`[CallSession ${this.callSid}] First-audio watchdog nudge at 2600ms (0 frames) — re-prompting opening greeting.`);
-        this.geminiSession.sendClientContent({
-          turns: [{ role: 'user', parts: [{ text: applyG2pBrandLock(watchdogGreeting) }] }],
-          turnComplete: true
-        }).catch(() => {});
+        try {
+          Promise.resolve(this.geminiSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: applyG2pBrandLock(watchdogGreeting) }] }],
+            turnComplete: true
+          })).catch((err) => {
+            console.warn(`[CallSession ${this.callSid}] Watchdog nudge send note:`, err?.message || err);
+          });
+        } catch (err) {
+          console.warn(`[CallSession ${this.callSid}] Watchdog nudge sync error:`, err?.message || err);
+        }
       }, 2600);
       this.firstAudioRescueTimer = setTimeout(() => {
         if (this.isClosed || this.honeyAudioChunksSent > 0) return;
-        console.warn(`[CallSession ${this.callSid}] First-audio hard timeout at 5200ms (0 frames) — closing stream for Zero-Dead-Air /voice-stream-fallback rescue.`);
+        const targetRoute = this.isFallbackResume ? '/transfer-fallback-rescue' : '/voice-stream-fallback';
+        console.warn(`[CallSession ${this.callSid}] First-audio hard timeout at 5200ms (0 frames) — closing stream for Zero-Dead-Air ${targetRoute} rescue.`);
         if (typeof recordAquaGeminiHandshake === 'function') recordAquaGeminiHandshake(false, 'first_audio_watchdog_timeout_5200ms');
         try {
           if (this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
@@ -5390,15 +5487,17 @@ class CallSession {
         }
         if (updated) {
           console.log(`[CallSession ${this.callSid}] 🔄 Parallel Firestore profile resolved post-connect (Name="${this.sessionData.callerName || 'None'}", VIP=${Boolean(this.sessionData.vipMatch?.matched)}). Injecting silent context update.`);
-          await this.geminiSession.sendClientContent({
-            turns: [{
-              role: 'user',
-              parts: [{
-                text: `[SILENT CRM CONTEXT UPDATE — DO NOT SAY ALOUD OR MENTION "VIP"]: Caller="${this.sessionData.callerName || 'Known Contact'}", Company="${this.sessionData.companyName || 'Existing Client'}", KnownAccount=${Boolean(this.sessionData.vipMatch?.matched)}. Honor Privacy Shield and zero-stonewall pass-through.`
-              }]
-            }],
-            turnComplete: false
-          }).catch(() => {});
+          try {
+            await Promise.resolve(this.geminiSession.sendClientContent({
+              turns: [{
+                role: 'user',
+                parts: [{
+                  text: `[SILENT CRM CONTEXT UPDATE — DO NOT SAY ALOUD OR MENTION "VIP"]: Caller="${this.sessionData.callerName || 'Known Contact'}", Company="${this.sessionData.companyName || 'Existing Client'}", KnownAccount=${Boolean(this.sessionData.vipMatch?.matched)}. Honor Privacy Shield and zero-stonewall pass-through.`
+                }]
+              }],
+              turnComplete: false
+            })).catch(() => {});
+          } catch (_) {}
         }
       }).catch(() => {});
 
@@ -5423,6 +5522,7 @@ class CallSession {
     this.pendingTransferOptions = transferOptions;
     this.pendingTransferExecuted = false;
     this.pendingTransferMarkSent = false;
+    this.pendingTransferAudioBaseline = this.honeyAudioChunksSent || 0;
     if (this.pendingTransferTimer) clearTimeout(this.pendingTransferTimer);
     this.pendingTransferTimer = setTimeout(() => {
       this.dispatchPendingTransfer(0, 'safety_timer');
@@ -5580,13 +5680,16 @@ class CallSession {
 
         // Live Name Extraction from Caller Speech if not already captured
         if (!this.sessionData.callerName || this.sessionData.callerName === 'Customer' || this.sessionData.callerName === 'Test Name') {
-          // Strictly match actual self-introductions (avoid matching idioms like "this is funny", "it's leaking", "this is crazy")
+          // Strictly match actual self-introductions and strip trailing prepositions ("Joseph with" -> "Joseph")
           const nameMatch = text.match(/\b(?:my name is|call me|i am|i'm)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
-                            text.match(/(?:^|\bhello[,\s]+|\bhi[,\s]+)this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i);
+                            text.match(/(?:^|\bhello[,\s]+|\bhi[,\s]+)this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
+                            text.match(/^\s*this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i);
           if (nameMatch && nameMatch[1]) {
-            const candidate = nameMatch[1].trim();
+            const candidate = nameMatch[1]
+              .replace(/\s+(?:with|from|at|calling|about|for|here|on|in|and|regarding)$/i, '')
+              .trim();
             const invalidAdjectivesOrWords = /^(funny|crazy|cool|awesome|great|wild|nuts|ridiculous|weird|nice|fine|terrible|bad|horrible|hilarious|leaking|dripping|damaged|broken|raining|snowing|calling|looking|interested|just|wondering|reaching|having|with|a|the|here|good|ready|honey|rhive|roof|roofing|commercial|residential|emergency|quote|estimate|bid|inspection|contractor|rep)$/i;
-            if (!invalidAdjectivesOrWords.test(candidate)) {
+            if (candidate && !invalidAdjectivesOrWords.test(candidate)) {
               this.sessionData.callerName = candidate;
               this.sessionData.customerName = candidate;
               console.log(`[CallSession ${this.callSid}] 👤 Dynamically extracted caller name from speech: "${candidate}"`);
@@ -5681,7 +5784,7 @@ class CallSession {
                   this.sessionData.firstAudioLatencyMs = this.firstAudioLatencyMs;
                   this.greetingShieldUntil = Date.now() + this.GREETING_SHIELD_MS;
                   if (this.callSid) {
-                    setBoundedMap(completedCallSessions, this.callSid, {
+                    const firstFrameRecord = {
                       callSid: this.callSid,
                       callerPhone: this.callerPhone,
                       conversationTurns: this.conversationTurns,
@@ -5689,10 +5792,18 @@ class CallSession {
                       honeyAudioChunksSent: 1,
                       firstAudioLatencyMs: this.firstAudioLatencyMs,
                       closedAt: Date.now()
-                    }, 150);
+                    };
+                    if (!this.isFallbackResume) {
+                      setBoundedMap(completedCallSessions, this.callSid, firstFrameRecord, 150);
+                    } else {
+                      setBoundedMap(completedFallbackLegs, this.callSid, firstFrameRecord, 150);
+                    }
                   }
                 }
                 this.honeyAudioChunksSent++;
+                if (this.zeroTaxRecorder) {
+                  this.zeroTaxRecorder.appendOutboundMuLaw(frame);
+                }
                 this.twilioWs.send('{"event":"media","streamSid":"' + this.streamSid + '","media":{"payload":"' + frame.toString('base64') + '"}}');
               }
             }
@@ -5707,7 +5818,10 @@ class CallSession {
           this.isModelSpeaking = false;
         }, 600);
         if (this.pendingTransferOptions && !this.pendingTransferExecuted) {
-          if (this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN && !this.pendingTransferMarkSent) {
+          const handoffAudioProduced = (this.honeyAudioChunksSent || 0) > (this.pendingTransferAudioBaseline || 0);
+          if (!handoffAudioProduced) {
+            console.log(`[CallSession ${this.callSid}] ⏳ Waiting for Honey's spoken handoff phrase before starting hold music (turnComplete arrived with 0 post-tool audio frames).`);
+          } else if (this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN && !this.pendingTransferMarkSent) {
             this.pendingTransferMarkSent = true;
             try {
               this.twilioWs.send(JSON.stringify({
@@ -6229,7 +6343,7 @@ class CallSession {
         const rawCallerName = (args?.callerName || this.sessionData.callerName || this.sessionData.customerName || '').trim();
         let companyName = (args?.companyName || args?.vendorName || this.sessionData.companyName || '').trim();
         let invoiceNumber = (args?.invoiceNumber || this.sessionData.invoiceNumber || '').trim();
-        const propertyAddress = (args?.propertyAddress || this.sessionData.verifiedAddress || '').trim();
+        let propertyAddress = (args?.propertyAddress || this.sessionData.verifiedAddress || '').trim();
         const rawReason = (args?.reason || this.sessionData.transferReason || '').trim();
 
         // Dynamically extract invoice number if not explicitly in args
@@ -6279,6 +6393,19 @@ class CallSession {
           shouldRouteToQuoteFallback
         } = gateEval;
         this.screeningAttempts = gateEval.screeningAttempts;
+        if ((!propertyAddress || /^(none|property on file|n\/?a)$/i.test(propertyAddress)) && gateEval.propertyAddress) {
+          propertyAddress = gateEval.propertyAddress;
+        }
+        if (propertyAddress && !/^(none|property on file|n\/?a)$/i.test(propertyAddress) && !this.sessionData.verifiedAddress) {
+          this.sessionData.verifiedAddress = propertyAddress;
+        }
+        if (!isGenericName && !this.sessionData.callerName) {
+          this.sessionData.callerName = rawCallerName;
+          this.sessionData.customerName = rawCallerName;
+        }
+        if (companyName && !this.sessionData.companyName) {
+          this.sessionData.companyName = companyName;
+        }
         if (isVerifiedVip) {
           this.sessionData.vipMatch = vipMatch;
           if (!companyName && vipMatch.accountName) companyName = vipMatch.accountName;
@@ -6288,14 +6415,15 @@ class CallSession {
         }
 
         // 3. MANDATORY 1-QUESTION SCREENING FOR UNKNOWN NON-VIP CALLERS ON ATTEMPT 1
-        // Ignores premature bypassScreening=true or "transfer me" phrasing until the caller has been asked once.
+        // Adaptive: acknowledges already-known property/company/name and asks ONLY for missing context.
         // On Attempt 2+, as long as they are not a solicitor, route them through cleanly even if details are partial/unclear.
         if (shouldEnforceAttempt1Screening) {
-          console.log(`[CallSession ${this.callSid}] Enforcing Attempt-1 screening check (name="${rawCallerName}", company="${companyName}", reason="${rawReason}").`);
+          console.log(`[CallSession ${this.callSid}] Enforcing adaptive Attempt-1 screening check (name="${rawCallerName}", company="${companyName}", property="${gateEval.propertyAddress || propertyAddress}", reason="${rawReason}", missing=[${(gateEval.missingFields || []).join(',')}]).`);
           return {
             transferInitiated: false,
             error: 'MISSING_CALLER_CONTEXT',
-            instruction: 'Ask AT MOST ONE warm, quick screening question (NEVER say "happy to" or "help", and NEVER require a street address): "Of course! Let me get you connected—who may I say is calling, what company or property are you with, and what is this regarding?" Once they reply—even if partial or slightly unclear—immediately call transfer_to_specialist with whatever they gave.'
+            missingFields: gateEval.missingFields || [],
+            instruction: `Ask AT MOST ONE warm, quick question asking ONLY for what is missing—NEVER re-ask any detail the caller already gave (name, property, company, or topic), NEVER say "happy to" or "help", and NEVER require a street address: "${gateEval.screeningQuestion}" Once they reply—even if partial—immediately call transfer_to_specialist combining everything heard across the entire call.`
           };
         }
 
@@ -6889,6 +7017,9 @@ class CallSession {
 
     try {
       const muLawInbound = Buffer.from(payloadBase64, 'base64');
+      if (this.zeroTaxRecorder) {
+        this.zeroTaxRecorder.appendInboundMuLaw(muLawInbound);
+      }
       const energy = calculateEnergy(muLawInbound);
       const pcm16k = muLaw8kToPcm16k(muLawInbound, 1.0); // 1.0 flat gain
 
@@ -7030,6 +7161,7 @@ class CallSession {
 
     const durationSec = Math.max(1, Math.round((Date.now() - this.sessionStartedAt) / 1000));
     this.sessionData.durationSec = durationSec;
+    this.sessionData.isFallbackResume = Boolean(this.isFallbackResume);
     this.sessionData.hangupReason = this.hangupReason || null;
     this.sessionData.bargeInCount = this.bargeInCount || 0;
     this.sessionData.falseBargeInRecoveredCount = this.falseBargeInRecoveredCount || 0;
@@ -7038,6 +7170,17 @@ class CallSession {
     if (this.firstAudioNudgeTimer) { clearTimeout(this.firstAudioNudgeTimer); this.firstAudioNudgeTimer = null; }
     if (this.firstAudioRescueTimer) { clearTimeout(this.firstAudioRescueTimer); this.firstAudioRescueTimer = null; }
     console.log('[CallSession ' + this.callSid + '] Call ended. Closing Gemini stream and archiving to Google Drive...');
+    if (this.zeroTaxRecorder && !isSyntheticCallSid(this.callSid) && process.env.NODE_ENV !== 'test') {
+      const recorder = this.zeroTaxRecorder;
+      this.zeroTaxRecorder = null;
+      recorder.finalizeAndArchive({ preferMp3: true })
+        .then((res) => {
+          if (res && res.success) {
+            console.log(`[Zero-Tax Recorder] Archived Honey call ${this.callSid} -> ${res.recordingDriveUrl} ($0.00 Twilio cost)`);
+          }
+        })
+        .catch((err) => console.warn('[Zero-Tax Recorder Archive Warning]', err.message));
+    }
     flushDeferredCustomerSms(this.sessionData);
     if (this.geminiSession) {
       try { this.geminiSession.close(); } catch(e) {}
@@ -7045,7 +7188,7 @@ class CallSession {
     }
     this.isGeminiReady = false;
 
-    // Cache completed session so /recording-callback can attach audio to phone folder
+    // Cache completed session so /recording-callback & /transfer-fallback-rescue have complete leg telemetry
     if (this.callSid) {
       if (activeHoneyOutboundCalls.has(this.callSid)) {
         const hRecord = activeHoneyOutboundCalls.get(this.callSid);
@@ -7054,6 +7197,35 @@ class CallSession {
           hRecord.endedAt = Date.now();
           hRecord.session = null; // Unbind session reference to eliminate cyclic memory leak
         }
+      }
+      if (this.isFallbackResume) {
+        const preHoldSession = completedCallSessions.get(this.callSid);
+        if (preHoldSession && Array.isArray(preHoldSession.conversationTurns) && preHoldSession.conversationTurns.length > 0) {
+          this.conversationTurns = [...preHoldSession.conversationTurns, ...this.conversationTurns];
+          const prevData = preHoldSession.sessionData || {};
+          this.sessionData.verifiedAddress = this.sessionData.verifiedAddress || prevData.verifiedAddress || null;
+          this.sessionData.callerName = this.sessionData.callerName || prevData.callerName || null;
+          this.sessionData.customerName = this.sessionData.customerName || prevData.customerName || null;
+          this.sessionData.companyName = this.sessionData.companyName || prevData.companyName || null;
+          this.sessionData.transferReason = this.sessionData.transferReason || prevData.transferReason || null;
+          this.sessionData.targetSpecialist = this.sessionData.targetSpecialist || prevData.targetSpecialist || null;
+          this.sessionData.durationSec = Math.max(durationSec, Number(prevData.durationSec || 0) + durationSec);
+        }
+        this.sessionData.wasTransferredBeforeFallback = true;
+        setBoundedMap(completedFallbackLegs, this.callSid, {
+          callSid: this.callSid,
+          callerPhone: this.callerPhone,
+          conversationTurns: this.conversationTurns,
+          sessionData: this.sessionData,
+          honeyAudioChunksSent: this.honeyAudioChunksSent || 0,
+          firstAudioLatencyMs: this.firstAudioLatencyMs,
+          hangupReason: this.hangupReason || null,
+          pendingHangup: Boolean(this.pendingHangup),
+          geminiCloseCode: this.geminiCloseCode || null,
+          geminiCloseReason: this.geminiCloseReason || null,
+          durationSec,
+          closedAt: Date.now()
+        }, 150);
       }
       setBoundedMap(completedCallSessions, this.callSid, {
         callSid: this.callSid,
@@ -7066,7 +7238,7 @@ class CallSession {
         hangupReason: this.hangupReason || null,
         geminiCloseCode: this.geminiCloseCode || null,
         geminiCloseReason: this.geminiCloseReason || null,
-        durationSec: Math.max(1, Math.round((Date.now() - this.sessionStartedAt) / 1000)),
+        durationSec: this.sessionData.durationSec,
         closedAt: Date.now()
       }, 150);
 
@@ -7836,8 +8008,57 @@ app.get('/sw.js', (req, res) => {
 });
 
 app.use(express.urlencoded({ extended: true }));
-app.use(express.json());
+app.use(express.json({
+  limit: '35mb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf.toString('utf8');
+  }
+}));
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+// Helper: Push instant Pixel Glance Widget sync via FCM HTTP v1
+async function notifyUserDevicesWidgetSync(uid, payload = {}) {
+  try {
+    if (!uid || !fcmPushService || typeof fcmPushService.sendWidgetSyncPush !== 'function') return null;
+    const devices = await v2FirestoreStore.listActive('devices', (d) => d.uid === uid && d.fcmToken);
+    const fcmTokens = devices.map((d) => d.fcmToken).filter(Boolean);
+    if (fcmTokens.length === 0) return null;
+    return await fcmPushService.sendWidgetSyncPush({ fcmTokens, payload });
+  } catch (err) {
+    console.warn('[FCM Widget Sync Warning]', err.message);
+    return null;
+  }
+}
+
+// ============================================================================
+// RHIVE SOVEREIGN TELEPHONY OS V2 — RBAC, ZERO-TAX AUDIO & CLOUD SWARM ROUTERS
+// ============================================================================
+app.use('/api/v2', createUsersRouter({
+  requireAuth: v2RequireAuth,
+  onPresenceChanged: ({ uid, presenceMode }) =>
+    notifyUserDevicesWidgetSync(uid, { event: 'presence_changed', presenceMode })
+}));
+app.use('/api/v2', createNumbersRouter({
+  requireAuth: v2RequireAuth
+}));
+app.use('/api/v2', createApprovalsRouter({
+  requireAuth: v2RequireAuth,
+  carrierRouter: { sendSms: carrierRouter.sendSms },
+  fcmPushService: { sendWidgetSyncPush: fcmPushService.sendWidgetSyncPush },
+  onApprovalCreated: (draft) =>
+    notifyUserDevicesWidgetSync(draft?.assignedToUid || draft?.createdByUid, {
+      event: 'approval_created',
+      approvalId: draft?.id || '',
+      actionType: draft?.actionType || 'sms',
+      contactName: draft?.contactName || 'Customer'
+    })
+}));
+app.use('/api/v2', createRecordingsRouter({
+  authMiddleware: v2RequireAuth
+}));
+mountSwarmRoutes(app, {
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || process.env.TWILIO_API_SECRET || ''
+});
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 function servePublicHtml(res, filename, fallbackUrl = '/health') {
@@ -9529,7 +9750,7 @@ app.all('/twiml-outbound-dial', (req, res) => {
   res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Say voice="Google.en-US-Standard-C">Connecting your call via RHIVE Telephony.</Say>
-  <Dial callerId="${callerId}" record="record-from-answer-dual" action="https://${host}/api/mobile/call/dial-callback">
+  <Dial callerId="${callerId}"${getTwilioDialRecordAttr()} action="https://${host}/api/mobile/call/dial-callback">
     <Number>${target}</Number>
   </Dial>
 </Response>`);
@@ -9632,7 +9853,7 @@ app.all(['/twiml/outbound-webrtc', '/twiml-outbound-webrtc'], (req, res) => {
 
   res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Dial callerId="${callerId}" answerOnBridge="true" record="record-from-answer-dual" action="https://${host}/twiml/outbound-webrtc/completed">
+  <Dial callerId="${callerId}" answerOnBridge="true"${getTwilioDialRecordAttr()} action="https://${host}/twiml/outbound-webrtc/completed">
     <Number>${cleanTo}</Number>
   </Dial>
 </Response>`);
@@ -12129,7 +12350,7 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Say voice="Google.en-US-Standard-C">Connecting you directly to RHIVE Construction.</Say>
-    <Dial callerId="${escapeXml(caller)}" record="record-from-answer-dual" timeout="30">
+    <Dial callerId="${escapeXml(caller)}"${getTwilioDialRecordAttr()} timeout="30">
         <Number>${MICHAEL_CELL}</Number>
     </Dial>
 </Response>`);
@@ -12159,14 +12380,18 @@ app.all(['/twiml', '/voice', '/ivr'], (req, res) => {
   const wsUrl = (directHost.includes('localhost') ? 'ws://' : 'wss://') + directHost + '/media-stream';
 
   const fallbackUrl = 'https://' + directHost + '/voice-stream-fallback?callSid=' + encodeURIComponent(callSid) + '&amp;caller=' + encodeURIComponent(caller);
+  const protocol = directHost.includes('localhost') ? 'http://' : 'https://';
+  const singleRingUrl = protocol + directHost + '/audio/transfer_ring.wav';
+  const skipRing = req.query.skipRing === 'true';
 
-  console.log('[Inbound Call] Call ' + callSid + ' from ' + caller + ' (STIR=' + stirVerstat + ', dup=' + isDuplicateLeg + ') to ' + called + '. Connecting immediately to Honey AI Roof Specialist via ' + wsUrl + ' (0ms pre-roll; ~1.1s natural pickup beat).');
+  console.log('[Inbound Call] Call ' + callSid + ' from ' + caller + ' (STIR=' + stirVerstat + ', dup=' + isDuplicateLeg + ') to ' + called + '. Playing 1-ring pickup cadence (' + (skipRing ? 'skipped' : '1.5s') + ') then connecting Honey AI Roof Specialist via ' + wsUrl + '.');
 
-  // ZERO post-answer <Play> double-ring delay! Carrier/JustCall already handles the 1st ring;
-  // opening <Connect><Stream> immediately delivers a crisp ~1.1s human pickup beat instead of 5.5-6.5s lag.
+  // Natural human phone answer cadence: 1 crisp US telephone ring (1.5s transfer_ring.wav) -> pickup beat -> Honey speaks!
+  const ringPlayTag = skipRing ? '' : '    <Play>' + singleRingUrl + '</Play>\n';
   res.type('text/xml');
   return res.send('<?xml version="1.0" encoding="UTF-8"?>\n' +
 '<Response>\n' +
+ringPlayTag +
 '    <Connect>\n' +
 '        <Stream url="' + wsUrl + '">\n' +
 '            <Parameter name="caller" value="' + escapeXml(caller) + '" />\n' +
@@ -12242,7 +12467,7 @@ app.all('/voice-stream-fallback', async (req, res) => {
     <Gather input="dtmf speech" numDigits="1" timeout="6" speechTimeout="auto" action="https://${host}/fallback-decision?callerPhone=${safeCallerParam}&amp;reason=Inbound+Roofing+Inquiry" method="POST">
         <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi! Thanks for calling <sub alias="R hive">R-hive</sub> Construction Roofing Specialists! Press 1 or say callback to lock in an immediate call with our project specialist, press 2 to leave your property address and note, or press 3 and we will text you right now!</Say>
     </Gather>
-    <Dial callerId="${escapeXml(TWILIO_NUMBER)}" record="record-from-answer-dual" timeout="22" action="https://${host}/transfer-completed?callerPhone=${safeCallerParam}&amp;reason=Direct+Rescue+Bridge">
+    <Dial callerId="${escapeXml(TWILIO_NUMBER)}"${getTwilioDialRecordAttr()} timeout="22" action="https://${host}/transfer-completed?callerPhone=${safeCallerParam}&amp;reason=Direct+Rescue+Bridge">
         <Number>${MICHAEL_CELL}</Number>
     </Dial>
 </Response>`);
@@ -12531,7 +12756,7 @@ app.all('/screen-decision', async (req, res) => {
 <Response>
     <Play>https://${host}/audio/transfer_ring_bridge.wav</Play>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
-        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true" record="record-from-start" recordingStatusCallback="https://${host}/recording-callback">
+        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>
             ${confName}
         </Conference>
     </Dial>
@@ -12805,6 +13030,10 @@ app.all('/transfer-fallback', async (req, res) => {
 
   console.log(`[Transfer Fallback] ${targetEntity} rejected/unavailable for caller ${callerName} (${callerPhone}). Reconnecting caller directly to Honey Live FIRST so caller chooses scheduling, message, or text (zero premature SMS).`);
 
+  if (callSid) {
+    completedFallbackLegs.delete(callSid);
+  }
+
   // Register SMS routing metadata so if caller selects Option 3 ("text me") in Honey Live,
   // executeSpecialistTextRequest dispatches ONE clean, authentic text ON DEMAND (never prematurely!).
   if (callerPhone && !callerPhone.startsWith('SIM_') && callerPhone !== 'Unknown') {
@@ -12817,6 +13046,21 @@ app.all('/transfer-fallback', async (req, res) => {
       invoiceNumber
     });
   }
+
+  const rescueQuery = new URLSearchParams({
+    callSid,
+    callerPhone,
+    callerName,
+    companyName,
+    invoiceNumber,
+    target: targetSpecialist,
+    targetEntity,
+    departmentLabel,
+    senderTitle,
+    askedForPerson,
+    reason,
+    propertyAddress
+  }).toString().replace(/&/g, '&amp;');
 
   // 2. RECONNECT CALLER DIRECTLY TO HONEY ON GEMINI LIVE (PURE LAOMEDEIA VOICE, ZERO PREMATURE SMS)
   res.type('text/xml');
@@ -12842,6 +13086,61 @@ app.all('/transfer-fallback', async (req, res) => {
             <Parameter name="propertyAddress" value="${escapeXml(propertyAddress)}" />
         </Stream>
     </Connect>
+    <Redirect method="POST">https://${directHost}/transfer-fallback-rescue?${rescueQuery}</Redirect>
+</Response>`);
+});
+
+// 4B. Zero-Dead-Air Transfer-Fallback Safety Net: If post-reject Gemini Live stream closes with 0 frames,
+// smoothly continue in Neural2-F acknowledging caller, project/property, and unavailable specialist — never dropping!
+app.all('/transfer-fallback-rescue', async (req, res) => {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+  const callSid = req.query.callSid || req.body.CallSid || '';
+  const callerPhone = req.query.callerPhone || req.body.From || 'Unknown';
+  const callerName = req.query.callerName || 'there';
+  const targetEntity = req.query.targetEntity || 'our specialist';
+  const departmentLabel = req.query.departmentLabel || 'our team';
+  const propertyAddress = req.query.propertyAddress || '';
+  const hasKnownName = callerName && !/^(Customer|Caller|Unknown|Direct Caller|there)$/i.test(callerName);
+  const hasProperty = propertyAddress && !/^(None|Property on file|N\/A)$/i.test(propertyAddress);
+
+  const activeFallback = callSid
+    ? Array.from(activeSessions.values()).find(s => s && s.callSid === callSid && s.isFallbackResume)
+    : null;
+  const completedFallback = (callSid ? completedFallbackLegs.get(callSid) : null) || activeFallback || null;
+
+  const spokeSuccessfully = Boolean(
+    completedFallback && (
+      (completedFallback.honeyAudioChunksSent && completedFallback.honeyAudioChunksSent > 0) ||
+      completedFallback.pendingHangup ||
+      completedFallback.hangupReason
+    )
+  );
+
+  res.type('text/xml');
+  if (spokeSuccessfully) {
+    console.log(`[Transfer Fallback Post-Connect] Fallback stream for ${callSid} spoke normally (${completedFallback.honeyAudioChunksSent || 0} chunks). Ending cleanly.`);
+    return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+  }
+
+  console.warn(`[AQuA Transfer-Fallback Rescue] ⚠️ Fallback stream for ${callSid} (${callerName}) exited with 0 audio frames! Activating continuity Neural2-F rescue (never dropping caller).`);
+  if (process.env.NODE_ENV !== 'test' && !String(callSid).includes('TEST') && !String(callSid).startsWith('SIM_')) {
+    postGoogleChat(
+      `<b>🛡️ AQuA Transfer-Fallback Rescue Activated</b><br>📞 Call SID: <code>${escapeXml(callSid)}</code><br>👤 Caller: <b>${escapeXml(callerName)}</b> (${escapeXml(callerPhone)})<br>🎯 Target: ${escapeXml(targetEntity)}<br>⚙️ Action: Prevented post-reject hangup by continuing with Neural2-F options.`,
+      '🛡️ Transfer-Fallback Continuity Rescue'
+    ).catch(() => {});
+  }
+
+  const decisionQuery = new URLSearchParams(req.query).toString().replace(/&/g, '&amp;');
+  const ttsName = hasKnownName ? ` ${escapeXml(callerName)}` : ' there';
+  const ttsProp = hasProperty ? ` I still have your note regarding ${escapeXml(propertyAddress)}.` : '';
+  const spokenPrompt = `Hey${ttsName}, it's Honey back with you—thanks for holding! It looks like ${escapeXml(targetEntity)} is assisting another customer right now.${ttsProp} Press 1 or say schedule to book a 15-minute call, press 2 to leave a message for ${escapeXml(departmentLabel)}, or press 3 and we will text you right now!`;
+
+  return res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Gather input="dtmf speech" numDigits="1" timeout="8" speechTimeout="auto" hints="1, 2, 3, schedule, callback, call, message, note, text" action="https://${host}/fallback-decision?${decisionQuery}" method="POST">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>${spokenPrompt}</Say>
+    </Gather>
+    <Redirect method="POST">https://${host}/fallback-decision?${decisionQuery}&amp;Digits=2</Redirect>
 </Response>`);
 });
 
@@ -13226,6 +13525,10 @@ const server = http.createServer(app);
 const wssHoney = new WebSocketServer({ noServer: true });
 const wssCaller = new WebSocketServer({ noServer: true });
 const wssWebVoice = new WebSocketServer({ noServer: true });
+const copilotBridge = createCopilotStreamBridge({
+  fcmPushService,
+  aiClient: typeof ai !== 'undefined' ? ai : null
+});
 
 server.on('upgrade', (request, socket, head) => {
   // Ultra-Low Latency VoIP / WebRTC TCP Tuning (<280ms Gemini Live optimization)
@@ -13246,6 +13549,11 @@ server.on('upgrade', (request, socket, head) => {
   } else if (pathname === '/web-voice-stream') {
     wssWebVoice.handleUpgrade(request, socket, head, (ws) => {
       wssWebVoice.emit('connection', ws, request);
+    });
+  } else if (pathname === '/ws/copilot') {
+    copilotBridge.handleUpgrade(request, socket, head).catch((err) => {
+      console.warn('[Copilot Upgrade Error]', err.message);
+      if (socket && !socket.destroyed) socket.destroy();
     });
   } else {
     socket.destroy();
@@ -13457,6 +13765,7 @@ server.listen(PORT, () => {
   console.log('Honey Media Stream: ws://localhost:' + PORT + '/media-stream');
   console.log('AI Caller Stream: ws://localhost:' + PORT + '/caller-stream');
   console.log('Web Voice Stream: ws://localhost:' + PORT + '/web-voice-stream ($0 Twilio Testing)');
+  console.log('AI Co-Pilot Bridge: ws://localhost:' + PORT + '/ws/copilot (Zero-Tax Human-Call Co-Pilot)');
   if (process.env.NODE_ENV !== 'test' && GEMINI_API_KEY && !String(GEMINI_API_KEY).includes('placeholder')) {
     synthesizeHoneyWhisperClip(ai, 'Connecting you now!', { timeoutMs: 6000, persistent: true }).catch(() => {});
   }

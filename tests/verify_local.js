@@ -428,8 +428,10 @@ async function runTests() {
       twimlRes.status === 200 &&
       twimlRes.data.includes('/voice-stream-fallback') &&
       twimlRes.data.includes('<Redirect method="POST">') &&
-      !twimlRes.data.includes('<Play>'),
-      'POST /twiml connects immediately with ZERO 4.2s post-answer double-ring delay and arms Zero-Dead-Air <Redirect> to /voice-stream-fallback'
+      twimlRes.data.includes('<Play>') &&
+      twimlRes.data.includes('/audio/transfer_ring.wav') &&
+      twimlRes.data.indexOf('<Play>') < twimlRes.data.indexOf('<Connect>'),
+      'POST /twiml plays 1 crisp inbound ring (/audio/transfer_ring.wav) before opening <Connect><Stream> and arms Zero-Dead-Air <Redirect> to /voice-stream-fallback'
     );
 
     const silentRescueRes = await axios.post(`http://localhost:${TEST_PORT}/voice-stream-fallback?callSid=CA_TEST_SILENT_RESCUE&caller=%2B18019284434`);
@@ -992,7 +994,8 @@ async function runTests() {
     const intakeSrc = fs.readFileSync(path.join(__dirname, '..', 'prompts', 'honeyIntake.js'), 'utf8');
     assert(
       intakeSrc.includes('light, feminine, genuinely bubbly') &&
-      intakeSrc.includes('~1.05x') &&
+      intakeSrc.includes('~1.12x–1.15x') &&
+      intakeSrc.includes('CALL-WIDE MEMORY & VERIFICATION RULE') &&
       serverSrc.includes('temperature: 0.9') &&
       serverSrc.includes('isSoloProfileUpdate') &&
       serverSrc.includes('POST_CALL_SMS_DELAY_MS') &&
@@ -1000,7 +1003,77 @@ async function runTests() {
       serverSrc.includes('flushDeferredCustomerSms') &&
       serverSrc.includes("currently after hours") &&
       serverSrc.includes('specific file or detail'),
-      'Voice prosody tuned (light/feminine/bubbly ~1.05x, temp 0.9), solo update_caller_profile SILENT freeze fixed, 45s post-call SMS delay wired, and after-hours/proactive fallback rules active'
+      'Voice prosody tuned (light/feminine/bubbly ~1.12x-1.15x, temp 0.9), solo update_caller_profile SILENT freeze fixed, 45s post-call SMS delay wired, and after-hours/proactive fallback rules active'
+    );
+
+    // OmniVoice Adaptive Screening Memory, Handoff Sync & Post-Reject Fallback Continuity Checks
+    const homegrownTurn1 = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { targetSpecialist: 'michael', askedForPerson: 'michael', propertyAddress: 'Homegrown property', reason: 'speak to michael about Homegrown property' },
+      callerSpokenText: 'Hi Honey, I needed to speak to Michael in the office about the Homegrown property.',
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    const nameOnlyTurn1 = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { callerName: 'Joseph', targetSpecialist: 'michael', askedForPerson: 'michael', reason: 'speak to michael' },
+      callerSpokenText: 'Hi, this is Joseph calling for Michael.',
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    const homegrownTurn2 = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { callerName: 'Joseph', targetSpecialist: 'michael', askedForPerson: 'michael', propertyAddress: 'Homegrown property', reason: 'speak to michael' },
+      callerSpokenText: 'This is Joseph with the Homegrown property.',
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    assert(
+      homegrownTurn1.shouldEnforceAttempt1Screening === true &&
+      homegrownTurn1.missingFields.includes('callerName') &&
+      homegrownTurn1.screeningQuestion.includes('Homegrown property') &&
+      !homegrownTurn1.screeningQuestion.toLowerCase().includes('what company or property') &&
+      nameOnlyTurn1.shouldEnforceAttempt1Screening === true &&
+      !nameOnlyTurn1.screeningQuestion.toLowerCase().includes('who may i say is calling') &&
+      homegrownTurn2.shouldEnforceAttempt1Screening === false,
+      'Adaptive screening remembers already-given property/name across turns and asks ONLY for missing info'
+    );
+
+    const tfWithRescueRes = await axios.post(
+      `http://localhost:${TEST_PORT}/transfer-fallback?target=Michael+Robinson&targetEntity=Michael&departmentLabel=our+project+design+team&callerName=Joseph&propertyAddress=Homegrown+property&callerPhone=SIM_JOSEPH&callSid=SIM_JOSEPH_TF&reason=Speaking+about+the+Homegrown+property`
+    );
+    const tfRescue0FramesRes = await axios.post(
+      `http://localhost:${TEST_PORT}/transfer-fallback-rescue?target=Michael+Robinson&targetEntity=Michael&departmentLabel=our+project+design+team&callerName=Joseph&propertyAddress=Homegrown+property&callerPhone=%2B17275376637&callSid=SIM_TF_ZERO_FRAMES&reason=Speaking+about+the+Homegrown+property`
+    );
+    assert(
+      tfWithRescueRes.status === 200 &&
+      tfWithRescueRes.data.includes('/transfer-fallback-rescue') &&
+      !tfWithRescueRes.data.includes('&targetEntity=') &&
+      tfRescue0FramesRes.status === 200 &&
+      tfRescue0FramesRes.data.includes('<Gather') &&
+      tfRescue0FramesRes.data.includes('/fallback-decision') &&
+      tfRescue0FramesRes.data.includes('Joseph') &&
+      tfRescue0FramesRes.data.includes('Michael') &&
+      tfRescue0FramesRes.data.includes('Homegrown property') &&
+      !tfRescue0FramesRes.data.includes('<Dial') &&
+      !tfRescue0FramesRes.data.includes('Thanks for calling'),
+      'POST /transfer-fallback arms /transfer-fallback-rescue which continues seamlessly with Joseph/Homegrown property/Michael options if Gemini Live stalls at 0 frames'
+    );
+
+    assert(
+      serverSrc.includes('this.pendingTransferAudioBaseline') &&
+      serverSrc.includes('handoffAudioProduced') &&
+      serverSrc.includes('Promise.resolve(this.geminiSession.sendClientContent') &&
+      serverSrc.includes('const savedResumptionHandle = null;') &&
+      serverSrc.includes('!sessionData.isFallbackResume') &&
+      serverSrc.includes('completedFallbackLegs'),
+      'Source invariants verified: post-tool handoff audio gate, sync sendClientContent Promise.resolve guard, clean fallback session init, completedFallbackLegs tracking & SMS Cost Guard fallback exemption'
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);

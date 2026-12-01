@@ -2,136 +2,1126 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ========================================================================
-    // RHIVE SOVEREIGN SECURITY & DATABASE GOVERNANCE RULES
-    // USER RULE [3]: BANNED HARD DELETES. MANDATORY SOFT DELETE (isDeleted: true).
-    // ZERO .set() OVERWRITES - ALL WRITES MUST PRESERVE AUDIT TRAIL.
-    // ========================================================================
+    // =========================================================================
+    // RHIVE TELEPHONY - HARDENED SOVEREIGN SECURITY & GOVERNANCE RULES
+    // =========================================================================
+    // SECURITY INVARIANTS:
+    //   1. Zero Unauthenticated Access: request.auth != null mandatory on every
+    //      path; default deny (allow read, write: if false;) on unmapped paths.
+    //   2. Mandatory Soft-Delete Governance (User Rule [3]):
+    //      - allow delete: if false; on EVERY match block (hard deletes banned).
+    //      - Every create MUST enforce request.resource.data.isDeleted == false.
+    //      - Soft-delete updates (isDeleted: true) ONLY permitted for owner_admin
+    //        and MUST affect ONLY:
+    //        ['isDeleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt'].
+    //   3. 3-Tier RBAC backed by users/{request.auth.uid} (isActive == true &&
+    //      isDeleted == false) OR Firebase Auth custom claim request.auth.token.role
+    //      (with instant revocation if users/{uid} is inactive or soft-deleted):
+    //      - owner_admin: Full read/write/soft-delete across all mutable collections
+    //        and read/create on append-only audit/event collections.
+    //      - office_dispatcher: Read/create/update operational collections; read-only
+    //        on telephony_numbers, porting_waves, telephony_rules, telephony_config,
+    //        telephony_flows, users (team roster); own self-presence & own devices.
+    //      - field_rep: Read/update own users/{uid} (presenceMode, failoverCellE164,
+    //        updatedAt ONLY), manage own devices/{deviceId}, read telephony_numbers
+    //        where auth.uid in ringUserUids, and read/create/update ONLY their own
+    //        assigned (assignedUid == auth.uid) telephony_calls, call_transcripts,
+    //        sms_threads, sms_messages (read/create), ai_approval_queue, call_notes,
+    //        contacts.
+    //   4. Append-Only Immutable Collections (allow update: if false; allow delete: if false;):
+    //      - sms_messages, sms_logs, audit_events, swarm_events.
+    //   5. Privilege Escalation Prevention:
+    //      - Non-owner_admin users can NEVER write role, isActive, assignedNumberIds,
+    //        or invites.
+    //
+    // =========================================================================
+    // ASSUMED DATA MODEL (30 EXPLICIT COLLECTIONS)
+    // =========================================================================
+    // - users/{userId}: RBAC user profile (email, role, isActive, isDeleted req;
+    //   self-updatable: presenceMode, failoverCellE164, updatedAt; immutable/admin-only:
+    //   role, isActive, assignedNumberIds). Keep push/VoIP tokens in devices/{deviceId}.
+    // - invites/{inviteId}: Admin onboarding invites (email, role, status, isDeleted req).
+    // - devices/{deviceId}: VoIP/push device tokens (uid, isDeleted req; uid immutable).
+    // - telephony_numbers/{numberId}: E.164 phone inventory (e164, isDeleted req; ringUserUids).
+    // - porting_waves/{waveId}: Carrier port wave plans (status, isDeleted req).
+    // - telephony_calls/{callSid}: Primary call ledger (isDeleted req; assignedUid for field_rep).
+    // - call_logs/{callSid}: Synchronized call & intake log (isDeleted req; ops staff).
+    // - twilio_voice_sessions/{sessionId}: Active/completed voice session state (isDeleted req).
+    // - call_transcripts/{transcriptId}: Structured call transcripts (callSid, isDeleted req).
+    // - call_notes/{noteId}: Discrete call notes (notes, isDeleted req; authorUid non-spoofable).
+    // - contact_dispositions/{phoneClean}: Per-phone latest disposition timeline (isDeleted req).
+    // - call_verifications/{verificationKey}: Intake & AQuA audio verification records (isDeleted req).
+    // - verification_requests/{verificationKey}: Synchronized verification intake docs (isDeleted req).
+    // - contacts/{contactId}: CRM contact profiles & activeContext map (isDeleted req).
+    // - sms_threads/{threadId}: SMS conversation thread metadata (contactPhone, isDeleted req).
+    // - sms_messages/{messageId}: APPEND-ONLY SMS messages (threadId, from, to, body, direction, isDeleted req).
+    // - sms_logs/{smsId}: APPEND-ONLY SMS delivery log (from, to, body, isDeleted req).
+    // - ai_approval_queue/{itemId}: Human-in-the-loop AI drafts (status, proposedText, isDeleted req).
+    // - telephony_rules/{ruleId}: Approved Honey prompt rules (instruction, isDeleted req).
+    // - telephony_config/{configDoc}: Active telephony config & rules cache (isDeleted req).
+    // - telephony_tuning_proposals/{proposalId}: AI prompt tuning proposals (proposedRule, status, isDeleted req).
+    // - telephony_flows/{flowId}: Canonical call flows & simulation metadata (isDeleted req).
+    // - telephony_whiteboard/{docId}: Visual call-flow canvas state (isDeleted req).
+    // - swarm_jobs/{jobId}: Autonomous swarm job records (jobType, status, isDeleted req).
+    // - swarm_events/{eventId}: APPEND-ONLY swarm execution telemetry (eventType, isDeleted req).
+    // - swarm_policies/{policyId}: Swarm governance & guardrails (name, isDeleted req).
+    // - swarm_proposals/{proposalId}: Swarm-generated change proposals (title, status, isDeleted req).
+    // - tech_radar_seen/{itemId}: Tracked external tech radar entries (source, title, isDeleted req).
+    // - audit_events/{eventId}: APPEND-ONLY security/admin audit log (action, actorUid, isDeleted req).
+    // - telephony_runtime_state/{docId}: Cloud Run shared runtime state mirror (isDeleted req).
+    // =========================================================================
 
-    // Common audit helpers
-    function isNotDeleted() {
+    // =========================================================================
+    // 1. AUTHENTICATION & 3-TIER RBAC HELPERS
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.uid == request.auth.uid;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return isAuthenticated() && exists(userDocPath());
+    }
+
+    function userDocData() {
+      return get(userDocPath()).data;
+    }
+
+    function isUserDocActive() {
+      return hasUserDoc() &&
+             ('isActive' in userDocData()) && userDocData().isActive == true &&
+             ('isDeleted' in userDocData()) && userDocData().isDeleted == false;
+    }
+
+    // Resolves trusted RBAC role with instant revocation protection:
+    // - If users/{uid} exists and is inactive or soft-deleted, returns '' immediately
+    //   even if a stale Firebase Auth custom claim is still present in the JWT.
+    // - If users/{uid} exists and is active, its role field is authoritative
+    //   (falling back to request.auth.token.role only if role is omitted on user doc).
+    // - If users/{uid} does not yet exist (bootstrap / claim-only auth), uses
+    //   trusted Firebase Auth custom claim request.auth.token.role.
+    function effectiveRole() {
+      return !isAuthenticated() ? '' : (
+        hasUserDoc()
+          ? (isUserDocActive()
+              ? (('role' in userDocData() && userDocData().role is string)
+                  ? userDocData().role
+                  : (('role' in request.auth.token && request.auth.token.role is string)
+                      ? request.auth.token.role : ''))
+              : '')
+          : (('role' in request.auth.token && request.auth.token.role is string)
+              ? request.auth.token.role : '')
+      );
+    }
+
+    function isOwnerAdmin() { return effectiveRole() == 'owner_admin'; }
+    function isOfficeDispatcher() { return effectiveRole() == 'office_dispatcher'; }
+    function isFieldRep() { return effectiveRole() == 'field_rep'; }
+    function isOpsStaff() { return effectiveRole() in ['owner_admin', 'office_dispatcher']; }
+
+    // =========================================================================
+    // 2. GOVERNANCE, IMMUTABILITY & TYPE VALIDATION HELPERS
+    // =========================================================================
+
+    function uidUnchanged() {
+      return ('uid' in request.resource.data) && request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             (('uid' in resource.data) && request.resource.data.uid == resource.data.uid);
+    }
+
+    function hasRequiredFields(fields) { return request.resource.data.keys().hasAll(fields); }
+    function hasOnlyAllowedFields(fields) { return request.resource.data.keys().hasOnly(fields); }
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isCreatedAtUnchanged() {
+      return (!('createdAt' in resource.data) ||
+              (('createdAt' in request.resource.data) && request.resource.data.createdAt == resource.data.createdAt)) &&
+             (!('created_at' in resource.data) ||
+              (('created_at' in request.resource.data) && request.resource.data.created_at == resource.data.created_at));
+    }
+
+    // Soft-Delete Governance (User Rule [3])
+    function isNotDeletedCreate() {
+      return ('isDeleted' in request.resource.data) && request.resource.data.isDeleted == false;
+    }
+
+    function isExistingNotDeleted() {
       return !('isDeleted' in resource.data) || resource.data.isDeleted == false;
     }
 
-    function willNotBeHardDeleted() {
-      return false; // Hard delete strictly banned across all collections
+    function isValidSoftDelete() {
+      return isOwnerAdmin() &&
+             isExistingNotDeleted() &&
+             ('isDeleted' in request.resource.data) && request.resource.data.isDeleted == true &&
+             request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['isDeleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt']) &&
+             ('deletedAt' in request.resource.data) && isValidTimestampOrIso(request.resource.data.deletedAt) &&
+             ('deletedBy' in request.resource.data) && request.resource.data.deletedBy is string &&
+             request.resource.data.deletedBy.size() >= 1 && request.resource.data.deletedBy.size() <= 160 &&
+             (!('deletionReason' in request.resource.data) || request.resource.data.deletionReason == null ||
+               (request.resource.data.deletionReason is string && request.resource.data.deletionReason.size() <= 500)) &&
+             (!('updatedAt' in request.resource.data) || isValidTimestampOrIso(request.resource.data.updatedAt));
     }
 
-    function validSoftDelete() {
-      return request.resource.data.isDeleted == true &&
-             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'deletedBy', 'deletionReason', 'updatedAt']);
+    // Primitive & Format Validators
+    function reqStr(d, f, minL, maxL) {
+      return (f in d) && d[f] is string && d[f].size() >= minL && d[f].size() <= maxL;
+    }
+    function optStr(d, f, minL, maxL) {
+      return !(f in d) || d[f] == null || (d[f] is string && d[f].size() >= minL && d[f].size() <= maxL);
+    }
+    function optBool(d, f) { return !(f in d) || d[f] == null || d[f] is bool; }
+    function optNum(d, f, minV, maxV) {
+      return !(f in d) || d[f] == null || (d[f] is number && d[f] >= minV && d[f] <= maxV);
+    }
+    function optInt(d, f, minV, maxV) {
+      return !(f in d) || d[f] == null || (d[f] is int && d[f] >= minV && d[f] <= maxV);
     }
 
-    function hasValidTimestamp() {
-      return request.time != null;
+    function isValidEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 254 &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+    function optEmail(d, f) { return !(f in d) || d[f] == null || d[f] == '' || isValidEmail(d[f]); }
+
+    function isValidUrl(url) {
+      return url is string && url.size() >= 8 && url.size() <= 2048 &&
+             (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+    function optUrl(d, f) { return !(f in d) || d[f] == null || d[f] == '' || isValidUrl(d[f]); }
+
+    function isValidE164(phone) {
+      return phone is string && phone.size() >= 8 && phone.size() <= 20 &&
+             phone.matches('^\\+[1-9]\\d{6,14}$');
+    }
+    function optE164(d, f) { return !(f in d) || d[f] == null || d[f] == '' || isValidE164(d[f]); }
+
+    function isValidDateString(s) {
+      return s is string && s.size() >= 19 && s.size() <= 40 &&
+             s.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$');
+    }
+    function isValidTimestampOrIso(v) { return v is timestamp || isValidDateString(v); }
+    function optTs(d, f) { return !(f in d) || d[f] == null || isValidTimestampOrIso(d[f]); }
+
+    function optList(d, f, maxS) { return !(f in d) || d[f] == null || (d[f] is list && d[f].size() <= maxS); }
+    function optStrList(d, f, maxS, maxItemL) {
+      return !(f in d) || d[f] == null || (
+        d[f] is list && d[f].size() <= maxS &&
+        (d[f].size() == 0 || (d[f][0] is string && d[f][0].size() <= maxItemL)) &&
+        (d[f].size() <= 1 || (d[f][d[f].size() - 1] is string && d[f][d[f].size() - 1].size() <= maxItemL))
+      );
+    }
+    function optMapList(d, f, maxS, maxKeys) {
+      return !(f in d) || d[f] == null || (
+        d[f] is list && d[f].size() <= maxS &&
+        (d[f].size() == 0 || (d[f][0] is map && d[f][0].size() <= maxKeys)) &&
+        (d[f].size() <= 1 || (d[f][d[f].size() - 1] is map && d[f][d[f].size() - 1].size() <= maxKeys))
+      );
+    }
+    function optMap(d, f, maxKeys) { return !(f in d) || d[f] == null || (d[f] is map && d[f].size() <= maxKeys); }
+
+    function optSelfUid(d, f) {
+      return !(f in d) || d[f] == null ||
+             (d[f] is string && d[f].size() <= 128 && (isOwnerAdmin() || d[f] == request.auth.uid));
     }
 
-    // Default deny for unmapped paths
+    function isValidPresenceMode(mode) {
+      return mode is string && mode in [
+        'available', 'in_app', 'voip', 'cell_failover', 'cell_only',
+        'away', 'busy', 'dnd', 'offline', 'ai_only', 'honey_only'
+      ];
+    }
+    function isValidRoleValue(role) {
+      return role is string && role in ['owner_admin', 'office_dispatcher', 'field_rep'];
+    }
+
+    // =========================================================================
+    // 3. DOMAIN VALIDATORS (CALLED ON BOTH CREATE AND UPDATE)
+    // =========================================================================
+
+    function isValidUser(d, userId) {
+      return hasOnlyAllowedFields([
+               'id', 'uid', 'email', 'displayName', 'name', 'title', 'department',
+               'phone', 'phoneE164', 'failoverCellE164', 'role', 'isActive',
+               'presenceMode', 'assignedNumberIds', 'primaryNumberId', 'photoURL',
+               'invitedBy', 'invitedAt', 'lastSeenAt', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['email', 'role', 'isActive', 'isDeleted']) &&
+             d.isDeleted == false && d.isActive is bool &&
+             isValidRoleValue(d.role) && isValidEmail(d.email) &&
+             (!('uid' in d) || (d.uid is string && d.uid == userId)) &&
+             (!('id' in d) || (d.id is string && d.id == userId)) &&
+             optStr(d, 'displayName', 0, 120) && optStr(d, 'name', 0, 120) &&
+             optStr(d, 'title', 0, 120) && optStr(d, 'department', 0, 80) &&
+             optStr(d, 'phone', 0, 32) && optE164(d, 'phoneE164') && optE164(d, 'failoverCellE164') &&
+             (!('presenceMode' in d) || d.presenceMode == null || isValidPresenceMode(d.presenceMode)) &&
+             optStrList(d, 'assignedNumberIds', 50, 128) && optStr(d, 'primaryNumberId', 0, 128) &&
+             optUrl(d, 'photoURL') && optStr(d, 'invitedBy', 0, 160) &&
+             optTs(d, 'invitedAt') && optTs(d, 'lastSeenAt') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidUserSelfPresenceUpdate(d) {
+      return d.isDeleted == false &&
+             request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['presenceMode', 'failoverCellE164', 'updatedAt']) &&
+             request.resource.data.diff(resource.data).affectedKeys().size() >= 1 &&
+             areImmutableFieldsUnchanged([
+               'role', 'isActive', 'assignedNumberIds', 'primaryNumberId',
+               'isDeleted', 'uid', 'id', 'email', 'createdAt'
+             ]) &&
+             (!('presenceMode' in d) || d.presenceMode == null || isValidPresenceMode(d.presenceMode)) &&
+             optE164(d, 'failoverCellE164') && optTs(d, 'updatedAt');
+    }
+
+    function isValidInvite(d) {
+      return hasOnlyAllowedFields([
+               'id', 'email', 'role', 'status', 'displayName', 'assignedNumberIds',
+               'invitedBy', 'invitedByUid', 'tokenHash', 'expiresAt', 'acceptedAt',
+               'acceptedByUid', 'revokedAt', 'revokedBy', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['email', 'role', 'status', 'isDeleted']) &&
+             d.isDeleted == false && isValidEmail(d.email) && isValidRoleValue(d.role) &&
+             d.status in ['pending', 'accepted', 'expired', 'revoked'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'displayName', 0, 120) &&
+             optStrList(d, 'assignedNumberIds', 50, 128) &&
+             optStr(d, 'invitedBy', 0, 160) && optStr(d, 'invitedByUid', 0, 128) &&
+             optStr(d, 'tokenHash', 0, 256) && optStr(d, 'acceptedByUid', 0, 128) &&
+             optStr(d, 'revokedBy', 0, 160) &&
+             optTs(d, 'expiresAt') && optTs(d, 'acceptedAt') && optTs(d, 'revokedAt') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidDevice(d) {
+      return hasOnlyAllowedFields([
+               'id', 'deviceId', 'uid', 'platform', 'deviceType', 'deviceName', 'label',
+               'pushToken', 'fcmToken', 'voipToken', 'twilioIdentity', 'appVersion',
+               'osVersion', 'userAgent', 'isActive', 'lastSeenAt', 'registeredAt',
+               'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['uid', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'uid', 1, 128) && optStr(d, 'id', 1, 128) && optStr(d, 'deviceId', 1, 128) &&
+             (!('platform' in d) || d.platform == null ||
+              d.platform in ['web', 'ios', 'android', 'pwa', 'desktop', 'sip']) &&
+             optStr(d, 'deviceType', 0, 40) && optStr(d, 'deviceName', 0, 120) &&
+             optStr(d, 'label', 0, 120) && optStr(d, 'pushToken', 0, 512) &&
+             optStr(d, 'fcmToken', 0, 512) && optStr(d, 'voipToken', 0, 512) &&
+             optStr(d, 'twilioIdentity', 0, 128) && optStr(d, 'appVersion', 0, 40) &&
+             optStr(d, 'osVersion', 0, 64) && optStr(d, 'userAgent', 0, 512) &&
+             optBool(d, 'isActive') && optTs(d, 'lastSeenAt') && optTs(d, 'registeredAt') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTelephonyNumber(d) {
+      return hasOnlyAllowedFields([
+               'id', 'e164', 'phoneNumber', 'friendlyName', 'label', 'twilioSid', 'provider',
+               'carrier', 'portStatus', 'portingWaveId', 'routingMode', 'aiEnabled', 'honeyEnabled',
+               'smsEnabled', 'voiceEnabled', 'a2pCampaignSid', 'cnamStatus', 'shakenStirAttestation',
+               'ringUserUids', 'ownerUid', 'fallbackE164', 'whisperPrompt', 'businessHoursPolicy',
+               'isActive', 'isPrimary', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['e164', 'isDeleted']) && d.isDeleted == false &&
+             isValidE164(d.e164) && optE164(d, 'phoneNumber') && optE164(d, 'fallbackE164') &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'friendlyName', 0, 120) && optStr(d, 'label', 0, 120) &&
+             optStr(d, 'twilioSid', 0, 64) && optStr(d, 'provider', 0, 40) && optStr(d, 'carrier', 0, 80) &&
+             (!('portStatus' in d) || d.portStatus == null ||
+              d.portStatus in ['native', 'planned', 'submitted', 'foc_confirmed', 'ported', 'active', 'failed', 'cancelled']) &&
+             optStr(d, 'portingWaveId', 0, 128) &&
+             (!('routingMode' in d) || d.routingMode == null ||
+              d.routingMode in ['ai_first', 'ring_all', 'ring_group', 'direct_rep', 'dispatcher_first', 'voicemail', 'after_hours']) &&
+             optBool(d, 'aiEnabled') && optBool(d, 'honeyEnabled') && optBool(d, 'smsEnabled') &&
+             optBool(d, 'voiceEnabled') && optStr(d, 'a2pCampaignSid', 0, 80) &&
+             optStr(d, 'cnamStatus', 0, 40) && optStr(d, 'shakenStirAttestation', 0, 20) &&
+             optStrList(d, 'ringUserUids', 50, 128) && optStr(d, 'ownerUid', 0, 128) &&
+             optStr(d, 'whisperPrompt', 0, 500) && optStr(d, 'businessHoursPolicy', 0, 120) &&
+             optBool(d, 'isActive') && optBool(d, 'isPrimary') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidPortingWave(d) {
+      return hasOnlyAllowedFields([
+               'id', 'waveName', 'name', 'waveNumber', 'status', 'losingCarrier', 'gainingCarrier',
+               'numbers', 'numberIds', 'portOrderSid', 'loaSignedAt', 'submittedAt', 'focDate',
+               'completedAt', 'rollbackPlan', 'notes', 'ownerUid', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['status', 'isDeleted']) && d.isDeleted == false &&
+             d.status in ['draft', 'planned', 'loa_pending', 'submitted', 'foc_confirmed',
+                          'in_progress', 'completed', 'verified', 'rolled_back', 'cancelled'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'waveName', 0, 160) && optStr(d, 'name', 0, 160) &&
+             optInt(d, 'waveNumber', 0, 1000) && optStr(d, 'losingCarrier', 0, 80) &&
+             optStr(d, 'gainingCarrier', 0, 80) && optStrList(d, 'numbers', 100, 32) &&
+             optStrList(d, 'numberIds', 100, 128) && optStr(d, 'portOrderSid', 0, 128) &&
+             optTs(d, 'loaSignedAt') && optTs(d, 'submittedAt') && optTs(d, 'focDate') &&
+             optTs(d, 'completedAt') && optStr(d, 'rollbackPlan', 0, 4000) &&
+             optStr(d, 'notes', 0, 4000) && optStr(d, 'ownerUid', 0, 128) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidAiParsedMap(m) {
+      return m is map &&
+             m.keys().hasOnly(['intent', 'summary', 'extractedInvoice', 'confidence', 'urgency', 'sentiment', 'category', 'nextAction']) &&
+             optStr(m, 'intent', 0, 120) && optStr(m, 'summary', 0, 4000) &&
+             optStr(m, 'extractedInvoice', 0, 120) && optNum(m, 'confidence', 0, 1) &&
+             optStr(m, 'urgency', 0, 40) && optStr(m, 'sentiment', 0, 40) &&
+             optStr(m, 'category', 0, 80) && optStr(m, 'nextAction', 0, 500);
+    }
+
+    function isValidCallCore(d) {
+      return hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'callSid', 0, 128) && optStr(d, 'parentCallSid', 0, 128) &&
+             optStr(d, 'event_type', 0, 64) &&
+             (!('direction' in d) || d.direction == null ||
+              d.direction in ['inbound', 'outbound', 'outbound-api', 'outbound-dial', 'internal']) &&
+             optStr(d, 'status', 0, 64) && optStr(d, 'callStatus', 0, 64) &&
+             optStr(d, 'contact_name', 0, 160) && optStr(d, 'contact_number', 0, 32) &&
+             optStr(d, 'callerPhone', 0, 32) && optStr(d, 'callerName', 0, 160) &&
+             optStr(d, 'fromNumber', 0, 32) && optStr(d, 'toNumber', 0, 32) &&
+             optStr(d, 'numberId', 0, 128) && optStr(d, 'assignedUid', 0, 128) &&
+             optStr(d, 'handledByUid', 0, 128) && optStr(d, 'contactId', 0, 128) &&
+             optStr(d, 'transcript', 0, 50000) && optUrl(d, 'recording_url') && optUrl(d, 'recordingUrl') &&
+             optStr(d, 'recordingSid', 0, 80) && optStr(d, 'notes', 0, 10000) &&
+             optStr(d, 'summary', 0, 5000) && optStr(d, 'aiSummary', 0, 5000) &&
+             optNum(d, 'duration', 0, 86400) && optStr(d, 'intent', 0, 120) &&
+             optStr(d, 'disposition', 0, 120) && optStr(d, 'outcome', 0, 120) &&
+             optBool(d, 'isSolicitor') && optBool(d, 'isVerified') &&
+             (!('aiParsed' in d) || d.aiParsed == null || isValidAiParsedMap(d.aiParsed)) &&
+             optStrList(d, 'journeyNodes', 100, 80) && optStrList(d, 'tags', 30, 48) &&
+             optTs(d, 'timestamp') && optTs(d, 'startedAt') && optTs(d, 'endedAt') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt') && optTs(d, 'updated_at');
+    }
+
+    function isValidTelephonyCall(d) {
+      return hasOnlyAllowedFields([
+               'id', 'callSid', 'parentCallSid', 'event_type', 'direction', 'status', 'callStatus',
+               'contact_name', 'contact_number', 'callerPhone', 'callerName', 'fromNumber', 'toNumber',
+               'numberId', 'assignedUid', 'handledByUid', 'contactId', 'transcript', 'recording_url',
+               'recordingUrl', 'recordingSid', 'notes', 'summary', 'aiSummary', 'duration', 'intent',
+               'disposition', 'outcome', 'isSolicitor', 'isVerified', 'aiParsed', 'journeyNodes', 'tags',
+               'timestamp', 'startedAt', 'endedAt', 'isDeleted', 'createdAt', 'updatedAt', 'updated_at'
+             ]) && isValidCallCore(d);
+    }
+
+    function isValidCallLog(d) {
+      return hasOnlyAllowedFields([
+               'id', 'callSid', 'parentCallSid', 'event_type', 'direction', 'status', 'callStatus',
+               'contact_name', 'contact_number', 'callerPhone', 'callerName', 'fromNumber', 'toNumber',
+               'numberId', 'assignedUid', 'handledByUid', 'contactId', 'transcript', 'recording_url',
+               'recordingUrl', 'recordingSid', 'notes', 'summary', 'aiSummary', 'duration', 'intent',
+               'disposition', 'outcome', 'isSolicitor', 'isVerified', 'verifiedAt', 'customerEmail',
+               'customerName', 'propertyAddress', 'customerPriority', 'propertyType', 'projectScope',
+               'videoCallInspection', 'solarStatus', 'aiParsed', 'journeyNodes', 'tags',
+               'timestamp', 'startedAt', 'endedAt', 'isDeleted', 'createdAt', 'updatedAt', 'updated_at'
+             ]) && isValidCallCore(d) &&
+             optTs(d, 'verifiedAt') && optEmail(d, 'customerEmail') &&
+             optStr(d, 'customerName', 0, 160) && optStr(d, 'propertyAddress', 0, 300) &&
+             optStr(d, 'customerPriority', 0, 80) && optStr(d, 'propertyType', 0, 80) &&
+             optStr(d, 'projectScope', 0, 120) && optStr(d, 'videoCallInspection', 0, 120) &&
+             optStr(d, 'solarStatus', 0, 80);
+    }
+
+    function isValidTwilioVoiceSession(d) {
+      return hasOnlyAllowedFields([
+               'id', 'sessionId', 'callSid', 'streamSid', 'caller', 'callerPhone', 'callee',
+               'direction', 'status', 'invoiceNumber', 'assignedUid', 'numberId', 'conferenceName',
+               'transferTarget', 'durationSec', 'startedAt', 'endedAt', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'sessionId', 0, 128) && optStr(d, 'callSid', 0, 128) &&
+             optStr(d, 'streamSid', 0, 128) && optStr(d, 'caller', 0, 64) && optStr(d, 'callerPhone', 0, 32) &&
+             optStr(d, 'callee', 0, 64) &&
+             (!('direction' in d) || d.direction == null || d.direction in ['inbound', 'outbound', 'internal']) &&
+             optStr(d, 'status', 0, 64) && optStr(d, 'invoiceNumber', 0, 120) &&
+             optStr(d, 'assignedUid', 0, 128) && optStr(d, 'numberId', 0, 128) &&
+             optStr(d, 'conferenceName', 0, 160) && optStr(d, 'transferTarget', 0, 120) &&
+             optNum(d, 'durationSec', 0, 86400) && optTs(d, 'startedAt') && optTs(d, 'endedAt') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidCallTranscript(d) {
+      return hasOnlyAllowedFields([
+               'id', 'callSid', 'assignedUid', 'contactId', 'contactNumber', 'numberId', 'language',
+               'fullText', 'text', 'summary', 'turns', 'speakerCount', 'wordCount', 'durationSec',
+               'source', 'modelUsed', 'confidence', 'isFinal', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['callSid', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'callSid', 1, 128) && optStr(d, 'id', 1, 128) &&
+             optStr(d, 'assignedUid', 0, 128) && optStr(d, 'contactId', 0, 128) &&
+             optStr(d, 'contactNumber', 0, 32) && optStr(d, 'numberId', 0, 128) &&
+             optStr(d, 'language', 0, 20) && optStr(d, 'fullText', 0, 100000) &&
+             optStr(d, 'text', 0, 100000) && optStr(d, 'summary', 0, 10000) &&
+             optMapList(d, 'turns', 500, 12) && optInt(d, 'speakerCount', 0, 50) &&
+             optInt(d, 'wordCount', 0, 100000) && optNum(d, 'durationSec', 0, 86400) &&
+             optStr(d, 'source', 0, 64) && optStr(d, 'modelUsed', 0, 80) &&
+             optNum(d, 'confidence', 0, 1) && optBool(d, 'isFinal') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidCallNote(d) {
+      return hasOnlyAllowedFields([
+               'id', 'callSid', 'notes', 'disposition', 'contactNumber', 'contactName', 'contactId',
+               'author', 'authorUid', 'assignedUid', 'tags', 'pinned', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['notes', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'notes', 0, 10000) && optStr(d, 'id', 1, 128) && optStr(d, 'callSid', 0, 128) &&
+             optStr(d, 'disposition', 0, 80) && optStr(d, 'contactNumber', 0, 32) &&
+             optStr(d, 'contactName', 0, 160) && optStr(d, 'contactId', 0, 128) &&
+             optStr(d, 'author', 0, 160) && optSelfUid(d, 'authorUid') &&
+             optStr(d, 'assignedUid', 0, 128) && optStrList(d, 'tags', 30, 48) &&
+             optBool(d, 'pinned') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidContactDisposition(d) {
+      return hasOnlyAllowedFields([
+               'id', 'phone', 'cleanPhone', 'contact_name', 'contactName', 'last_disposition',
+               'disposition', 'last_notes', 'notes', 'last_contact', 'lastCallSid', 'assignedUid',
+               'isDnc', 'isSpam', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'phone', 0, 32) && optStr(d, 'cleanPhone', 0, 32) &&
+             optStr(d, 'contact_name', 0, 160) && optStr(d, 'contactName', 0, 160) &&
+             optStr(d, 'last_disposition', 0, 80) && optStr(d, 'disposition', 0, 80) &&
+             optStr(d, 'last_notes', 0, 10000) && optStr(d, 'notes', 0, 10000) &&
+             optTs(d, 'last_contact') && optStr(d, 'lastCallSid', 0, 128) &&
+             optStr(d, 'assignedUid', 0, 128) && optBool(d, 'isDnc') && optBool(d, 'isSpam') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidCallVerification(d) {
+      return hasOnlyAllowedFields([
+               'id', 'key', 'type', 'phone', 'cleanPhone', 'callerPhone', 'callerName', 'customerName',
+               'customerEmail', 'verifiedEmail', 'propertyAddress', 'addressModified', 'callSid',
+               'recordingSid', 'recordingUrl', 'durationSec', 'flaggedQuestions', 'verified',
+               'followUpSent', 'priority', 'propertyType', 'projectScope', 'videoCallInspection',
+               'solarStatus', 'skylights', 'equipmentRemoval', 'shingleLayers', 'gutterScope',
+               'iceDams', 'notes', 'isScamRobocall', 'scamReason', 'overallQualityPct', 'failedCount',
+               'modelUsed', 'analyzedAt', 'verifiedAt', 'assignedUid', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'key', 0, 128) && optStr(d, 'type', 0, 64) &&
+             optStr(d, 'phone', 0, 32) && optStr(d, 'cleanPhone', 0, 32) && optStr(d, 'callerPhone', 0, 32) &&
+             optStr(d, 'callerName', 0, 160) && optStr(d, 'customerName', 0, 160) &&
+             optEmail(d, 'customerEmail') && optEmail(d, 'verifiedEmail') &&
+             optStr(d, 'propertyAddress', 0, 300) && optBool(d, 'addressModified') &&
+             optStr(d, 'callSid', 0, 128) && optStr(d, 'recordingSid', 0, 80) && optUrl(d, 'recordingUrl') &&
+             optNum(d, 'durationSec', 0, 86400) && optStrList(d, 'flaggedQuestions', 50, 300) &&
+             optBool(d, 'verified') && optBool(d, 'followUpSent') &&
+             optStr(d, 'priority', 0, 80) && optStr(d, 'propertyType', 0, 80) &&
+             optStr(d, 'projectScope', 0, 120) && optStr(d, 'videoCallInspection', 0, 120) &&
+             optStr(d, 'solarStatus', 0, 80) && optStr(d, 'skylights', 0, 80) &&
+             optStr(d, 'equipmentRemoval', 0, 120) && optStr(d, 'shingleLayers', 0, 80) &&
+             optStr(d, 'gutterScope', 0, 120) && optStr(d, 'iceDams', 0, 80) &&
+             optStr(d, 'notes', 0, 10000) && optBool(d, 'isScamRobocall') &&
+             optStr(d, 'scamReason', 0, 1000) && optNum(d, 'overallQualityPct', 0, 100) &&
+             optInt(d, 'failedCount', 0, 1000) && optStr(d, 'modelUsed', 0, 80) &&
+             optTs(d, 'analyzedAt') && optTs(d, 'verifiedAt') && optStr(d, 'assignedUid', 0, 128) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidContactActiveContext(ctx) {
+      return ctx is map &&
+             ctx.keys().hasOnly(['lastCallSid', 'lastCallTimestamp', 'lastInvoiceReferenced', 'lastReason', 'lastPropertyAddress']) &&
+             optStr(ctx, 'lastCallSid', 0, 128) &&
+             (!('lastCallTimestamp' in ctx) || ctx.lastCallTimestamp == null ||
+              ctx.lastCallTimestamp is int || isValidTimestampOrIso(ctx.lastCallTimestamp)) &&
+             optStr(ctx, 'lastInvoiceReferenced', 0, 120) &&
+             optStr(ctx, 'lastReason', 0, 500) && optStr(ctx, 'lastPropertyAddress', 0, 300);
+    }
+
+    function isValidContact(d) {
+      return hasOnlyAllowedFields([
+               'id', 'phone', 'raw_phone', 'phone_digits', 'secondaryPhone', 'full_name',
+               'first_name', 'last_name', 'name', 'company', 'email', 'propertyAddress', 'address',
+               'recordStatus', 'status', 'source', 'assignedUid', 'tags', 'notes', 'isVip', 'isDnc',
+               'isSpam', 'activeContext', 'created_at', 'updated_at', 'createdAt', 'updatedAt', 'isDeleted'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'phone', 0, 32) && optStr(d, 'raw_phone', 0, 32) &&
+             optStr(d, 'phone_digits', 0, 24) && optStr(d, 'secondaryPhone', 0, 32) &&
+             optStr(d, 'full_name', 0, 160) && optStr(d, 'first_name', 0, 80) && optStr(d, 'last_name', 0, 80) &&
+             optStr(d, 'name', 0, 160) && optStr(d, 'company', 0, 160) && optEmail(d, 'email') &&
+             optStr(d, 'propertyAddress', 0, 300) && optStr(d, 'address', 0, 300) &&
+             optStr(d, 'recordStatus', 0, 40) && optStr(d, 'status', 0, 40) && optStr(d, 'source', 0, 120) &&
+             optStr(d, 'assignedUid', 0, 128) && optStrList(d, 'tags', 30, 48) && optStr(d, 'notes', 0, 10000) &&
+             optBool(d, 'isVip') && optBool(d, 'isDnc') && optBool(d, 'isSpam') &&
+             (!('activeContext' in d) || d.activeContext == null || isValidContactActiveContext(d.activeContext)) &&
+             optTs(d, 'created_at') && optTs(d, 'updated_at') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSmsThread(d) {
+      return hasOnlyAllowedFields([
+               'id', 'threadId', 'contactId', 'contactPhone', 'contactName', 'rhiveNumberE164',
+               'numberId', 'assignedUid', 'status', 'unreadCount', 'lastMessagePreview',
+               'lastMessageAt', 'lastDirection', 'aiAutoReplyEnabled', 'optedOut', 'tags',
+               'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['contactPhone', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'contactPhone', 3, 32) && optStr(d, 'id', 1, 128) && optStr(d, 'threadId', 0, 128) &&
+             optStr(d, 'contactId', 0, 128) && optStr(d, 'contactName', 0, 160) &&
+             optE164(d, 'rhiveNumberE164') && optStr(d, 'numberId', 0, 128) && optStr(d, 'assignedUid', 0, 128) &&
+             (!('status' in d) || d.status == null || d.status in ['open', 'pending', 'resolved', 'archived', 'opted_out']) &&
+             optInt(d, 'unreadCount', 0, 100000) && optStr(d, 'lastMessagePreview', 0, 500) &&
+             optTs(d, 'lastMessageAt') &&
+             (!('lastDirection' in d) || d.lastDirection == null || d.lastDirection in ['inbound', 'outbound']) &&
+             optBool(d, 'aiAutoReplyEnabled') && optBool(d, 'optedOut') && optStrList(d, 'tags', 30, 48) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSmsMessage(d) {
+      return hasOnlyAllowedFields([
+               'id', 'threadId', 'messageSid', 'from', 'to', 'body', 'mediaUrls', 'direction',
+               'status', 'provider', 'numberId', 'contactId', 'assignedUid', 'senderUid',
+               'senderType', 'aiGenerated', 'approvalItemId', 'sentAt', 'timestamp',
+               'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['threadId', 'from', 'to', 'body', 'direction', 'isDeleted']) &&
+             d.isDeleted == false && reqStr(d, 'threadId', 1, 128) &&
+             reqStr(d, 'from', 3, 32) && reqStr(d, 'to', 3, 32) && reqStr(d, 'body', 0, 4000) &&
+             d.direction in ['inbound', 'outbound'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'messageSid', 0, 128) && optStrList(d, 'mediaUrls', 10, 2048) &&
+             (!('status' in d) || d.status == null ||
+              d.status in ['queued', 'sending', 'sent', 'delivered', 'received', 'failed', 'undelivered']) &&
+             optStr(d, 'provider', 0, 40) && optStr(d, 'numberId', 0, 128) && optStr(d, 'contactId', 0, 128) &&
+             optStr(d, 'assignedUid', 0, 128) && optSelfUid(d, 'senderUid') &&
+             (!('senderType' in d) || d.senderType == null || d.senderType in ['human', 'ai', 'customer', 'system']) &&
+             optBool(d, 'aiGenerated') && optStr(d, 'approvalItemId', 0, 128) &&
+             optTs(d, 'sentAt') && optTs(d, 'timestamp') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSmsLog(d) {
+      return hasOnlyAllowedFields([
+               'id', 'from', 'to', 'body', 'status', 'direction', 'provider', 'messageSid',
+               'threadId', 'numberId', 'assignedUid', 'actorUid', 'errorCode', 'errorMessage',
+               'timestamp', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['from', 'to', 'body', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'from', 3, 32) && reqStr(d, 'to', 3, 32) && reqStr(d, 'body', 0, 4000) &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'status', 0, 40) &&
+             (!('direction' in d) || d.direction == null || d.direction in ['inbound', 'outbound']) &&
+             optStr(d, 'provider', 0, 40) && optStr(d, 'messageSid', 0, 128) && optStr(d, 'threadId', 0, 128) &&
+             optStr(d, 'numberId', 0, 128) && optStr(d, 'assignedUid', 0, 128) && optSelfUid(d, 'actorUid') &&
+             optStr(d, 'errorCode', 0, 64) && optStr(d, 'errorMessage', 0, 1000) &&
+             optTs(d, 'timestamp') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidAiApprovalItem(d) {
+      return hasOnlyAllowedFields([
+               'id', 'type', 'channel', 'status', 'threadId', 'callSid', 'contactId', 'contactPhone',
+               'contactName', 'numberId', 'assignedUid', 'proposedText', 'editedText', 'rationale',
+               'confidence', 'modelUsed', 'reviewedBy', 'reviewedByUid', 'reviewedAt', 'sentAt',
+               'expiresAt', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['status', 'proposedText', 'isDeleted']) && d.isDeleted == false &&
+             d.status in ['pending', 'approved', 'edited_approved', 'rejected', 'expired', 'sent', 'failed'] &&
+             reqStr(d, 'proposedText', 1, 4000) && optStr(d, 'id', 1, 128) && optStr(d, 'type', 0, 64) &&
+             (!('channel' in d) || d.channel == null || d.channel in ['sms', 'voice', 'email', 'chat', 'callback']) &&
+             optStr(d, 'threadId', 0, 128) && optStr(d, 'callSid', 0, 128) && optStr(d, 'contactId', 0, 128) &&
+             optStr(d, 'contactPhone', 0, 32) && optStr(d, 'contactName', 0, 160) && optStr(d, 'numberId', 0, 128) &&
+             optStr(d, 'assignedUid', 0, 128) && optStr(d, 'editedText', 0, 4000) && optStr(d, 'rationale', 0, 2000) &&
+             optNum(d, 'confidence', 0, 1) && optStr(d, 'modelUsed', 0, 80) && optStr(d, 'reviewedBy', 0, 160) &&
+             optSelfUid(d, 'reviewedByUid') && optTs(d, 'reviewedAt') && optTs(d, 'sentAt') &&
+             optTs(d, 'expiresAt') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidAiApprovalTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return prev == next ||
+             (prev == 'pending' && next in ['approved', 'edited_approved', 'rejected', 'expired']) ||
+             (prev in ['approved', 'edited_approved'] && next in ['sent', 'failed']) ||
+             isOwnerAdmin();
+    }
+
+    function isValidTelephonyRule(d) {
+      return hasOnlyAllowedFields([
+               'id', 'proposalId', 'instruction', 'category', 'priority', 'isActive',
+               'approvedBy', 'approvedAt', 'createdBy', 'version', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['instruction', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'instruction', 1, 4000) && optStr(d, 'id', 1, 128) && optStr(d, 'proposalId', 0, 128) &&
+             optStr(d, 'category', 0, 80) && optInt(d, 'priority', 0, 1000) && optBool(d, 'isActive') &&
+             optStr(d, 'approvedBy', 0, 160) && optTs(d, 'approvedAt') && optStr(d, 'createdBy', 0, 160) &&
+             optInt(d, 'version', 1, 10000) && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTelephonyConfig(d) {
+      return hasOnlyAllowedFields([
+               'id', 'rules', 'activeVoice', 'model', 'greeting', 'businessHours', 'failoverSettings',
+               'routingDefaults', 'featureFlags', 'updatedBy', 'version', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optList(d, 'rules', 200) && optStr(d, 'activeVoice', 0, 80) &&
+             optStr(d, 'model', 0, 120) && optStr(d, 'greeting', 0, 2000) &&
+             optMap(d, 'businessHours', 20) && optMap(d, 'failoverSettings', 25) &&
+             optMap(d, 'routingDefaults', 25) && optMap(d, 'featureFlags', 50) &&
+             optStr(d, 'updatedBy', 0, 160) && optInt(d, 'version', 1, 100000) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTuningProposal(d) {
+      return hasOnlyAllowedFields([
+               'id', 'turnTranscript', 'humanFeedback', 'proposedRule', 'finalInstruction',
+               'category', 'rationale', 'status', 'createdBy', 'approvedBy', 'approvedAt',
+               'dismissedBy', 'dismissedAt', 'callSid', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['proposedRule', 'status', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'proposedRule', 1, 4000) && d.status in ['pending', 'approved', 'dismissed', 'rejected'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'turnTranscript', 0, 10000) &&
+             optStr(d, 'humanFeedback', 0, 5000) && optStr(d, 'finalInstruction', 0, 4000) &&
+             optStr(d, 'category', 0, 80) && optStr(d, 'rationale', 0, 2000) &&
+             optStr(d, 'createdBy', 0, 160) && optStr(d, 'approvedBy', 0, 160) && optTs(d, 'approvedAt') &&
+             optStr(d, 'dismissedBy', 0, 160) && optTs(d, 'dismissedAt') && optStr(d, 'callSid', 0, 128) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTelephonyFlow(d) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'description', 'category', 'version', 'isLocked', 'isActive',
+               'nodes', 'edges', 'triggers', 'lastSimulatedAt', 'lastSimulationResult',
+               'lastSimulationDetails', 'updatedBy', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'name', 0, 160) && optStr(d, 'description', 0, 2000) &&
+             optStr(d, 'category', 0, 80) && optInt(d, 'version', 1, 10000) &&
+             optBool(d, 'isLocked') && optBool(d, 'isActive') &&
+             optList(d, 'nodes', 200) && optList(d, 'edges', 400) && optList(d, 'triggers', 50) &&
+             optTs(d, 'lastSimulatedAt') && optStr(d, 'lastSimulationResult', 0, 500) &&
+             optMap(d, 'lastSimulationDetails', 30) && optStr(d, 'updatedBy', 0, 160) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTelephonyWhiteboard(d) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'version', 'nodes', 'edges', 'viewport', 'layers', 'metadata',
+               'updatedBy', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'name', 0, 160) && optInt(d, 'version', 1, 100000) &&
+             optList(d, 'nodes', 300) && optList(d, 'edges', 600) && optMap(d, 'viewport', 10) &&
+             optList(d, 'layers', 50) && optMap(d, 'metadata', 30) && optStr(d, 'updatedBy', 0, 160) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSwarmJob(d) {
+      return hasOnlyAllowedFields([
+               'id', 'jobType', 'agentName', 'status', 'priority', 'triggerSource', 'input', 'result',
+               'error', 'attempts', 'maxAttempts', 'startedAt', 'completedAt', 'scheduledFor',
+               'createdBy', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['jobType', 'status', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'jobType', 1, 120) &&
+             d.status in ['queued', 'pending', 'running', 'completed', 'failed', 'cancelled', 'timed_out'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'agentName', 0, 120) && optInt(d, 'priority', 0, 100) &&
+             optStr(d, 'triggerSource', 0, 120) && optMap(d, 'input', 30) && optMap(d, 'result', 30) &&
+             optStr(d, 'error', 0, 4000) && optInt(d, 'attempts', 0, 100) && optInt(d, 'maxAttempts', 1, 100) &&
+             optTs(d, 'startedAt') && optTs(d, 'completedAt') && optTs(d, 'scheduledFor') &&
+             optStr(d, 'createdBy', 0, 160) && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSwarmEvent(d) {
+      return hasOnlyAllowedFields([
+               'id', 'jobId', 'eventType', 'agentName', 'severity', 'level', 'message',
+               'payload', 'callSid', 'actorUid', 'timestamp', 'isDeleted', 'createdAt'
+             ]) &&
+             hasRequiredFields(['eventType', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'eventType', 1, 120) && optStr(d, 'id', 1, 128) && optStr(d, 'jobId', 0, 128) &&
+             optStr(d, 'agentName', 0, 120) &&
+             (!('severity' in d) || d.severity == null || d.severity in ['debug', 'info', 'warn', 'error', 'critical']) &&
+             (!('level' in d) || d.level == null || d.level in ['debug', 'info', 'warn', 'error', 'critical']) &&
+             optStr(d, 'message', 0, 4000) && optMap(d, 'payload', 30) &&
+             optStr(d, 'callSid', 0, 128) && optStr(d, 'actorUid', 0, 128) &&
+             optTs(d, 'timestamp') && optTs(d, 'createdAt');
+    }
+
+    function isValidSwarmPolicy(d) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'description', 'scope', 'mode', 'enabled', 'isActive',
+               'requireHumanApproval', 'maxDailyActions', 'maxBudgetUsd', 'allowedActions',
+               'blockedActions', 'rules', 'config', 'version', 'updatedBy',
+               'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['name', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'name', 1, 160) && optStr(d, 'id', 1, 128) && optStr(d, 'description', 0, 2000) &&
+             optStr(d, 'scope', 0, 80) &&
+             (!('mode' in d) || d.mode == null || d.mode in ['observe', 'propose', 'semi_auto', 'autonomous', 'disabled']) &&
+             optBool(d, 'enabled') && optBool(d, 'isActive') && optBool(d, 'requireHumanApproval') &&
+             optInt(d, 'maxDailyActions', 0, 100000) && optNum(d, 'maxBudgetUsd', 0, 100000) &&
+             optStrList(d, 'allowedActions', 100, 120) && optStrList(d, 'blockedActions', 100, 120) &&
+             optList(d, 'rules', 100) && optMap(d, 'config', 30) && optInt(d, 'version', 1, 10000) &&
+             optStr(d, 'updatedBy', 0, 160) && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidSwarmProposal(d) {
+      return hasOnlyAllowedFields([
+               'id', 'jobId', 'policyId', 'agentName', 'category', 'title', 'summary', 'rationale',
+               'diff', 'targetCollection', 'targetDocId', 'proposedChange', 'riskLevel', 'status',
+               'reviewedBy', 'reviewedAt', 'appliedAt', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['title', 'status', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'title', 1, 200) &&
+             d.status in ['pending', 'approved', 'rejected', 'applied', 'rolled_back', 'expired'] &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'jobId', 0, 128) && optStr(d, 'policyId', 0, 128) &&
+             optStr(d, 'agentName', 0, 120) && optStr(d, 'category', 0, 80) && optStr(d, 'summary', 0, 4000) &&
+             optStr(d, 'rationale', 0, 4000) && optStr(d, 'diff', 0, 20000) &&
+             optStr(d, 'targetCollection', 0, 80) && optStr(d, 'targetDocId', 0, 128) &&
+             optMap(d, 'proposedChange', 30) &&
+             (!('riskLevel' in d) || d.riskLevel == null || d.riskLevel in ['low', 'medium', 'high', 'critical']) &&
+             optStr(d, 'reviewedBy', 0, 160) && optTs(d, 'reviewedAt') && optTs(d, 'appliedAt') &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidTechRadarItem(d) {
+      return hasOnlyAllowedFields([
+               'id', 'source', 'externalId', 'title', 'url', 'summary', 'relevanceScore', 'status',
+               'tags', 'firstSeenAt', 'lastSeenAt', 'evaluatedBy', 'notes',
+               'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['source', 'title', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'source', 1, 80) && reqStr(d, 'title', 1, 240) && optStr(d, 'id', 1, 128) &&
+             optStr(d, 'externalId', 0, 200) && optUrl(d, 'url') && optStr(d, 'summary', 0, 4000) &&
+             optNum(d, 'relevanceScore', 0, 100) &&
+             (!('status' in d) || d.status == null || d.status in ['new', 'reviewed', 'proposed', 'adopted', 'ignored']) &&
+             optStrList(d, 'tags', 30, 48) && optTs(d, 'firstSeenAt') && optTs(d, 'lastSeenAt') &&
+             optStr(d, 'evaluatedBy', 0, 160) && optStr(d, 'notes', 0, 4000) &&
+             optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    function isValidAuditEvent(d) {
+      return hasOnlyAllowedFields([
+               'id', 'action', 'eventType', 'actorUid', 'actorEmail', 'actorRole', 'targetCollection',
+               'targetDocId', 'resourcePath', 'summary', 'reason', 'before', 'after', 'metadata',
+               'ipAddress', 'userAgent', 'severity', 'timestamp', 'isDeleted', 'createdAt'
+             ]) &&
+             hasRequiredFields(['action', 'actorUid', 'isDeleted']) && d.isDeleted == false &&
+             reqStr(d, 'action', 1, 120) && reqStr(d, 'actorUid', 1, 128) &&
+             d.actorUid == request.auth.uid &&
+             optStr(d, 'id', 1, 128) && optStr(d, 'eventType', 0, 120) && optEmail(d, 'actorEmail') &&
+             (!('actorRole' in d) || d.actorRole == null ||
+              d.actorRole in ['owner_admin', 'office_dispatcher', 'field_rep', 'system']) &&
+             optStr(d, 'targetCollection', 0, 80) && optStr(d, 'targetDocId', 0, 128) &&
+             optStr(d, 'resourcePath', 0, 256) && optStr(d, 'summary', 0, 2000) && optStr(d, 'reason', 0, 1000) &&
+             optMap(d, 'before', 30) && optMap(d, 'after', 30) && optMap(d, 'metadata', 30) &&
+             optStr(d, 'ipAddress', 0, 64) && optStr(d, 'userAgent', 0, 512) &&
+             (!('severity' in d) || d.severity == null || d.severity in ['info', 'warn', 'high', 'critical']) &&
+             optTs(d, 'timestamp') && optTs(d, 'createdAt');
+    }
+
+    function isValidRuntimeState(d) {
+      return hasOnlyAllowedFields([
+               'id', 'transferAccepted', 'confName', 'fallbackTriggered', 'sessionResumptionHandle',
+               'smsRouting', 'outboundCallSid', 'callerDisconnected', 'isDeleted', 'createdAt', 'updatedAt'
+             ]) &&
+             hasRequiredFields(['isDeleted']) && d.isDeleted == false &&
+             optStr(d, 'id', 1, 128) && optBool(d, 'transferAccepted') && optStr(d, 'confName', 0, 160) &&
+             optBool(d, 'fallbackTriggered') && optStr(d, 'sessionResumptionHandle', 0, 512) &&
+             optMap(d, 'smsRouting', 20) && optStr(d, 'outboundCallSid', 0, 128) &&
+             optBool(d, 'callerDisconnected') && optTs(d, 'createdAt') && optTs(d, 'updatedAt');
+    }
+
+    // Reusable update guard helpers (always paired with domain validator in match blocks)
+    function canAdminMutableUpdate() {
+      return isOwnerAdmin() && isExistingNotDeleted() && isNotDeletedCreate() && isCreatedAtUnchanged();
+    }
+    function canOpsMutableUpdate() {
+      return isOpsStaff() && isExistingNotDeleted() && isNotDeletedCreate() && isCreatedAtUnchanged();
+    }
+    function canRepAssignedUpdate() {
+      return isFieldRep() &&
+             resource.data.assignedUid == request.auth.uid &&
+             request.resource.data.assignedUid == resource.data.assignedUid &&
+             isExistingNotDeleted() && isNotDeletedCreate() && isCreatedAtUnchanged();
+    }
+
+    // =========================================================================
+    // 4. DEFAULT DENY (ZERO UNAUTHENTICATED OR UNMAPPED ACCESS)
+    // =========================================================================
+
     match /{document=**} {
-      allow read: if true;
-      allow write: if false;
-      allow delete: if willNotBeHardDeleted();
+      allow read, write: if false;
     }
 
-    // 1. Telephony Calls & Call Logs
+    // =========================================================================
+    // 5. IDENTITY, RBAC, INVITES & DEVICES
+    // =========================================================================
+
+    match /users/{userId} {
+      allow read: if isOpsStaff() || (isFieldRep() && isOwner(userId));
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidUser(request.resource.data, userId);
+      allow update: if isValidSoftDelete() ||
+                       (canAdminMutableUpdate() && uidNotModified() && isValidUser(request.resource.data, userId)) ||
+                       ((isFieldRep() || isOfficeDispatcher()) && isOwner(userId) &&
+                        isExistingNotDeleted() && isValidUserSelfPresenceUpdate(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /invites/{inviteId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidInvite(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidInvite(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /devices/{deviceId} {
+      allow read: if isOwnerAdmin() || ((isOfficeDispatcher() || isFieldRep()) && isDocOwner());
+      allow create: if (isOwnerAdmin() || ((isOfficeDispatcher() || isFieldRep()) && uidUnchanged())) &&
+                       isNotDeletedCreate() && isValidDevice(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       (canAdminMutableUpdate() && isValidDevice(request.resource.data)) ||
+                       ((isOfficeDispatcher() || isFieldRep()) && isDocOwner() && uidNotModified() &&
+                        isExistingNotDeleted() && isNotDeletedCreate() && isCreatedAtUnchanged() &&
+                        isValidDevice(request.resource.data));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 6. TELEPHONY NUMBERS & CARRIER PORTING WAVES
+    // =========================================================================
+
+    match /telephony_numbers/{numberId} {
+      allow read: if isOpsStaff() || (isFieldRep() && request.auth.uid in resource.data.ringUserUids);
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTelephonyNumber(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTelephonyNumber(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /porting_waves/{waveId} {
+      allow read: if isOpsStaff();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidPortingWave(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidPortingWave(request.resource.data));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 7. OPERATIONAL VOICE CALLS, SESSIONS & TRANSCRIPTS
+    // =========================================================================
+
     match /telephony_calls/{callSid} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidTelephonyCall(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       ((canOpsMutableUpdate() || canRepAssignedUpdate()) && isValidTelephonyCall(request.resource.data));
+      allow delete: if false;
     }
 
     match /call_logs/{callSid} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidCallLog(request.resource.data);
+      allow update: if isValidSoftDelete() || (canOpsMutableUpdate() && isValidCallLog(request.resource.data));
+      allow delete: if false;
     }
 
     match /twilio_voice_sessions/{sessionId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidTwilioVoiceSession(request.resource.data);
+      allow update: if isValidSoftDelete() || (canOpsMutableUpdate() && isValidTwilioVoiceSession(request.resource.data));
+      allow delete: if false;
     }
 
-    // 2. Telephony Dynamic Prompt Rules & Proposals
-    match /telephony_rules/{ruleId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false && request.resource.data.instruction is string;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+    match /call_transcripts/{transcriptId} {
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidCallTranscript(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       ((canOpsMutableUpdate() || canRepAssignedUpdate()) && isValidCallTranscript(request.resource.data));
+      allow delete: if false;
     }
 
-    match /telephony_config/{configDoc} {
-      allow read: if true;
-      allow create, update: if request.resource.data.isDeleted == false;
-      allow delete: if willNotBeHardDeleted();
-    }
+    // =========================================================================
+    // 8. CALL NOTES, DISPOSITIONS, VERIFICATIONS & CRM CONTACTS
+    // =========================================================================
 
-    match /telephony_tuning_proposals/{proposalId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
-    }
-
-    // 3. Telephony Canonical Call Flows & Whiteboard
-    match /telephony_flows/{flowId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
-    }
-
-    match /telephony_whiteboard/{docId} {
-      allow read: if true;
-      allow create, update: if request.resource.data.isDeleted == false;
-      allow delete: if willNotBeHardDeleted();
-    }
-
-    // 4. Call Notes & Contact Dispositions
     match /call_notes/{noteId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false && request.resource.data.notes is string;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidCallNote(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       (canAdminMutableUpdate() && isValidCallNote(request.resource.data)) ||
+                       (((isOfficeDispatcher() && isExistingNotDeleted() && isNotDeletedCreate() && isCreatedAtUnchanged()) ||
+                         canRepAssignedUpdate()) &&
+                        areImmutableFieldsUnchanged(['authorUid']) &&
+                        isValidCallNote(request.resource.data));
+      allow delete: if false;
     }
 
     match /contact_dispositions/{phoneClean} {
-      allow read: if true;
-      allow create, update: if request.resource.data.isDeleted == false;
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidContactDisposition(request.resource.data);
+      allow update: if isValidSoftDelete() || (canOpsMutableUpdate() && isValidContactDisposition(request.resource.data));
+      allow delete: if false;
     }
 
-    // 5. Call Verifications & Project Intake
     match /call_verifications/{verificationKey} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidCallVerification(request.resource.data);
+      allow update: if isValidSoftDelete() || (canOpsMutableUpdate() && isValidCallVerification(request.resource.data));
+      allow delete: if false;
     }
 
     match /verification_requests/{verificationKey} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidCallVerification(request.resource.data);
+      allow update: if isValidSoftDelete() || (canOpsMutableUpdate() && isValidCallVerification(request.resource.data));
+      allow delete: if false;
     }
 
-    // 6. CRM Contacts & SMS Logs
     match /contacts/{contactId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if request.resource.data.isDeleted == false || validSoftDelete();
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidContact(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       ((canOpsMutableUpdate() || canRepAssignedUpdate()) && isValidContact(request.resource.data));
+      allow delete: if false;
     }
 
+    // =========================================================================
+    // 9. SMS THREADS, APPEND-ONLY SMS LOGS/MESSAGES & AI APPROVAL QUEUE
+    // =========================================================================
+
+    match /sms_threads/{threadId} {
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidSmsThread(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       ((canOpsMutableUpdate() || canRepAssignedUpdate()) && isValidSmsThread(request.resource.data));
+      allow delete: if false;
+    }
+
+    // APPEND-ONLY IMMUTABLE
+    match /sms_messages/{messageId} {
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOpsStaff() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                       isNotDeletedCreate() && isValidSmsMessage(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // APPEND-ONLY IMMUTABLE
     match /sms_logs/{smsId} {
-      allow read: if true;
-      allow create: if request.resource.data.isDeleted == false;
-      allow update: if false; // SMS logs are immutable append-only
-      allow delete: if willNotBeHardDeleted();
+      allow read: if isOpsStaff();
+      allow create: if isOpsStaff() && isNotDeletedCreate() && isValidSmsLog(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /ai_approval_queue/{itemId} {
+      allow read: if isOpsStaff() || (isFieldRep() && resource.data.assignedUid == request.auth.uid);
+      allow create: if (isOwnerAdmin() ||
+                        ((isOfficeDispatcher() || (isFieldRep() && request.resource.data.assignedUid == request.auth.uid)) &&
+                         request.resource.data.status == 'pending')) &&
+                       isNotDeletedCreate() && isValidAiApprovalItem(request.resource.data);
+      allow update: if isValidSoftDelete() ||
+                       ((canOpsMutableUpdate() || canRepAssignedUpdate()) &&
+                        isValidAiApprovalTransition() && isValidAiApprovalItem(request.resource.data));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 10. AI RULES, CONFIGURATION, TUNING PROPOSALS, FLOWS & WHITEBOARD
+    // =========================================================================
+
+    match /telephony_rules/{ruleId} {
+      allow read: if isOpsStaff();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTelephonyRule(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTelephonyRule(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /telephony_config/{configDoc} {
+      allow read: if isOpsStaff();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTelephonyConfig(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTelephonyConfig(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /telephony_tuning_proposals/{proposalId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTuningProposal(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTuningProposal(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /telephony_flows/{flowId} {
+      allow read: if isOpsStaff();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTelephonyFlow(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTelephonyFlow(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /telephony_whiteboard/{docId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTelephonyWhiteboard(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTelephonyWhiteboard(request.resource.data));
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 11. SWARM ORCHESTRATION, TECH RADAR, AUDIT EVENTS & RUNTIME STATE
+    // =========================================================================
+
+    match /swarm_jobs/{jobId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidSwarmJob(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidSwarmJob(request.resource.data));
+      allow delete: if false;
+    }
+
+    // APPEND-ONLY IMMUTABLE
+    match /swarm_events/{eventId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidSwarmEvent(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /swarm_policies/{policyId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidSwarmPolicy(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidSwarmPolicy(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /swarm_proposals/{proposalId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidSwarmProposal(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidSwarmProposal(request.resource.data));
+      allow delete: if false;
+    }
+
+    match /tech_radar_seen/{itemId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidTechRadarItem(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidTechRadarItem(request.resource.data));
+      allow delete: if false;
+    }
+
+    // APPEND-ONLY IMMUTABLE
+    match /audit_events/{eventId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidAuditEvent(request.resource.data);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /telephony_runtime_state/{docId} {
+      allow read: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isNotDeletedCreate() && isValidRuntimeState(request.resource.data);
+      allow update: if isValidSoftDelete() || (canAdminMutableUpdate() && isValidRuntimeState(request.resource.data));
+      allow delete: if false;
     }
   }
 }

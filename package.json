@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "test": "node tests/verify_local.js",
+    "test:v2": "node tests/verify_v2_auth_rbac.test.js && node tests/verify_carrier_router.test.js && node tests/verify_cloud_swarm.test.js && node tests/verify_copilot_bridge.test.js && node apps/android/scripts/verify_android_project.mjs",
+    "purge:recordings:dry-run": "node scripts/purge_twilio_recordings.js --dry-run",
     "canary:status": "node scripts/canary_port_tracker.js status"
   },
   "dependencies": {
