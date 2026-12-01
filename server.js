@@ -1563,7 +1563,8 @@ function pcm24kToMuLaw8kWithAmbient(pcm24kBuf, ambientMode = 'composite', sessio
     const s0 = pcm24kBuf.readInt16LE((i * 3) * 2);
     const s1 = pcm24kBuf.readInt16LE((i * 3 + 1) * 2);
     const s2 = pcm24kBuf.readInt16LE((i * 3 + 2) * 2);
-    let voiceSample = Math.round((s0 + s1 + s2) / 3);
+    // Boxcar average + gentle upper-vocal presence lift (+0.14 * slope) preserves light feminine sparkle across 8kHz PSTN
+    let voiceSample = Math.round(((s0 + s1 + s2) / 3) + 0.14 * (s2 - s0));
 
     // Blend subtle ambient background soundscape into voice
     if (ambGain > 0 && ambBuf && session) {
@@ -1572,9 +1573,9 @@ function pcm24kToMuLaw8kWithAmbient(pcm24kBuf, ambientMode = 'composite', sessio
       session.ambientSampleIndex = (session.ambientSampleIndex + 1) % ambBuf.length;
 
       voiceSample = Math.round(voiceSample + ambSample * ambGain);
-      if (voiceSample > 32767) voiceSample = 32767;
-      if (voiceSample < -32768) voiceSample = -32768;
     }
+    if (voiceSample > 32767) voiceSample = 32767;
+    if (voiceSample < -32768) voiceSample = -32768;
 
     muLawBuf[i] = pcmToMuLawSample(voiceSample);
   }
@@ -1722,6 +1723,34 @@ async function sendMultiChannelSms({ to, body, preferredSender = 'kara' }) {
   }).catch(e => console.warn('[Firestore SMS Log Warning]', e.message));
 
   return jcRes;
+}
+
+const POST_CALL_SMS_DELAY_MS = Math.max(0, Number(process.env.POST_CALL_SMS_DELAY_MS || 45000));
+
+/**
+ * Schedules a customer follow-up SMS to dispatch after the call finishes (30-60s default, 45000ms),
+ * avoiding mid-call phone buzzing unless the caller explicitly asked for an immediate text thread.
+ */
+function schedulePostCallCustomerSms({ to, body, preferredSender = 'kara', delayMs = POST_CALL_SMS_DELAY_MS }) {
+  if (!to || String(to).startsWith('SIM_') || to === 'Unknown' || isSimulationOrTest(to)) {
+    return null;
+  }
+  const timer = setTimeout(() => {
+    sendMultiChannelSms({ to, body, preferredSender })
+      .then(() => console.log(`[Post-Call SMS] Dispatched delayed (${delayMs}ms) customer follow-up SMS to ${to}`))
+      .catch(e => console.warn('[Post-Call SMS Warning]', e.message));
+  }, Math.max(0, delayMs));
+  if (typeof timer.unref === 'function') timer.unref();
+  return timer;
+}
+
+function flushDeferredCustomerSms(sessionData) {
+  if (!sessionData || !sessionData.pendingPostCallCustomerSms || sessionData.isTextRequested) return false;
+  const queued = sessionData.pendingPostCallCustomerSms;
+  sessionData.pendingPostCallCustomerSms = null;
+  sessionData.postCallCustomerSmsDispatchedDelayMs = queued.delayMs ?? POST_CALL_SMS_DELAY_MS;
+  schedulePostCallCustomerSms(queued);
+  return true;
 }
 
 /**
@@ -5175,6 +5204,7 @@ class CallSession {
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
+          temperature: 0.9,
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -5242,70 +5272,64 @@ class CallSession {
           `- Speak in a brisk, clean, continuous conversational flow.`;
       } else if (this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael') {
         const isKara = this.selection === 'transfer_fallback_kara';
+        const isAfterHoursCall = !isWithinBusinessHours();
         const knownName = this.sessionData.callerName || this.sessionData.customerName || '';
         const hasKnownName = knownName && knownName !== 'Customer' && knownName !== 'Caller' && knownName !== 'Unknown' && knownName !== 'Direct Caller';
 
         // Resolve targetEntity: NEVER say Kara or Michael unless caller explicitly requested them by name!
-        const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie)\b/i.test(this.sessionData.transferReason || '');
+        const explicitKara = this.sessionData.askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(this.sessionData.transferReason || '');
         const explicitMichael = this.sessionData.askedForPerson === 'michael' || /(^|\b)michael\b/i.test(this.sessionData.transferReason || '');
 
-        let targetEntity = this.sessionData.targetEntity || this.sessionData.departmentLabel || '';
+        const deptLabel = this.sessionData.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
+        let targetEntity = this.sessionData.targetEntity || deptLabel;
         if (!targetEntity) {
-          if (explicitKara) targetEntity = 'Kara';
-          else if (explicitMichael) targetEntity = 'Michael';
-          else targetEntity = isKara ? 'our operations team' : 'our project design team';
+          targetEntity = explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : deptLabel);
         } else if (!explicitKara && !explicitMichael && (targetEntity === 'Kara' || targetEntity === 'Kara Robinson')) {
-          targetEntity = this.sessionData.departmentLabel || 'our operations team';
+          targetEntity = deptLabel;
         }
 
+        const availabilityIntro = isAfterHoursCall
+          ? `We're currently after hours, and ${targetEntity} isn't able to get to their phone right now.`
+          : `It looks like ${targetEntity} is assisting another customer right now.`;
         const greetingLine = hasKnownName
-          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! It looks like ${targetEntity} is tied up right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`
-          : `Hey there, it's Honey back with you—thanks for holding! It looks like ${targetEntity} is tied up right now. Would you like me to schedule a 15-minute call, leave a message for ${targetEntity}, or have ${targetEntity} reach out to you by text?`;
+          ? `Hey ${knownName}, it's Honey back with you—thanks for holding! ${availabilityIntro} I'm sending them a message so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I message you as soon as they're available or have them text you right now?`
+          : `Hey there, it's Honey back with you—thanks for holding! ${availabilityIntro} I'm sending them a message so ${deptLabel} can reach right back out—is there a specific file or detail you'd like them to look into first, or would you prefer I message you as soon as they're available or have them text you right now?`;
 
-        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
-          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Present the 3 options cleanly FIRST, listen to the caller's choice, and execute ONLY the option they choose (only call "request_kara_text" if they choose text).\n` +
+        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, genuinely bubbly Utah warmth and natural contractions (~1.05x subtle pace). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
+          `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver the availability notice and ask proactively if there's a specific file or detail to look into before reaching back out:\n` +
           (hasKnownName ? `CALLER IDENTITY PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${knownName}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ASK FOR THEIR NAME, PHONE NUMBER, INVOICE NUMBER, OR COMPANY AGAIN! Address them warmly by their first name.\n` : '') +
           'Deliver your exact return line warmly, naturally, and smoothly as the same agent picking right back up:\n' +
           '"' + greetingLine + '"\n' +
-          'Then listen naturally to the caller. They have 3 distinct options:\n' +
+          'Then listen naturally to the caller and execute cleanly:\n' +
           '1. OPTION 1 - SCHEDULE A 15-MINUTE CALL:\n' +
           '   - Execute "check_specialist_availability" with targetSpecialist="' + (isKara ? 'kara' : 'michael') + '" to inspect real-time Google Calendar availability.\n' +
-          '   - Present open 15-minute openings (e.g. "' + targetEntity + ' is open tomorrow at 9:30 AM, 10:30 AM, or 1:30 PM. Which of those works best for you?").\n' +
-          '   - If the caller wants a different time, validate against schedule.\n' +
-          '   - Ask: "And what is the best email address to send your calendar invitation?"\n' +
+          '   - Present open 15-minute openings and ask: "And what is the best email address to send your calendar invitation?"\n' +
           '   - Execute "schedule_callback" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", customerEmail, preferredTimeSlot, targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '".\n' +
-          '   - Confirm to the caller that the 15-minute call is locked in and an invitation has been sent to their email.\n' +
-          '2. OPTION 2 - LEAVE A MESSAGE FOR ' + targetEntity.toUpperCase() + ':\n' +
-          '   - Say: "Of course! Go ahead and let me know what you\'d like me to tell ' + targetEntity + ', and I\'ll send it right over to them."\n' +
-          '   - Listen to their note and execute "take_message" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", messageText, targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", targetEntity="' + targetEntity + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '".\n' +
-          '   - Confirm: "Thanks, ' + (knownName || 'Customer') + '! I\'ve sent that message directly to ' + targetEntity + ', and they\'ll review it shortly."\n' +
-          '3. OPTION 3 - HAVE ' + targetEntity.toUpperCase() + ' MESSAGE THEM NOW THROUGH TEXT (GET BACK ASAP):\n' +
-          '   - If caller says "have them text me", "text me", "message me now", "text", "option 3", etc.\n' +
-          '   - Execute "request_kara_text" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", targetEntity="' + targetEntity + '".\n' +
+          '2. OPTION 2 - PROACTIVE FILE / MESSAGE OR "MESSAGE ME AS SOON AS AVAILABLE" (POST-CALL DELAYED SMS):\n' +
+          '   - If they give a specific file/property/question to check into OR say yes to "message you as soon as they\'re available": call "take_message" immediately with those details (follow-up text from ' + deptLabel + ' sends ~45 seconds AFTER this call ends so it won\'t buzz while we\'re talking).\n' +
+          '   - Confirm warmly: "Got it, ' + (knownName || 'thanks') + '! I\'ve sent that to ' + deptLabel + ' so they can review it right away, and they\'ll message you right after we wrap up!"\n' +
+          '3. OPTION 3 - IMMEDIATE TEXT FROM ' + deptLabel.toUpperCase() + ' RIGHT NOW (0s DELAY):\n' +
+          '   - ONLY if caller asks for an IMMEDIATE text right now so they can continue over text immediately (e.g. "text me right now", "send an immediate text"): call "request_kara_text" with callerName="' + (knownName || 'Customer') + '", customerPhone="' + this.callerPhone + '", companyName="' + (this.sessionData.companyName || '') + '", invoiceNumber="' + (this.sessionData.invoiceNumber || '') + '", reason="' + sanitizeCustomerFacingTopic(this.sessionData.transferReason || 'your call') + '", targetSpecialist="' + (isKara ? 'kara' : 'michael') + '", targetEntity="' + targetEntity + '".\n' +
           '   - Confirm warmly: "I\'ve alerted ' + targetEntity + ' and started a direct text thread to your cell phone right now so you can reply anytime. Thank you for calling R-hive Construction, have a wonderful day!"\n' +
           '   - Call "hangup_call".\n' +
           'STRICT RULES:\n' +
-          '- DYNAMIC ENTITY RULE: Never say "Kara" or "Michael" unless the caller explicitly requested that specific person by name! Otherwise refer strictly to the department ("' + targetEntity + '").\n' +
+          '- DYNAMIC ENTITY RULE: Never say "Kara" or "Michael" unless the caller explicitly requested that specific person by name! Otherwise refer strictly to "' + deptLabel + '".\n' +
           '- NEVER re-ask for the caller\'s name, phone number, company, or invoice number if already known.\n' +
-          '- NO robotic phrases or canned speech. Speak with high warmth, empathetic tone, and a vocal smile.\n' +
-          '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n' +
-          '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Let your smiling vocal tone do the work.\n' +
-          '- Speak in a brisk, clean, continuous conversational flow.';
+          '- Always sound light, feminine, warm, and genuinely bubbly; zero laughter/chuckles; zero banned words ("help", "happy to", "VIP").';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
-          'Deliver your opening greeting immediately with high energy, bubbly warmth, fast conversational tempo (~115%), and an unmistakable vocal smile:\n' +
+          'Deliver your opening greeting immediately with a light, feminine, genuinely bubbly smiling voice, natural contractions, and a subtly quicker conversational pace (~1.05x, effortless and warm):\n' +
           '"' + chosenGreeting + '"\n' +
           'ACOUSTIC & PROSODY RULES:\n' +
           '- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and possessive "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s. Your official concise title is strictly "AI Roof Specialist".\n' +
-          '- High energy, upbeat, happy, and genuinely enthusiastic hospitality.\n' +
+          '- Light, feminine, bubbly warmth—smiling naturally through the phone (never stiff, flat, or robotic).\n' +
           '- ZERO NAME-DROPPING: Never say "Michael" or "Kara" in your opening greeting.\n' +
-          '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally with high energy and an uplifting, cheerful vocal smile.\n' +
-          '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n' +
-          '- Speak in a brisk, clean, continuous conversational flow.';
+          '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally.\n' +
+          '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.';
       }
 
-      // 60ms RTP frame settle after immediate <Connect><Stream> open so the carrier media path is live (cuts ~90ms extra latency)
-      await new Promise(resolve => setTimeout(resolve, 60));
+      // 100ms RTP frame settle after immediate <Connect><Stream> open so the carrier media path is crisp and unclipped
+      await new Promise(resolve => setTimeout(resolve, 100));
 
       await this.geminiSession.sendClientContent({
         turns: [
@@ -5518,14 +5542,17 @@ class CallSession {
       // 2. Real-Time Concurrent Tool Calling (Promise.all cuts multi-tool latency)
       if (msg.toolCall) {
         console.log('[CallSession ' + this.callSid + '] 🔧 Tool Call requested:', msg.toolCall.functionCalls.map(f => f.name));
+        const toolCalls = msg.toolCall.functionCalls;
         const responses = await Promise.all(
-          msg.toolCall.functionCalls.map(async (fc) => {
+          toolCalls.map(async (fc) => {
             const result = await this.executeTool(fc.name, fc.args);
+            const isSoloProfileUpdate = toolCalls.length === 1 && fc.name === 'update_caller_profile';
+            const scheduling = isSoloProfileUpdate ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
             return {
               id: fc.id,
               name: fc.name,
               response: { output: result },
-              ...(NON_BLOCKING_TOOL_SCHEDULING[fc.name] ? { scheduling: NON_BLOCKING_TOOL_SCHEDULING[fc.name] } : {})
+              ...(scheduling ? { scheduling } : {})
             };
           })
         );
@@ -6177,12 +6204,20 @@ class CallSession {
           };
         }
 
+        const callerSpokenHistory = (this.conversationTurns || [])
+          .filter(t => t.role === 'user' || t.role === 'caller')
+          .map(t => t.text || '')
+          .join(' ');
+        const wantsTransferNow = !this.isTransferred && /\b(michael|mike|kara|carrie|cara|transfer|speak to|talk to|connect|put me through)\b/i.test(`${reason} ${callerSpokenHistory}`);
+
         return {
           profileUpdated: true,
           callerName: callerName,
           companyName: companyName || null,
           invoiceNumber: invoiceNumber || null,
-          instruction: `Caller identity registered as ${callerName}${invoiceNumber ? ' regarding invoice #' + invoiceNumber : ''}. NEVER ask for their name, company, or invoice number again!`
+          instruction: wantsTransferNow
+            ? `Identity saved for ${callerName}. The caller asked to be connected—IMMEDIATELY call "transfer_to_specialist" right now with these details without pausing or asking anything else!`
+            : `Caller identity registered as ${callerName}${invoiceNumber ? ' regarding invoice #' + invoiceNumber : ''}. NEVER ask for their name, company, or invoice number again!`
         };
       }
 
@@ -6228,7 +6263,8 @@ class CallSession {
           args: { ...args, companyName, reason: rawReason },
           callerSpokenText,
           sessionData: this.sessionData,
-          existingVipMatch: this.sessionData.vipMatch
+          existingVipMatch: this.sessionData.vipMatch,
+          selection: this.selection
         });
         const {
           vipMatch,
@@ -6236,7 +6272,11 @@ class CallSession {
           isVerifiedVip,
           isGenericName,
           isGenericReason,
-          shouldEnforceAttempt1Screening
+          shouldEnforceAttempt1Screening,
+          explicitKara,
+          explicitMichael,
+          isEmergency,
+          shouldRouteToQuoteFallback
         } = gateEval;
         this.screeningAttempts = gateEval.screeningAttempts;
         if (isVerifiedVip) {
@@ -6278,10 +6318,6 @@ class CallSession {
           callSid: this.callSid
         }).catch(e => console.warn('[Firestore Profile Save Warning]', e.message));
 
-        // Check if caller explicitly asked for a specific person by name (in tool args, reason, or spoken transcript)
-        const explicitKara = args?.askedForPerson === 'kara' || /(^|\b)(kara|carrie|cara)\b/i.test(reason) || /(^|\b)(kara|carrie|cara)\b/i.test(callerSpokenText);
-
-        const explicitMichael = args?.askedForPerson === 'michael' || /(^|\b)(michael|mike)\b/i.test(reason) || /(^|\b)(michael|mike)\b/i.test(callerSpokenText);
         const askedForPerson = explicitKara ? 'kara' : (explicitMichael ? 'michael' : 'none');
 
         const isKara = explicitKara ||
@@ -6310,8 +6346,6 @@ class CallSession {
         // targetEntity: Only say "Kara" or "Michael" if caller explicitly asked for them by name!
         const targetEntity = explicitKara ? 'Kara' : (explicitMichael ? 'Michael' : departmentLabel);
 
-        this.isTransferred = true;
-        this.sessionData.isTransfer = true;
         this.sessionData.targetSpecialist = targetSpecialist;
         this.sessionData.targetEntity = targetEntity;
         this.sessionData.departmentLabel = departmentLabel;
@@ -6322,13 +6356,11 @@ class CallSession {
         this.sessionData.transferReason = sanitizeCustomerFacingTopic(reason);
         this.sessionData.leadType = vipMatch.matched ? `VIP Fast-Pass (${vipMatch.tier})` : 'Trade Partner / Administrative Transfer';
 
-        const wantsHumanBypass = isVerifiedVip || this.screeningAttempts >= 2;
-        // AFTER-HOURS & QUOTE TRIAGE FLOW (NEVER block VIP Commercial Accounts or explicit human pass-through!)
+        // AFTER-HOURS & QUOTE TRIAGE FLOW (NEVER block VIP Commercial Accounts or screened direct person requests!)
         const isAfterHoursCall = !isWithinBusinessHours();
-        const isEmergency = this.selection === '2' || /leak|water|drip|tarp|emergency|flood/i.test(`${reason} ${callerSpokenText}`);
-        const isQuoteInquiry = !isVerifiedVip && !wantsHumanBypass && !isEmergency && (this.selection === '1' || /quote|estimate|design|bid|new roof|replace/i.test(reason) || departmentLabel.includes('design') || departmentLabel.includes('estimation'));
+        const isQuoteInquiry = shouldRouteToQuoteFallback;
 
-        // 1. QUOTE FLOW DIRECT TO FALLBACK (ONLY for non-VIP residential quote inquiries — NEVER sends premature SMS before caller chooses an option!)
+        // 1. QUOTE FLOW DIRECT TO FALLBACK (ONLY for non-VIP general residential quote inquiries without direct person request)
         if (isQuoteInquiry) {
           console.log(`[CallSession ${this.callSid}] 📐 Quote/Design inquiry requested for Michael (afterHours=${isAfterHoursCall}). Offering 3-way options FIRST (zero premature SMS).`);
 
@@ -6353,6 +6385,10 @@ class CallSession {
             instruction: `Offer the 3 options FIRST before sending any text. Tell the caller warmly: "${quoteLeadIn} Would you like me to schedule a 15-minute consultation on their calendar, leave them a quick message, or have them reach out to you by text?" Wait for their choice and execute ONLY the option they choose.`
           };
         }
+
+        // Only mark transferred once the call is actually entering screened PSTN transfer!
+        this.isTransferred = true;
+        this.sessionData.isTransfer = true;
 
         // 2. 24/7 SCREENED WHISPER TRANSFER (BUSINESS HOURS + GRACEFUL AFTER-HOURS SEQUENCE!)
         // Even after hours, Honey gracefully announces office closure while placing the caller on hold and ringing
@@ -6415,12 +6451,12 @@ class CallSession {
         let handoffPhrase = '';
         if (isAfterHoursCall) {
           if (explicitKara || explicitMichael) {
-            handoffPhrase = `OK${safeSpokenName}, our office is currently closed. However, let me see if I can get a hold of ${spokenTarget} for you. Please hold for just a moment...`;
+            handoffPhrase = `OK${safeSpokenName}, we're currently after hours—let me give ${spokenTarget} a quick ring and see if they're available. Please hold for just a moment...`;
           } else {
-            handoffPhrase = `OK${safeSpokenName}, our office is currently closed. However, let me see if I can get a hold of someone in ${spokenTarget} for you. Please hold for just a moment...`;
+            handoffPhrase = `OK${safeSpokenName}, we're currently after hours—let me give someone in ${spokenTarget} a quick ring and see if they're available. Please hold for just a moment...`;
           }
         } else {
-          handoffPhrase = `OK${safeSpokenName}. Thanks for letting me know! I'll now transfer you over to ${spokenTarget}. Please hold for just a moment...`;
+          handoffPhrase = `OK${safeSpokenName}, thanks for letting me know! Let me get you over to ${spokenTarget}—hold for just a moment...`;
         }
 
         // Event-driven carrier redirect: fires automatically 450ms after Gemini turnComplete finishes
@@ -6574,14 +6610,24 @@ class CallSession {
         const noteMsg = `${notePrefix} FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})\n📍 Project: ${project}\n💬 Note: "${messageText}"\n⏰ Time: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
         sendCarrierSms(specialistCell, noteMsg);
 
-        // 2. Instant interactive confirmation SMS to caller from specialist/department via JustCall (ONLY for standard inquiries, NEVER for complaints or municipal verification)
+        // 2. Defer follow-up confirmation SMS to caller until ~45s AFTER the call ends (unless they explicitly chose immediate Option 3 text)
         if (callerPhone && !callerPhone.startsWith('SIM_') && callerPhone !== 'Unknown' && !isComplaintOrMunicipal) {
           const directSms = `Hi ${callerName}, this is ${senderTitle}. Honey just forwarded me your message regarding: "${messageText}". You can either text me back right here to move forward, or let me know and I can give you a call back as soon as possible!`;
-          sendMultiChannelSms({
+          this.sessionData.pendingPostCallCustomerSms = {
             to: callerPhone,
             body: directSms,
-            preferredSender: isKara ? 'kara' : 'michael'
-          }).catch(e => console.warn('[Message Note Customer SMS Warning]', e.message));
+            preferredSender: isKara ? 'kara' : 'michael',
+            delayMs: POST_CALL_SMS_DELAY_MS
+          };
+          runtimeState.setSmsRouting(normalizePhoneDigits(callerPhone), {
+            targetSpecialist: specialistName,
+            specialistCell,
+            senderTitle,
+            departmentLabel,
+            callerName,
+            invoiceNumber: this.sessionData.invoiceNumber || ''
+          });
+          console.log(`[CallSession ${this.callSid}] ⏳ Queued proactive customer SMS for ${callerPhone} (${POST_CALL_SMS_DELAY_MS}ms post-call delay).`);
         }
 
         // 3. Register state in sessionData (single authoritative lead dossier dispatched upon call completion)
@@ -6992,6 +7038,7 @@ class CallSession {
     if (this.firstAudioNudgeTimer) { clearTimeout(this.firstAudioNudgeTimer); this.firstAudioNudgeTimer = null; }
     if (this.firstAudioRescueTimer) { clearTimeout(this.firstAudioRescueTimer); this.firstAudioRescueTimer = null; }
     console.log('[CallSession ' + this.callSid + '] Call ended. Closing Gemini stream and archiving to Google Drive...');
+    flushDeferredCustomerSms(this.sessionData);
     if (this.geminiSession) {
       try { this.geminiSession.close(); } catch(e) {}
       this.geminiSession = null;
@@ -7180,6 +7227,7 @@ class GeminiCallerSession {
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
+          temperature: 0.9,
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -7404,6 +7452,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
+          temperature: 0.9,
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -7525,7 +7574,8 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
         console.log(`[WebVoiceSession ${this.sessionId}] Tool Call requested:`, msg.toolCall.functionCalls.map(f => f.name));
         const responses = [];
 
-        for (const fc of msg.toolCall.functionCalls) {
+        const toolCalls = msg.toolCall.functionCalls;
+        for (const fc of toolCalls) {
           this.sendToClient({
             event: 'tool_call_start',
             name: fc.name,
@@ -7533,11 +7583,13 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
           });
 
           const result = await this.executeTool(fc.name, fc.args);
+          const isSoloProfileUpdate = toolCalls.length === 1 && fc.name === 'update_caller_profile';
+          const scheduling = isSoloProfileUpdate ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
           responses.push({
             id: fc.id,
             name: fc.name,
             response: { output: result },
-            ...(NON_BLOCKING_TOOL_SCHEDULING[fc.name] ? { scheduling: NON_BLOCKING_TOOL_SCHEDULING[fc.name] } : {})
+            ...(scheduling ? { scheduling } : {})
           });
 
           this.sendToClient({
@@ -12929,14 +12981,14 @@ app.all('/message-recorded', async (req, res) => {
       preferredSender: isKara ? 'kara' : 'michael'
     }).catch(e => console.warn('[Specialist Note SMS Warning]', e.message));
 
-    // 2. Instant interactive confirmation SMS to caller from specialist/department via JustCall 10DLC
+    // 2. Defer interactive confirmation SMS to caller ~45s after the call completes
     if (callerPhone && !callerPhone.startsWith('SIM_') && callerPhone !== 'Unknown') {
       const directSms = `Hi ${callerName}, this is ${senderTitle}. Honey just forwarded me your message regarding: "${messageText}". You can either text me back right here to move forward, or let me know and I can give you a call back as soon as possible!`;
-      sendMultiChannelSms({
+      schedulePostCallCustomerSms({
         to: callerPhone,
         body: directSms,
         preferredSender: isKara ? 'kara' : 'michael'
-      }).catch(e => console.warn('[Caller Note SMS Warning]', e.message));
+      });
 
       runtimeState.setSmsRouting(normalizePhoneDigits(callerPhone), {
         targetSpecialist,

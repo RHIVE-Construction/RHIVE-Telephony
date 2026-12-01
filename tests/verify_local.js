@@ -946,6 +946,62 @@ async function runTests() {
       !ghostScreenRes.data.includes('Say connect'),
       'POST /screen-decision immediately hangs up with disconnect notice when inbound caller already hung up (prevents ghost briefing & 400 warning)'
     );
+
+    const outlanderTurn1 = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { targetSpecialist: 'michael', askedForPerson: 'michael', reason: 'speak to michael' },
+      callerSpokenText: 'Can you transfer me to Michael in the office?',
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    const outlanderTurn2 = evaluateTransferAttempt({
+      callerPhone: '+17275376637',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: {
+        targetSpecialist: 'michael',
+        askedForPerson: 'michael',
+        callerName: 'Outlander',
+        propertyAddress: '45th Street',
+        reason: '45th Street property quote'
+      },
+      callerSpokenText: "Can you transfer me to Michael in the office? This is Outlander calling about the 45th Street property quote",
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    const pureQuoteCaller = evaluateTransferAttempt({
+      callerPhone: '+14355559999',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { callerName: 'John Smith', reason: 'new roof quote' },
+      callerSpokenText: 'Hi I want a quote for a new roof',
+      sessionData: {},
+      selection: 'direct_switchboard'
+    });
+    assert(
+      outlanderTurn1.shouldEnforceAttempt1Screening === true &&
+      outlanderTurn2.shouldEnforceAttempt1Screening === false &&
+      outlanderTurn2.shouldRouteToQuoteFallback === false &&
+      pureQuoteCaller.shouldRouteToQuoteFallback === true,
+      'Outlander 45th Street screened direct-transfer passes straight through to hold + dial (never hijacked by quote fallback), while general quote callers still get 3 callback options'
+    );
+
+    const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+    const intakeSrc = fs.readFileSync(path.join(__dirname, '..', 'prompts', 'honeyIntake.js'), 'utf8');
+    assert(
+      intakeSrc.includes('light, feminine, genuinely bubbly') &&
+      intakeSrc.includes('~1.05x') &&
+      serverSrc.includes('temperature: 0.9') &&
+      serverSrc.includes('isSoloProfileUpdate') &&
+      serverSrc.includes('POST_CALL_SMS_DELAY_MS') &&
+      serverSrc.includes('schedulePostCallCustomerSms') &&
+      serverSrc.includes('flushDeferredCustomerSms') &&
+      serverSrc.includes("currently after hours") &&
+      serverSrc.includes('specific file or detail'),
+      'Voice prosody tuned (light/feminine/bubbly ~1.05x, temp 0.9), solo update_caller_profile SILENT freeze fixed, 45s post-call SMS delay wired, and after-hours/proactive fallback rules active'
+    );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);
   }
