@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Android 14 / 15 / 16 Carrier-Grade VoIP, Telecom & Pixel Audio Permissions -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="true" />
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
+
+    <application
+        android:name=".RhiveTelephonyApp"
+        android:allowBackup="false"
+        android:icon="@drawable/ic_rhive_shield"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@drawable/ic_rhive_shield"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.RhiveTelephony"
+        tools:targetApi="35">
+
+        <!-- Main 3-Tab Elon-Minimalist Pixel Cockpit -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Deep links from Pixel Glance Widgets (Call, Dispatch Honey, Approvals, Active Call) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="rhive" />
+            </intent-filter>
+        </activity>
+
+        <!-- Full-Screen Lock-Screen Incoming VoIP Ringing UI (Pixel 8 Pro / Pixel 11 Pro) -->
+        <activity
+            android:name=".ui.IncomingCallActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:showForAllUsers="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
+        <!-- High-Priority Data-Only FCM Receiver (Twilio CallInvite + WIDGET_SYNC) -->
+        <service
+            android:name=".fcm.RhiveFirebaseMessagingService"
+            android:directBootAware="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Self-Managed Android Telecom ConnectionService (Truck Bluetooth / Android Auto / Lock-Screen VoIP) -->
+        <service
+            android:name=".telecom.RhiveVoiceConnectionService"
+            android:exported="true"
+            android:foregroundServiceType="phoneCall"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Pixel Glance Widget #1: Honey Shield 1-Tap Presence Toggle (2x1 / 4x1) -->
+        <receiver
+            android:name=".widgets.HoneyShieldWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_honey_shield_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/honey_shield_widget_info" />
+        </receiver>
+
+        <!-- Pixel Glance Widget #2: Hot Leads & Guarded Autopilot Approvals (4x2) -->
+        <receiver
+            android:name=".widgets.HotLeadsApprovalsWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_hot_leads_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/hot_leads_approvals_widget_info" />
+        </receiver>
+
+        <!-- Pixel Glance Widget #3: Quick Call Speed Dials + Dispatch Honey (4x1) -->
+        <receiver
+            android:name=".widgets.QuickCallDispatchWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_quick_dispatch_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/quick_call_dispatch_widget_info" />
+        </receiver>
+    </application>
+</manifest>
