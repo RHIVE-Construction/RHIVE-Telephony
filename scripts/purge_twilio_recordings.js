@@ -169,11 +169,33 @@ async function paginateTwilioRecordings({
 }
 
 /**
- * Verify whether a Twilio recording is already backed up in Google Drive.
- * Checks by `appProperties.recordingSid`, filename containing `recordingSid`, or
- * filename containing `callSid` (audio file).
+ * Extract any recording SID marker embedded in a Drive filename (supports both
+ * Twilio 34-char `RE<32hex>` SIDs and synthetic `RE_<id>` test SIDs).
  */
-async function findExistingDriveRecording({ driveClient, recordingSid, callSid }) {
+function extractRecordingSidFromFileName(fileName = '') {
+  const name = String(fileName || '');
+  const twilioSidMatch = name.match(/\b(RE[0-9a-f]{32})\b/i);
+  if (twilioSidMatch) return twilioSidMatch[1];
+  const syntheticMatch = name.match(/(?:^|[^A-Za-z0-9])(RE_[A-Za-z0-9]+)/);
+  if (syntheticMatch) return syntheticMatch[1];
+  return null;
+}
+
+/**
+ * Verify whether a specific Twilio `recordingSid` is already backed up in Google Drive.
+ *
+ * SAFETY INVARIANT (Zero Multi-Recording Data Loss):
+ * - Always prefers strict `recordingSid` match (`appProperties.recordingSid` or filename).
+ * - Legacy `callSid`-only matching is ONLY permitted when `allowLegacyCallSidMatch === true`
+ *   (strictly for `callSid`s with exactly 1 Twilio recording) AND strictly rejects any
+ *   Drive file tagged with a different `recordingSid` in `appProperties` or filename.
+ */
+async function findExistingDriveRecording({
+  driveClient,
+  recordingSid,
+  callSid,
+  allowLegacyCallSidMatch = false
+}) {
   if (!driveClient || !recordingSid) {
     return { found: false, file: null };
   }
@@ -183,7 +205,7 @@ async function findExistingDriveRecording({ driveClient, recordingSid, callSid }
     `appProperties has { key='recordingSid' and value='${safeRecSid}' }`,
     `name contains '${safeRecSid}'`
   ];
-  if (callSid) {
+  if (allowLegacyCallSidMatch && callSid) {
     const safeCallSid = escapeDriveQuery(callSid);
     clauses.push(`(name contains '${safeCallSid}' and (mimeType = 'audio/mpeg' or mimeType = 'audio/wav'))`);
   }
@@ -191,16 +213,40 @@ async function findExistingDriveRecording({ driveClient, recordingSid, callSid }
   const q = `(${clauses.join(' or ')}) and trashed = false`;
   const listRes = await driveClient.files.list({
     q,
-    fields: 'files(id, name, webViewLink, size, appProperties)',
-    pageSize: 5,
+    fields: 'files(id, name, webViewLink, size, mimeType, appProperties)',
+    pageSize: 10,
     supportsAllDrives: true,
     includeItemsFromAllDrives: true
   });
 
   const files = listRes?.data?.files || [];
-  if (files.length > 0) {
-    return { found: true, file: files[0] };
+  // Pass 1: Strict recordingSid match
+  for (const file of files) {
+    if (!file || !file.id) continue;
+    const propRecSid = file.appProperties?.recordingSid ? String(file.appProperties.recordingSid) : '';
+    if (propRecSid === recordingSid) {
+      return { found: true, file };
+    }
+    if (!propRecSid && file.name && String(file.name).includes(recordingSid)) {
+      return { found: true, file };
+    }
   }
+
+  // Pass 2: Legacy callSid-only fallback (ONLY when callSid has 1 recording AND file has NO conflicting recordingSid)
+  if (allowLegacyCallSidMatch && callSid) {
+    for (const file of files) {
+      if (!file || !file.id) continue;
+      const propRecSid = file.appProperties?.recordingSid ? String(file.appProperties.recordingSid) : '';
+      if (propRecSid && propRecSid !== recordingSid) continue;
+      const fileNameRecSid = extractRecordingSidFromFileName(file.name);
+      if (fileNameRecSid && fileNameRecSid !== recordingSid) continue;
+      const isAudio = file.mimeType === 'audio/mpeg' || file.mimeType === 'audio/wav';
+      if (isAudio && file.name && String(file.name).includes(callSid)) {
+        return { found: true, file };
+      }
+    }
+  }
+
   return { found: false, file: null };
 }
 
@@ -344,6 +390,15 @@ async function purgeTwilioRecordings({
       })
     : allRecordings;
 
+  // Count recordings per callSid across ALL fetched recordings so multi-recording
+  // calls NEVER use legacy callSid-only matching (prevents 2nd leg matching 1st leg).
+  const callSidRecordingCounts = new Map();
+  for (const r of allRecordings) {
+    if (r && r.call_sid) {
+      callSidRecordingCounts.set(r.call_sid, (callSidRecordingCounts.get(r.call_sid) || 0) + 1);
+    }
+  }
+
   let totalStoredSeconds = 0;
   let reclaimedSeconds = 0;
   let alreadyArchivedCount = 0;
@@ -359,6 +414,7 @@ async function purgeTwilioRecordings({
     const recSid = rec.sid;
     const callSid = rec.call_sid || '';
     const durationSec = Math.max(0, Number(rec.duration || 0));
+    const allowLegacyCallSidMatch = Boolean(callSid && callSidRecordingCounts.get(callSid) === 1);
     totalStoredSeconds += durationSec;
 
     // Step 1: Verify whether already backed up in Google Drive
@@ -368,7 +424,8 @@ async function purgeTwilioRecordings({
         existingCheck = await findExistingDriveRecording({
           driveClient: activeDrive,
           recordingSid: recSid,
-          callSid
+          callSid,
+          allowLegacyCallSidMatch
         });
       } catch (driveCheckErr) {
         logger.warn(`[Purge] Drive check failed for ${recSid}: ${driveCheckErr.message}`);

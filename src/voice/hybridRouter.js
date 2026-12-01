@@ -548,10 +548,21 @@ async function resolveInboundRoute({
     `${httpProto}://${host}/api/v2/voice/cell-failover-screen` +
     `?callSid=${encodeURIComponent(callSid)}&caller=${encodeURIComponent(callerE164)}`;
 
+  // DND INVARIANT: Cellular SIM failover NEVER bypasses users on presenceMode='dnd'
+  // (or non-VIP users shielded by honey_shield). When assigned users exist, at least
+  // one eligible non-DND user must pass policy/presence checks before failover rings.
+  const normTopPresence = String(presenceMode || '').toLowerCase();
+  const failoverPermittedByPresence =
+    resolvedUsers.length > 0
+      ? eligibleUsers.length > 0
+      : normTopPresence !== PRESENCE_MODES.DND &&
+        ((routingPolicy === ROUTING_POLICIES.HYBRID_SIM_RING && normTopPresence === PRESENCE_MODES.RING_ME) ||
+          (resolvedVip && vipBypassEnabled));
+
   const allowFailoverLeg = Boolean(
     enableCellFailover &&
       resolvedDid.failoverCellE164 &&
-      (eligibleUsers.length > 0 || (resolvedVip && vipBypassEnabled))
+      failoverPermittedByPresence
   );
 
   // Route 1: Direct Zero-Tax Plain <Dial> (Hybrid Sim-Ring OR VIP Bypass)

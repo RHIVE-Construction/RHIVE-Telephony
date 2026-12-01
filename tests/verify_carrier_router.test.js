@@ -181,14 +181,12 @@ function createMockDrive({ existingFiles = [], failUploads = false } = {}) {
           const hit = createdFolders.find(f => f.name === targetName);
           return { data: { files: hit ? [hit] : [] } };
         }
-        // Recording existence check
+        // Recording existence check (faithfully mirrors Drive OR-clause matching)
         const matched = files.filter(f => {
-          if (f.appProperties?.recordingSid && q.includes(f.appProperties.recordingSid)) return true;
-          if (f.name && q.includes(f.name)) return true;
-          if (f.recordingSid && q.includes(f.recordingSid)) return true;
-          if (f.callSid && q.includes(f.callSid) && (f.mimeType === 'audio/mpeg' || f.mimeType === 'audio/wav')) {
-            return true;
-          }
+          const propRec = f.appProperties?.recordingSid;
+          if (propRec && q.includes(`value='${propRec}'`)) return true;
+          const nameMatches = [...q.matchAll(/name contains '([^']+)'/g)].map(m => m[1]);
+          if (f.name && nameMatches.some(tok => f.name.includes(tok))) return true;
           return false;
         });
         return { data: { files: matched } };
@@ -820,18 +818,27 @@ async function runAll() {
     assert(!vipBypass.twiml.includes('<Conference'));
     assert(!/\brecord\s*=/i.test(vipBypass.twiml));
 
-    // 3. DND -> ALWAYS rolls straight to Honey AI (even for VIP)
+    // 3. DND -> ALWAYS rolls straight to Honey AI (even for VIP AND even with enableCellFailover: true!)
     const dndRoute = await hybridMod.resolveInboundRoute({
       to: '+18014491451',
       from: '+13852598179',
       callSid: 'CA_DND_01',
-      didConfig: { routingPolicy: 'hybrid_sim_ring', ringUserUids: ['uid_m'], ringTimeoutSec: 15 },
+      didConfig: {
+        routingPolicy: 'hybrid_sim_ring',
+        ringUserUids: ['uid_m'],
+        ringTimeoutSec: 15,
+        failoverCellE164: '+18019998888',
+        vipBypassEnabled: true
+      },
       users: [{ uid: 'uid_m', presenceMode: 'dnd', twilioIdentity: 'client:michael' }],
-      isVip: true
+      isVip: true,
+      enableCellFailover: true
     });
-    assert.strictEqual(dndRoute.mode, 'honey_ai');
+    assert.strictEqual(dndRoute.mode, 'honey_ai', 'DND + VIP + cell failover MUST route straight to Honey AI');
+    assert.strictEqual(dndRoute.failoverCellE164, null, 'DND user MUST NEVER be bypassed by cellular failover');
     assert(dndRoute.twiml.includes('<Connect>'));
-    assert(!dndRoute.twiml.includes('<Dial'));
+    assert(!dndRoute.twiml.includes('<Dial'), 'DND MUST NOT emit <Dial>');
+    assert(!dndRoute.twiml.includes('<Number'), 'DND MUST NOT emit failover <Number>');
   });
 
   await test('Dial rollover callback rolls no-answer/busy into Honey AI (never voicemail) & outbound 1:1 uses plain <Dial>', async () => {
@@ -1050,6 +1057,89 @@ async function runAll() {
     assert(ca02.twilioRecordingPurgedAt);
     assert.strictEqual(ca02.twilioStorageFeeUsd, 0);
     assert.strictEqual(ca02.isDeleted, false);
+  });
+
+  await test('Multi-recording same-callSid safety: 2nd recording on same callSid NEVER matches 1st recording and BOTH upload before DELETE', async () => {
+    const mockDrive = createMockDrive({ existingFiles: [] });
+    const mockFs = createMockFirestore({
+      telephony_calls: {
+        CA_MULTI_LEG: { callerPhone: '+18015559000', isDeleted: false }
+      }
+    });
+    const downloadedSids = [];
+    const deletedSids = [];
+
+    const mockFetch = async (url, opts) => {
+      if (opts.method === 'DELETE') {
+        const m = url.match(/Recordings\/([^/.]+)\.json/);
+        if (m) deletedSids.push(m[1]);
+        return makeMockResponse({ ok: true, status: 204 });
+      }
+      if (url.endsWith('/Recordings/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.mp3')) {
+        downloadedSids.push('REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1');
+        return makeMockResponse({ ok: true, status: 200, bufferData: Buffer.from('ID3_LEG_1_AUDIO') });
+      }
+      if (url.endsWith('/Recordings/REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.mp3')) {
+        downloadedSids.push('REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2');
+        return makeMockResponse({ ok: true, status: 200, bufferData: Buffer.from('ID3_LEG_2_AUDIO') });
+      }
+      return makeMockResponse({
+        ok: true,
+        status: 200,
+        jsonData: {
+          recordings: [
+            {
+              sid: 'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1',
+              call_sid: 'CA_MULTI_LEG',
+              duration: '90',
+              date_created: '2026-02-01T10:00:00Z'
+            },
+            {
+              sid: 'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2',
+              call_sid: 'CA_MULTI_LEG',
+              duration: '150',
+              date_created: '2026-02-01T10:02:00Z'
+            }
+          ],
+          next_page_uri: null
+        }
+      });
+    };
+
+    const report = await purgeMod.purgeTwilioRecordings({
+      execute: true,
+      env: {
+        TWILIO_ACCOUNT_SID: 'AC_PURGE',
+        TWILIO_API_KEY_SID: 'SK_PURGE',
+        TWILIO_API_SECRET: 'SEC_PURGE'
+      },
+      fetchImpl: mockFetch,
+      driveClient: mockDrive,
+      firestore: mockFs,
+      logger: { log: () => {}, warn: () => {}, error: () => {} }
+    });
+
+    assert.strictEqual(report.alreadyArchivedCount, 0, '2nd recording MUST NOT falsely match 1st recording via shared callSid');
+    assert.strictEqual(report.archivedCount, 2, 'BOTH recordings on same callSid must be uploaded to Drive');
+    assert.strictEqual(report.deletedCount, 2, 'BOTH recordings deleted only after individual Drive upload');
+    assert.deepStrictEqual(downloadedSids, [
+      'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1',
+      'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2'
+    ]);
+    assert.deepStrictEqual(deletedSids, [
+      'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1',
+      'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2'
+    ]);
+    assert.strictEqual(mockDrive.uploadedFiles.length, 2);
+
+    // Also verify standalone findExistingDriveRecording rejects a file tagged with a different recordingSid even if allowLegacyCallSidMatch=true
+    const crossCheck = await purgeMod.findExistingDriveRecording({
+      driveClient: mockDrive,
+      recordingSid: 'REccccccccccccccccccccccccccccccc3',
+      callSid: 'CA_MULTI_LEG',
+      allowLegacyCallSidMatch: true
+    });
+    assert.strictEqual(crossCheck.found, false, 'File tagged with another recordingSid MUST NEVER satisfy a different recordingSid');
   });
 
   console.log('\n========================================================================');
