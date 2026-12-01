@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RHIVE Phone</string>
+    <string name="phone_account_label">RHIVE Sovereign Voice</string>
+    <string name="widget_honey_shield_name">RHIVE Honey Shield</string>
+    <string name="widget_honey_shield_desc">1-tap presence toggle: Ring Me, On Roof Honey Shield, or DND with active call pulse.</string>
+    <string name="widget_hot_leads_name">RHIVE Hot Leads &amp; Approvals</string>
+    <string name="widget_hot_leads_desc">Real-time top 3 Guarded Autopilot drafts and hot leads with 1-tap Approve and Call.</string>
+    <string name="widget_quick_dispatch_name">RHIVE Quick Call &amp; Honey</string>
+    <string name="widget_quick_dispatch_desc">1-tap speed dials for Kara, Main Office, pinned jobs, and outbound Honey AI dispatch.</string>
+</resources>
