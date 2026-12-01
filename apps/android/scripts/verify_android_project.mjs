@@ -264,6 +264,7 @@ const requiredFiles = [
   'app/src/test/java/com/rhive/telephony/PhoneNumberUtilsTest.kt',
   'app/src/test/java/com/rhive/telephony/TwilioCallInviteParserTest.kt',
   'app/src/test/java/com/rhive/telephony/ApiDtoSerializationTest.kt',
+  'app/src/test/java/com/rhive/telephony/CoPilotFrameParserTest.kt',
   'README.md'
 ];
 
@@ -430,17 +431,30 @@ check('Zero-Tax, Security, Glance RemoteViews & 3-Tab Governance Audit', () => {
   assert(fcmSrc.includes('reportIncomingCall'), 'FCM service must route CallInvite to TelecomManager.addNewIncomingCall');
   assert(fcmSrc.includes('WidgetSyncWorker.enqueueImmediate'), 'FCM service must enqueue WidgetSyncWorker on WIDGET_SYNC');
 
+  const appSrc = readRel('app/src/main/java/com/rhive/telephony/RhiveTelephonyApp.kt');
+  assert(appSrc.includes('val appScope: CoroutineScope'), 'RhiveAppContainer must expose application-lived appScope');
+
   const connSrc = readRel('app/src/main/java/com/rhive/telephony/telecom/RhiveVoiceConnection.kt');
   assert(connSrc.includes('PROPERTY_SELF_MANAGED'), 'Connection must be CAPABILITY/PROPERTY_SELF_MANAGED');
   assert(connSrc.includes('MODE_IN_COMMUNICATION'), 'Connection must manage AudioManager.MODE_IN_COMMUNICATION');
   assert(connSrc.includes('ZeroTaxLocalAudioRecorder'), 'Connection must wire ZeroTaxLocalAudioRecorder');
+  assert(connSrc.includes('scope = container.appScope'), 'ZeroTaxLocalAudioRecorder must run on container.appScope so teardown never cancels upload');
+  assert(connSrc.includes('container.appScope.launch'), 'teardown() widget cleanup must run on container.appScope');
   assert(connSrc.includes('PresenceMode.DND'), 'Cellular SIM failover must respect DND');
+
+  const copilotSrc = readRel('app/src/main/java/com/rhive/telephony/data/CoPilotWebSocketClient.kt');
+  assert(copilotSrc.includes('contentOrNull'), 'CoPilotWebSocketClient must use contentOrNull to prevent JsonNull -> "null"');
+  assert(copilotSrc.includes('wasatchFrontAddress'), 'CoPilotWebSocketClient must map wasatchFrontAddress');
+  assert(copilotSrc.includes('pastCallsCount'), 'CoPilotWebSocketClient must map pastCallsCount');
+  assert(copilotSrc.includes('coachingBullets'), 'CoPilotWebSocketClient must support hint.coachingBullets');
+  assert(copilotSrc.includes('"script"'), 'CoPilotWebSocketClient must support hint.script');
+  assert(copilotSrc.includes('audio/pcm;rate=16000'), 'CoPilotWebSocketClient must include mimeType audio/pcm;rate=16000');
 });
 
-check('All 5 JUnit test suites cover presence cycle, RBAC, E.164, CallInvite parsing & DTO serialization', () => {
+check('All 6 JUnit test suites cover presence cycle, RBAC, E.164, CallInvite parsing, DTOs & Co-Pilot wire protocol', () => {
   const testDir = path.join(androidRoot, 'app/src/test/java/com/rhive/telephony');
   const testFiles = walkFiles(testDir, '.kt');
-  assert(testFiles.length === 5, `Expected 5 JUnit test files, found ${testFiles.length}`);
+  assert(testFiles.length === 6, `Expected 6 JUnit test files, found ${testFiles.length}`);
   let totalTests = 0;
   for (const file of testFiles) {
     const content = fs.readFileSync(file, 'utf8');
@@ -448,7 +462,7 @@ check('All 5 JUnit test suites cover presence cycle, RBAC, E.164, CallInvite par
     assert(count >= 2, `${path.basename(file)} must contain at least 2 @Test methods`);
     totalTests += count;
   }
-  assert(totalTests >= 14, `Expected >=14 @Test methods across suite, found ${totalTests}`);
+  assert(totalTests >= 18, `Expected >=18 @Test methods across suite, found ${totalTests}`);
 });
 
 console.log('====================================================================');

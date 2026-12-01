@@ -57,7 +57,7 @@ class RhiveVoiceConnection(
     private val localRecorder = ZeroTaxLocalAudioRecorder(
         context = context,
         apiClient = container.authRepository.apiClient,
-        scope = scope
+        scope = container.appScope
     )
 
     private var twilioCall: Call? = null
@@ -430,7 +430,9 @@ class RhiveVoiceConnection(
         }
         ActiveCallStateBus.publishState(null)
 
-        scope.launch(Dispatchers.IO) {
+        // Run widget active-call reset on application-lived scope so scope.cancel() below
+        // never cancels DataStore cleanup or HoneyShieldWidget refresh.
+        container.appScope.launch {
             container.widgetStateStore.updateActiveCall(null, null, null)
             GlanceWidgetRefresher.updateAllWidgets(context)
         }

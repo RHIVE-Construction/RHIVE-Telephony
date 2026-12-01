@@ -11,11 +11,20 @@ import com.rhive.telephony.data.CoPilotWebSocketClient
 import com.rhive.telephony.data.WidgetStateStore
 import com.rhive.telephony.data.WidgetSyncWorker
 import com.rhive.telephony.telecom.TelecomAccountRegistrar
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * Lightweight DI container shared across Activities, ConnectionService, FCM, WorkManager, and Glance.
  */
 class RhiveAppContainer(context: Context) {
+    /**
+     * Application-lived scope used for post-call Zero-Tax WAV Drive uploads and Glance widget
+     * cleanup so teardown of an individual VoIP Connection never cancels in-flight archival.
+     */
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val widgetStateStore: WidgetStateStore = WidgetStateStore(context.applicationContext)
     val authRepository: AuthRepository = AuthRepository(
         context = context.applicationContext,
