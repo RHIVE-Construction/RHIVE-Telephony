@@ -91,7 +91,7 @@ async function synthesizeHoneyWhisperClip(aiClient, spokenText, { timeoutMs = 45
   try {
     const ttsPromise = aiClient.models.generateContent({
       model: FLASH_TTS_MODEL,
-      contents: `Read aloud warmly in an energetic, smiling executive voice at brisk pace: ${cleanText}`,
+      contents: `Read aloud with light, warm, feminine, genuinely bubbly smiling energy and a subtly quick, natural pace: ${cleanText}`,
       config: {
         responseModalities: ['AUDIO'],
         speechConfig: {

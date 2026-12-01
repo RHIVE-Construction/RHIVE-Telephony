@@ -652,7 +652,8 @@ function evaluateTransferAttempt({
   args = {},
   callerSpokenText = '',
   sessionData = {},
-  existingVipMatch = null
+  existingVipMatch = null,
+  selection = ''
 } = {}) {
   const rawCallerName = (args?.callerName || sessionData.callerName || sessionData.customerName || '').trim();
   let companyName = (args?.companyName || args?.vendorName || sessionData.companyName || '').trim();
@@ -681,6 +682,33 @@ function evaluateTransferAttempt({
 
   const shouldEnforceAttempt1Screening = !isVerifiedVip && nextAttempts === 1 && (isGenericName || (!companyName && isGenericReason));
 
+  const explicitKara = Boolean(
+    args?.askedForPerson === 'kara' ||
+    /(^|\b)(kara|carrie|cara)\b/i.test(rawReason) ||
+    /(^|\b)(kara|carrie|cara)\b/i.test(callerSpokenText)
+  );
+  const explicitMichael = Boolean(
+    args?.askedForPerson === 'michael' ||
+    /(^|\b)(michael|mike)\b/i.test(rawReason) ||
+    /(^|\b)(michael|mike)\b/i.test(callerSpokenText)
+  );
+  const explicitDirectPersonRequest = Boolean(
+    explicitMichael ||
+    explicitKara ||
+    /\b(speak to|talk to|transfer me|put me through|connect me|live person|representative|human)\b/i.test(callerSpokenText)
+  );
+  const isEmergency = Boolean(
+    selection === '2' ||
+    /leak|water|drip|tarp|emergency|flood/i.test(`${rawReason} ${callerSpokenText}`)
+  );
+  const shouldRouteToQuoteFallback = Boolean(
+    !isVerifiedVip &&
+    !explicitDirectPersonRequest &&
+    !isEmergency &&
+    nextAttempts < 2 &&
+    (selection === '1' || /\b(quote|estimate|bid|new roof|replace(?:ment)?)\b/i.test(rawReason))
+  );
+
   return {
     vipMatch,
     isStirFailed,
@@ -689,6 +717,11 @@ function evaluateTransferAttempt({
     isGenericName,
     isGenericReason,
     shouldEnforceAttempt1Screening,
+    explicitKara,
+    explicitMichael,
+    explicitDirectPersonRequest,
+    isEmergency,
+    shouldRouteToQuoteFallback,
     auditString,
     rawCallerName,
     companyName,
