@@ -31,6 +31,7 @@ export interface MeResponse {
   presenceMode: PresenceMode;
   twilioIdentity: string;
   twilioToken?: string;
+  voiceToken?: string;
   tokenExpiresAt?: string;
   fcmRegistered?: boolean;
 }

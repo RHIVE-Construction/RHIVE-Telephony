@@ -256,7 +256,7 @@ export const AdminTeamView: React.FC<AdminTeamViewProps> = ({
                     <button
                       type="button"
                       aria-label={`Revoke invite for ${inv.email}`}
-                      onClick={() => void handleRevokeInvite(inv.id)}
+                      onClick={() => void handleRevokeInvite(inv.email)}
                       className="rounded-lg p-1.5 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

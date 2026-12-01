@@ -122,6 +122,10 @@ export const TwilioVoiceProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [selectedCallerId, setSelectedCallerId] = useState<string>(
     assignedNumberIds[0] ?? '+18398676637'
   );
+  const selectedCallerIdRef = useRef<string>(selectedCallerId);
+  useEffect(() => {
+    selectedCallerIdRef.current = selectedCallerId;
+  }, [selectedCallerId]);
   const [audioInputs, setAudioInputs] = useState<AudioDeviceOption[]>(DEFAULT_AUDIO_INPUTS);
   const [audioOutputs, setAudioOutputs] = useState<AudioDeviceOption[]>(DEFAULT_AUDIO_OUTPUTS);
   const [selectedInputId, setSelectedInputId] = useState<string>('default');
@@ -299,7 +303,7 @@ export const TwilioVoiceProvider: React.FC<{ children: React.ReactNode }> = ({ c
           callSid,
           contactName: matchedThread?.contactName ?? from,
           phoneE164: from,
-          didE164: selectedCallerId,
+          didE164: selectedCallerIdRef.current,
           direction: 'inbound',
           isSimulated: false,
           thread: matchedThread,
@@ -319,7 +323,7 @@ export const TwilioVoiceProvider: React.FC<{ children: React.ReactNode }> = ({ c
       setDeviceState('offline_sim');
       return undefined;
     }
-  }, [isAuthenticated, twilioToken, selectedCallerId]);
+  }, [isAuthenticated, twilioToken]);
 
   const dialNumber = useCallback(
     async (phoneE164: string, contactName?: string, thread?: ContactThread) => {

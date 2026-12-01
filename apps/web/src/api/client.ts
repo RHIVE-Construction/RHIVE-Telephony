@@ -23,6 +23,16 @@ import type {
 
 export type TokenProvider = () => Promise<string | null>;
 
+export class ApiAuthError extends Error {
+  readonly status: 401 | 403;
+
+  constructor(message: string, status: 401 | 403) {
+    super(message);
+    this.name = 'ApiAuthError';
+    this.status = status;
+  }
+}
+
 export interface ApiClientConfig {
   baseUrl?: string;
   getAuthToken?: TokenProvider;
@@ -87,7 +97,11 @@ class RhiveApiClient {
     try {
       const token = await this.getAuthToken();
       const headers = new Headers(options.headers);
-      if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+      if (
+        !headers.has('Content-Type') &&
+        !(options.body instanceof FormData) &&
+        !(options.body instanceof Blob)
+      ) {
         headers.set('Content-Type', 'application/json');
       }
       if (token) {
@@ -100,13 +114,19 @@ class RhiveApiClient {
       });
 
       if (!res.ok) {
-        // Explicit RBAC denial from live backend should surface as an error unless unmounted 404/5xx
+        // Strict fail-closed on ALL 401/403 responses: NEVER swallow or fall back to mock
         if (res.status === 401 || res.status === 403) {
           const contentType = res.headers.get('content-type') || '';
+          let authMessage = `Access denied (${res.status})`;
           if (contentType.includes('application/json')) {
-            const body = (await res.json()) as { error?: string; message?: string };
-            throw new Error(body.error || body.message || `Access denied (${res.status})`);
+            try {
+              const body = (await res.json()) as { error?: string; message?: string };
+              authMessage = body.error || body.message || authMessage;
+            } catch {
+              // Retain default message if JSON parse fails
+            }
           }
+          throw new ApiAuthError(authMessage, res.status);
         }
         this.usingMockFallback = true;
         return fallback();
@@ -121,7 +141,7 @@ class RhiveApiClient {
       this.usingMockFallback = false;
       return (await res.json()) as T;
     } catch (err) {
-      if (err instanceof Error && err.message.startsWith('Access denied')) {
+      if (err instanceof ApiAuthError) {
         throw err;
       }
       this.usingMockFallback = true;
@@ -130,20 +150,44 @@ class RhiveApiClient {
   }
 
   async getMe(fallbackEmail = 'michael@rhiveconstruction.com'): Promise<MeResponse> {
-    return this.requestJson<MeResponse>('/api/v2/me', { method: 'GET' }, () => {
-      const matched =
-        this.mockUsers.find((u) => u.email.toLowerCase() === fallbackEmail.toLowerCase()) ??
-        this.mockUsers[0];
-      return {
-        profile: matched,
-        role: matched.role,
-        assignedNumberIds: matched.assignedNumberIds,
-        presenceMode: matched.presenceMode,
-        twilioIdentity: matched.twilioIdentity,
-        twilioToken: undefined,
-        fcmRegistered: false,
-      };
-    });
+    const raw = await this.requestJson<MeResponse & Partial<UserProfile>>(
+      '/api/v2/me',
+      { method: 'GET' },
+      () => {
+        const matched =
+          this.mockUsers.find((u) => u.email.toLowerCase() === fallbackEmail.toLowerCase()) ??
+          this.mockUsers[0];
+        return {
+          profile: matched,
+          role: matched.role,
+          assignedNumberIds: matched.assignedNumberIds,
+          presenceMode: matched.presenceMode,
+          twilioIdentity: matched.twilioIdentity,
+          twilioToken: undefined,
+          voiceToken: undefined,
+          fcmRegistered: false,
+        };
+      }
+    );
+
+    const token = raw.twilioToken ?? raw.voiceToken;
+    const profile: UserProfile = raw.profile ?? {
+      uid: raw.uid ?? `uid-${fallbackEmail}`,
+      email: raw.email ?? fallbackEmail,
+      displayName: raw.displayName ?? (raw.email ?? fallbackEmail).split('@')[0],
+      role: raw.role,
+      assignedNumberIds: raw.assignedNumberIds ?? [],
+      presenceMode: raw.presenceMode ?? 'ring_me',
+      twilioIdentity: raw.twilioIdentity,
+      status: raw.status ?? 'active',
+    };
+
+    return {
+      ...raw,
+      profile,
+      twilioToken: token,
+      voiceToken: token,
+    };
   }
 
   async updatePresence(
@@ -250,16 +294,19 @@ class RhiveApiClient {
     );
   }
 
-  async revokeInvite(emailOrId: string): Promise<{ ok: boolean }> {
+  async revokeInvite(emailKey: string): Promise<{ ok: boolean }> {
+    const normalized = emailKey.trim().toLowerCase();
     return this.requestJson(
-      `/api/v2/invites/${encodeURIComponent(emailOrId)}`,
+      `/api/v2/invites/${encodeURIComponent(normalized)}`,
       {
         method: 'PATCH',
         body: JSON.stringify({ status: 'revoked' }),
       },
       () => {
         this.mockInvites = this.mockInvites.map((inv) =>
-          inv.id === emailOrId || inv.email === emailOrId ? { ...inv, status: 'revoked' } : inv
+          inv.email.toLowerCase() === normalized || inv.id === emailKey
+            ? { ...inv, status: 'revoked' }
+            : inv
         );
         return { ok: true };
       }
@@ -482,21 +529,22 @@ class RhiveApiClient {
     durationSec: number;
     mimeType: string;
   }): Promise<RecordingUploadResult> {
-    const formData = new FormData();
-    const ext = params.mimeType.includes('wav') ? 'wav' : 'webm';
-    formData.append('audio', params.blob, `${params.callSid}.${ext}`);
-    formData.append('callSid', params.callSid);
-    formData.append('callerPhone', params.callerPhone);
-    formData.append('didE164', params.didE164);
-    formData.append('durationSec', String(Math.max(1, Math.round(params.durationSec))));
-    formData.append('mimeType', params.mimeType);
-    formData.append('captureMode', 'client_dual_track_zero_tax');
+    const normalizedDuration = String(Math.max(1, Math.round(params.durationSec)));
+    const contentType = params.mimeType || params.blob.type || 'audio/webm';
 
     return this.requestJson<RecordingUploadResult>(
       '/api/v2/recordings/upload',
       {
         method: 'POST',
-        body: formData,
+        headers: {
+          'Content-Type': contentType,
+          'X-Call-Sid': params.callSid,
+          'X-Caller-Phone': params.callerPhone,
+          'X-Did-E164': params.didE164,
+          'X-Duration-Sec': normalizedDuration,
+          'X-Recording-Source': 'chrome_web_dual_track',
+        },
+        body: params.blob,
       },
       () => ({
         ok: true,

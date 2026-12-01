@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App } from '../src/App';
-import { apiClient } from '../src/api/client';
+import { ApiAuthError, RhiveApiClient, apiClient } from '../src/api/client';
 import { MOCK_SWARM_STATUS, RHIVE_INVITES, RHIVE_NUMBERS, RHIVE_TEAM_USERS } from '../src/api/mockData';
 import { AuthProvider, canRoleAccessView, getAllowedViewsForRole } from '../src/auth/AuthContext';
 import { ZeroTaxDualTrackRecorder } from '../src/voice/zeroTaxRecorder';
@@ -256,5 +256,150 @@ describe('RHIVE Sovereign Telephony OS — Phase 2 Web Command Center', () => {
     expect(swarm.invariants).toHaveLength(18);
     expect(swarm.cost.twilioRecordingCostUsd).toBe(0);
     expect(swarm.cost.twilioStorageCostUsd).toBe(0);
+  });
+
+  it('fails closed with ApiAuthError on 401/403 backend responses (never falls back to mock owner_admin)', async () => {
+    const liveClient = new RhiveApiClient({
+      baseUrl: 'https://api.rhive.test',
+      forceMock: false,
+      getAuthToken: async () => 'expired-or-unauthorized-token',
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Forbidden: requires owner_admin role' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Firebase ID token has expired.' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response('Forbidden plain text', {
+          status: 403,
+          headers: { 'Content-Type': 'text/plain' },
+        })
+      );
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(liveClient.getMe('outsider@evil.test')).rejects.toThrow(ApiAuthError);
+    await expect(liveClient.listUsers()).rejects.toThrow('Firebase ID token has expired.');
+    await expect(liveClient.listInvites()).rejects.toThrow(ApiAuthError);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('aligns with live /api/v2/* contracts (voiceToken, raw binary recordings upload headers, emailKey invite revoke) and preserves active call on Caller ID change', async () => {
+    const liveClient = new RhiveApiClient({
+      baseUrl: 'https://api.rhive.test',
+      forceMock: false,
+      getAuthToken: async () => 'valid-firebase-id-token',
+    });
+
+    const capturedCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      capturedCalls.push({ url, init });
+
+      if (url.endsWith('/api/v2/me')) {
+        return new Response(
+          JSON.stringify({
+            profile: OWNER_ADMIN,
+            role: 'owner_admin',
+            assignedNumberIds: OWNER_ADMIN.assignedNumberIds,
+            presenceMode: 'ring_me',
+            twilioIdentity: 'client:uid-michael-robinson',
+            voiceToken: 'eyJ.twilio.voice.jwt',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/v2/recordings/upload')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            callSid: 'CA_RAW_BINARY',
+            recordingDriveUrl: 'https://drive.google.com/file/d/raw-bin/view',
+            bytesUploaded: 14,
+            durationSec: 42,
+            twilioRecordingCostUsd: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. GET /api/v2/me accepts `voiceToken`
+    const me = await liveClient.getMe('michael@rhiveconstruction.com');
+    expect(me.voiceToken).toBe('eyJ.twilio.voice.jwt');
+    expect(me.twilioToken).toBe('eyJ.twilio.voice.jwt');
+
+    // 2. POST /api/v2/recordings/upload sends raw audio Blob + X-* headers (NOT multipart/form-data)
+    const audioBlob = new Blob(['opus-audio-bin'], { type: 'audio/webm;codecs=opus' });
+    const uploaded = await liveClient.uploadZeroTaxRecording({
+      blob: audioBlob,
+      callSid: 'CA_RAW_BINARY',
+      callerPhone: '+18015554821',
+      didE164: '+18398676637',
+      durationSec: 42,
+      mimeType: 'audio/webm;codecs=opus',
+    });
+    expect(uploaded.ok).toBe(true);
+    const uploadReq = capturedCalls.find((c) => c.url.endsWith('/api/v2/recordings/upload'));
+    expect(uploadReq?.init?.body).toBeInstanceOf(Blob);
+    expect(uploadReq?.init?.body).not.toBeInstanceOf(FormData);
+    const uploadHeaders = new Headers(uploadReq?.init?.headers);
+    expect(uploadHeaders.get('Content-Type')).toBe('audio/webm;codecs=opus');
+    expect(uploadHeaders.get('X-Call-Sid')).toBe('CA_RAW_BINARY');
+    expect(uploadHeaders.get('X-Caller-Phone')).toBe('+18015554821');
+    expect(uploadHeaders.get('X-Duration-Sec')).toBe('42');
+    expect(uploadHeaders.get('X-Recording-Source')).toBe('chrome_web_dual_track');
+
+    vi.unstubAllGlobals();
+
+    // 3. AdminTeamView revokes invite by `inv.email` (not `inv.id`)
+    const revokeSpy = vi.spyOn(apiClient, 'revokeInvite').mockResolvedValue({ ok: true });
+    render(
+      <AuthProvider initialUser={OWNER_ADMIN}>
+        <AdminTeamView
+          users={RHIVE_TEAM_USERS}
+          invites={RHIVE_INVITES}
+          numbers={RHIVE_NUMBERS}
+          onRefreshAdminData={async () => {}}
+        />
+      </AuthProvider>
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Revoke invite for jared.estimator@gmail.com/i }));
+    await waitFor(() => {
+      expect(revokeSpy).toHaveBeenCalledWith('jared.estimator@gmail.com');
+    });
+    revokeSpy.mockRestore();
+
+    // 4. Changing Caller ID while an active call is in progress preserves the call
+    apiClient.configure({ forceMock: true });
+    const { unmount } = render(<App initialUser={OWNER_ADMIN} />);
+    fireEvent.click(screen.getByTestId('nav-copilot'));
+    fireEvent.click(screen.getByTestId('launch-demo-call-btn'));
+    expect(screen.getByTestId('global-active-call-pill')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('nav-inbox'));
+    const callerIdSelect = screen.getByLabelText(/Outbound Caller ID/i);
+    fireEvent.change(callerIdSelect, { target: { value: '+17438876637' } });
+    expect(screen.getByTestId('global-active-call-pill')).toBeInTheDocument();
+    unmount();
   });
 });

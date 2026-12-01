@@ -99,7 +99,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, initialUse
     });
     const me = await apiClient.getMe(email);
     setUser(me.profile);
-    setTwilioToken(me.twilioToken ?? null);
+    setTwilioToken(me.twilioToken ?? me.voiceToken ?? null);
   }, []);
 
   useEffect(() => {
