@@ -237,7 +237,7 @@ async function runMultimodalDecisionsAudit({
   // I-17: Anti-Solicitation & Scam Robocall Quarantine (<10s hangup, never transfer)
   const callerScam = detectScamRobocallText(fullCallerText);
   if (callerScam.isScamRobocall) {
-    const properlyQuarantined = /info@rhiveconstruction\.com|info\s+at\s+(?:ar-?hive|r-?hive)\s+construction\s+dot\s+com|solicitations/i.test(fullHoneyText);
+    const properlyQuarantined = /info@rhiveconstruction\.com|info\s+at\s+(?:arr?[\s-]?hive|r[\s-]?hive)\s+construction\s+dot\s+com|solicitations/i.test(fullHoneyText);
     if (!properlyQuarantined) {
       deterministicViolations.push({
         id: 'I-17',

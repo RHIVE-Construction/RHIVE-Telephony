@@ -4992,22 +4992,22 @@ async function executeInspectionBooking(params) {
 // ============================================================================
 const DYNAMIC_GREETINGS = {
   direct_switchboard: [
-    "Hi! This is Honey, R-hive's AI Roof Specialist—this call is recorded for quality. How may I assist you today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?"
   ],
   '1': [
-    "Hi! This is Honey, R-hive's AI Roof Specialist—this call is recorded for quality. How may I assist you today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?"
   ],
   '2': [
-    "Hi! This is Honey with R-hive Emergency Dispatch—this call is recorded for quality. Where is the active leak located?"
+    "Hi! This is Honey with R-hive Emergency Dispatch. This call is recorded for quality. Where is the active leak located?"
   ],
   '3': [
-    "Hi! This is Honey with R-hive Commercial—this call is recorded for quality. How can I assist with your property today?"
+    "Hi! This is Honey with R-hive Commercial. This call is recorded for quality. How can I assist with your property today?"
   ],
   '4': [
-    "Hi! This is Honey with R-hive Storm Restoration—this call is recorded for quality. How can I assist with your claim today?"
+    "Hi! This is Honey with R-hive Storm Restoration. This call is recorded for quality. How can I assist with your claim today?"
   ],
   '5': [
-    "Hi! This is Honey with R-hive Operations—this call is recorded for quality. How may I direct your call today?"
+    "Hi! This is Honey with R-hive Operations. This call is recorded for quality. How may I direct your call today?"
   ]
 };
 
@@ -5205,7 +5205,7 @@ const AGENT_PROFILES = {
           },
           {
             name: 'transfer_to_specialist',
-            description: 'Transfers a verified caller to our accounting department, ordering department, or project design team via live PSTN. GATHER INTENT DYNAMICALLY: If caller stated their name and invoice number or purpose (e.g. "This is Michael Robinson calling about invoice 10452"), call this tool immediately with all extracted fields! DO NOT re-ask for details already provided. Never call for cold vendors or solicitors.',
+            description: 'Transfers a verified caller to our accounting department, ordering department, or project design team via live PSTN. GATHER INTENT DYNAMICALLY: If caller stated their name and invoice number or purpose (e.g. "This is Michael Robinson calling about invoice 10452"), call this tool immediately with all extracted fields! DO NOT re-ask for details already provided. Never call for cold vendors or solicitors. SILENT CALL RULE: Invoke this tool immediately WITHOUT speaking a hold/transfer phrase first; once the tool returns, speak ONLY its single handoff phrase once (never stack two transfer scripts).',
             parameters: {
               type: 'OBJECT',
               properties: {
@@ -5570,6 +5570,9 @@ class CallSession {
     this.pendingTransferOptions = null;
     this.pendingTransferTimer = null;
     this.pendingTransferExecuted = false;
+    this.pendingTransferMarkSent = false;
+    this.pendingTransferAlreadyAnnounced = false;
+    this.suppressPostToolTransferAudio = false;
     this.pendingTransferAudioBaseline = 0;
     this.isFallbackResume = this.selection === 'transfer_fallback_kara' || this.selection === 'transfer_fallback_michael';
 
@@ -5871,7 +5874,7 @@ class CallSession {
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
-          temperature: 0.9,
+          temperature: 0.75,
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -5933,7 +5936,7 @@ class CallSession {
           `ACOUSTIC & PROSODY RULES:\n` +
           `- STRICT MAXIMUM 20 WORDS.\n` +
           `- ZERO MONOLOGUES. Keep it punchy, warm, and natural.\n` +
-          `- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and "Ar-hive's" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive's.\n` +
+          `- PRONUNCIATION LOCK: Pronounce "Arr Hive" (/ˈɑɹˌhaɪv/) and "Arr Hive's" (/ˈɑɹˌhaɪvz/) crisply as two distinct syllables: letter R + Hive's (never blur into "Arv's", "Archives", or "Rive's").\n` +
           `- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", or "fast-pass". Deliver the greeting naturally with high energy and an uplifting vocal smile.\n` +
           `- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.\n` +
           `- Speak in a brisk, clean, continuous conversational flow.`;
@@ -6004,11 +6007,12 @@ class CallSession {
           '- Zero laughter/chuckles; zero banned words ("help", "happy to", "VIP", "concierge").';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
-          'Deliver your opening greeting immediately with a light, bright, genuinely friendly, warm smiling voice, natural contractions, and an upbeat, smooth conversational pace (~1.08x–1.12x—effortless warmth with zero stiff or rushing pauses):\n' +
+          'Deliver your opening greeting immediately with a light, bright, genuinely friendly, warm smiling voice, natural contractions, crisp articulation, and a brief natural pause at each period:\n' +
           '"' + chosenGreeting + '"\n' +
           'ACOUSTIC & PROSODY RULES:\n' +
-          '- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and possessive "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s. Your official concise title is strictly "AI Roof Specialist".\n' +
-          '- Light, bright, genuinely warm, friendly tone—smiling naturally through the phone (never heavy, rushed, flat, or robotic).\n' +
+          '- PRONUNCIATION LOCK: Pronounce "Arr Hive" (/ˈɑɹˌhaɪv/) and possessive "Arr Hive\'s" (/ˈɑɹˌhaɪvz/) crisply as two separate syllables: the letter R + Hive\'s (never blur into "Arv\'s", "Archives", or "Rive\'s"). Your official concise title is strictly "AI Roof Specialist".\n' +
+          '- Enunciate every word of your opening greeting cleanly—pause lightly at the period before "This call is recorded for quality."\n' +
+          '- Light, bright, genuinely warm, friendly tone—smiling naturally through the phone (never heavy, rushed, slurred, flat, or robotic).\n' +
           '- ZERO NAME-DROPPING: Never say "Michael" or "Kara" in your opening greeting.\n' +
           '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally.\n' +
           '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.';
@@ -6114,20 +6118,34 @@ class CallSession {
     }
   }
 
-  armPendingTransfer(transferOptions, safetyTimeoutMs = 6000) {
+  armPendingTransfer(transferOptions, safetyTimeoutMs = 4500, { alreadySpokeHandoff = false } = {}) {
     this.pendingTransferOptions = transferOptions;
     this.pendingTransferExecuted = false;
     this.pendingTransferMarkSent = false;
+    this.pendingTransferAlreadyAnnounced = Boolean(alreadySpokeHandoff);
+    this.suppressPostToolTransferAudio = Boolean(alreadySpokeHandoff);
     this.pendingTransferAudioBaseline = this.honeyAudioChunksSent || 0;
     if (this.pendingTransferTimer) clearTimeout(this.pendingTransferTimer);
     this.pendingTransferTimer = setTimeout(() => {
       this.dispatchPendingTransfer(0, 'safety_timer');
     }, safetyTimeoutMs);
+    if (alreadySpokeHandoff && this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
+      this.pendingTransferMarkSent = true;
+      try {
+        this.twilioWs.send(JSON.stringify({
+          event: 'mark',
+          streamSid: this.streamSid,
+          mark: { name: 'transfer_handoff_complete' }
+        }));
+      } catch (_) {}
+    }
   }
 
   dispatchPendingTransfer(drainMs = 450, triggerSource = 'turnComplete') {
     if (this.pendingTransferExecuted || !this.pendingTransferOptions) return;
     this.pendingTransferExecuted = true;
+    this.suppressPostToolTransferAudio = false;
+    this.pendingTransferAlreadyAnnounced = false;
     const opts = this.pendingTransferOptions;
     this.pendingTransferOptions = null;
     if (this.pendingTransferTimer) {
@@ -6325,7 +6343,7 @@ class CallSession {
         }
       }
 
-      if (msg.serverContent?.outputTranscription?.text) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
         const rawChunk = msg.serverContent.outputTranscription.text;
         const text = normalizeRoofingTranscript(rawChunk);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
@@ -6363,7 +6381,7 @@ class CallSession {
       }
 
       // 4. Real-Time Audio Streaming (24kHz Linear PCM -> 8kHz Mu-Law with Ambient -> Twilio)
-      if (msg.serverContent?.modelTurn?.parts) {
+      if (msg.serverContent?.modelTurn?.parts && !this.suppressPostToolTransferAudio) {
         this.isModelSpeaking = true;
         for (const part of msg.serverContent.modelTurn.parts) {
           if (part.inlineData && part.inlineData.data) {
@@ -6415,7 +6433,7 @@ class CallSession {
           this.isModelSpeaking = false;
         }, 600);
         if (this.pendingTransferOptions && !this.pendingTransferExecuted) {
-          const handoffAudioProduced = (this.honeyAudioChunksSent || 0) > (this.pendingTransferAudioBaseline || 0);
+          const handoffAudioProduced = Boolean(this.pendingTransferAlreadyAnnounced) || (this.honeyAudioChunksSent || 0) > (this.pendingTransferAudioBaseline || 0);
           if (!handoffAudioProduced) {
             console.log(`[CallSession ${this.callSid}] ⏳ Waiting for Honey's spoken handoff phrase before starting hold music (turnComplete arrived with 0 post-tool audio frames).`);
           } else if (this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN && !this.pendingTransferMarkSent) {
@@ -6432,7 +6450,7 @@ class CallSession {
             this.pendingTransferTimer = setTimeout(() => {
               this.dispatchPendingTransfer(0, 'mark_backup_timer');
             }, 900);
-          } else {
+          } else if (!this.pendingTransferMarkSent) {
             this.dispatchPendingTransfer(450, 'turnComplete');
           }
         }
@@ -7249,33 +7267,47 @@ class CallSession {
           transferOptions.preDialPromise = preDialSpecialistForTransfer(transferOptions);
         }
 
-        // Graceful handoff script:
-        // - After Hours (specific person): "OK Susan, our office is currently closed. However, let me see if I can get a hold of Kara for you. Please hold for just a moment..."
-        // - After Hours (department):      "OK Susan, our office is currently closed. However, let me see if I can get a hold of someone in our operations team for you. Please hold for just a moment..."
-        // - Business Hours:                "OK Susan. Thanks for letting me know! I'll now transfer you over to Kara. Please hold for just a moment..."
+        // Single-script handoff guard: detect if Honey already spoke a hold/transfer line before calling this tool.
+        const lastConvTurn = this.conversationTurns[this.conversationTurns.length - 1];
+        const alreadySpokeHandoff = Boolean(
+          lastConvTurn &&
+          lastConvTurn.role === 'assistant' &&
+          !/\?\s*$/.test(lastConvTurn.text || '') &&
+          /(?:hold\s+(?:for|on)|connect(?:ing)?\s+you|transfer(?:ring)?\s+you|get\s+you\s+over|put\s+you\s+through|one\s+moment|just\s+a\s+moment)/i.test(lastConvTurn.text || '')
+        );
+
         const safeSpokenName = (callerName && !/^(Direct Caller|VIP Caller|Customer|Caller|Unknown)$/i.test(callerName)) ? ` ${callerName}` : '';
         let handoffPhrase = '';
         if (isAfterHoursCall) {
-          if (explicitKara || explicitMichael) {
-            handoffPhrase = `OK${safeSpokenName}, we're currently after hours—let me give ${spokenTarget} a quick ring and see if they're available. Please hold for just a moment...`;
-          } else {
-            handoffPhrase = `OK${safeSpokenName}, we're currently after hours—let me give someone in ${spokenTarget} a quick ring and see if they're available. Please hold for just a moment...`;
-          }
+          handoffPhrase = `OK${safeSpokenName}, we're after hours, so let me give ${spokenTarget} a quick ring—hold for just a moment.`;
         } else {
-          handoffPhrase = `OK${safeSpokenName}, thanks for letting me know! Let me get you over to ${spokenTarget}—hold for just a moment...`;
+          handoffPhrase = `Of course${safeSpokenName}, hold for just a moment while I get ${spokenTarget} on the line.`;
+        }
+
+        if (alreadySpokeHandoff) {
+          console.log(`[CallSession ${this.callSid}] 🛡️ Honey already spoke pre-tool handoff phrase ("${String(lastConvTurn.text || '').trim().slice(0, 90)}"). Suppressing duplicate post-tool script & dispatching Twilio mark (safety ceiling=1800ms).`);
+          this.armPendingTransfer(transferOptions, 1800, { alreadySpokeHandoff: true });
+          return {
+            transferInitiated: true,
+            alreadyAnnounced: true,
+            afterHours: isAfterHoursCall,
+            department: spokenTarget,
+            instruction: 'You ALREADY told the caller to hold and the transfer is actively connecting. Remain COMPLETELY SILENT—do NOT speak another word, repeat yourself, or call any more tools.'
+          };
         }
 
         // Event-driven carrier redirect: fires automatically 450ms after Gemini turnComplete finishes
         // speaking Honey's warm handoff phrase (with a safety timer ceiling so transfers never stall).
-        const safetyTimeoutMs = isAfterHoursCall ? 7500 : 6000;
+        const safetyTimeoutMs = isAfterHoursCall ? 5500 : 4500;
         console.log(`[CallSession ${this.callSid}] ⏳ Armed event-driven screened PSTN transfer (turnComplete+450ms, safety ceiling=${safetyTimeoutMs}ms) for handoff ("${handoffPhrase}").`);
-        this.armPendingTransfer(transferOptions, safetyTimeoutMs);
+        this.armPendingTransfer(transferOptions, safetyTimeoutMs, { alreadySpokeHandoff: false });
 
         return {
           transferInitiated: true,
+          alreadyAnnounced: false,
           afterHours: isAfterHoursCall,
           department: spokenTarget,
-          instruction: `Say warmly and clearly to the caller: "${handoffPhrase}" NEVER say "VIP", "VIP protocol", "help", or "happy to". Do NOT call any more tools.`
+          instruction: `Speak ONLY this single short sentence once warmly, then stop speaking completely: "${handoffPhrase}" NEVER repeat or add a second hold phrase, NEVER say "VIP", "VIP protocol", "help", or "happy to", and do NOT call any more tools.`
         };
       }
 
@@ -8265,7 +8297,7 @@ class GeminiCallerSession {
         else this.conversationTurns.push({ role: 'honey', text });
       }
 
-      if (msg.serverContent?.outputTranscription?.text) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
         const text = normalizeRoofingTranscript(msg.serverContent.outputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
         if (lastTurn && lastTurn.role === 'caller') lastTurn.text += text;
@@ -8440,7 +8472,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       const session = await ai.live.connect({
         model: LIVE_VOICE_MODEL,
         config: {
-          temperature: 0.9,
+          temperature: 0.75,
           responseModalities: ['AUDIO'],
           inputAudioTranscription: {},
           outputAudioTranscription: {},
@@ -8613,7 +8645,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
         this.sendToClient({ event: 'transcript', role: 'user', text });
       }
 
-      if (msg.serverContent?.outputTranscription?.text) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
         this.hasPendingToolCall = false;
         const text = normalizeRoofingTranscript(msg.serverContent.outputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];

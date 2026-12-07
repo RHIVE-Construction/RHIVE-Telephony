@@ -371,14 +371,22 @@ async function runDeepReplaySuite() {
         selection: 'direct_switchboard'
       });
 
+      const { applyG2pBrandLock } = require('../services/roofingLexicon');
       check(
-        intakeSrc.includes('this call is recorded for quality') &&
+        intakeSrc.toLowerCase().includes('this call is recorded for quality') &&
+        intakeSrc.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
         !intakeSrc.includes('on a recorded line') &&
-        serverSrc.includes('this call is recorded for quality') &&
+        serverSrc.toLowerCase().includes('this call is recorded for quality') &&
+        serverSrc.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
         !serverSrc.includes('on a recorded line') &&
         serverSrc.includes("tone: 'light_warm_friendly'") &&
+        serverSrc.includes('temperature: 0.75') &&
+        applyG2pBrandLock("R-hive's") === "Arr Hive's" &&
+        serverSrc.includes('alreadySpokeHandoff') &&
+        serverSrc.includes('suppressPostToolTransferAudio') &&
+        !intakeSrc.includes('Say "Of course! Hold for just a moment while I connect you right now."') &&
         serverSrc.includes('speed: 1.1'),
-        'Optimized greeting ("this call is recorded for quality") & lighter/friendlier tone verified across prompt and server'
+        'Crisp Arr Hive G2P greeting (@0.75 temp, period-separated) & single-script transfer handoff guard verified across lexicon, prompt, and server'
       );
 
       check(

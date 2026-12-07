@@ -1001,10 +1001,10 @@ async function runTests() {
       intakeSrc.includes('light, bright, genuinely warm, friendly') &&
       intakeSrc.includes('~1.08x–1.12x') &&
       intakeSrc.includes('CALL-WIDE MEMORY & VERIFICATION RULE') &&
-      intakeSrc.includes('this call is recorded for quality') &&
+      intakeSrc.toLowerCase().includes('this call is recorded for quality') &&
       !intakeSrc.includes('on a recorded line') &&
       intakeSrc.includes("R-hive's AI Roof Specialist") &&
-      serverSrc.includes('temperature: 0.9') &&
+      serverSrc.includes('temperature: 0.75') &&
       serverSrc.includes('isSoloProfileUpdate') &&
       serverSrc.includes('POST_CALL_SMS_DELAY_MS') &&
       serverSrc.includes('schedulePostCallCustomerSms') &&
@@ -1016,7 +1016,7 @@ async function runTests() {
       serverSrc.includes('add to the message?') &&
       serverSrc.includes('put that on their calendar and have you scheduled for') &&
       serverSrc.includes('update_callback_details'),
-      'Voice prosody tuned (light, warm, friendly ~1.08x-1.12x, temp 0.9), smooth recorded-for-quality greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
+      'Voice prosody tuned (light, warm, friendly ~1.08x-1.12x, temp 0.75), crisp period-separated recorded-for-quality greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
     );
 
     // OmniVoice Adaptive Screening Memory, Handoff Sync & Post-Reject Fallback Continuity Checks
@@ -1082,32 +1082,36 @@ async function runTests() {
     assert(
       serverSrc.includes('this.pendingTransferAudioBaseline') &&
       serverSrc.includes('handoffAudioProduced') &&
+      serverSrc.includes('alreadySpokeHandoff') &&
+      serverSrc.includes('suppressPostToolTransferAudio') &&
+      !intakeSrc.includes('Say "Of course! Hold for just a moment while I connect you right now."') &&
       serverSrc.includes('Promise.resolve(this.geminiSession.sendClientContent') &&
       serverSrc.includes('const savedResumptionHandle = null;') &&
       serverSrc.includes('!sessionData.isFallbackResume') &&
       serverSrc.includes('completedFallbackLegs'),
-      'Source invariants verified: post-tool handoff audio gate, sync sendClientContent Promise.resolve guard, clean fallback session init, completedFallbackLegs tracking & SMS Cost Guard fallback exemption'
+      'Source invariants verified: post-tool handoff audio gate, single-script transfer guard, sync sendClientContent Promise.resolve guard, clean fallback session init, completedFallbackLegs tracking & SMS Cost Guard fallback exemption'
     );
 
     // =========================================================================
     // V2.1 AUDIT REGRESSION SUITE (G2P Email/Domain, Calendar Privacy & Alerts,
     // Auto-Goodbye/Solicitor Guards, Instant Transfer Bridge & Cornerstone Flow)
     // =========================================================================
-    const { applyG2pBrandLock, SPECIALIST_SUBAGENTS } = require('../services/roofingLexicon');
+    const { applyG2pBrandLock, normalizeRoofingTranscript, SPECIALIST_SUBAGENTS } = require('../services/roofingLexicon');
     const { SOLICITOR_KEYWORD_REGEX } = require('../services/vipDirectory');
 
     // 1. applyG2pBrandLock email & domain rewrites + tool output / Flash TTS G2P wiring
     const g2pSample = applyG2pBrandLock('Email info@rhiveconstruction.com or office@rhiveconstruction.com or visit https://rhiveconstruction.com for R-HIVE, rhive, and r-hive\'s quotes.');
     assert(
-      g2pSample.includes('info at Ar-hive construction dot com') &&
-      g2pSample.includes('office at Ar-hive construction dot com') &&
-      g2pSample.includes('Ar-hive construction dot com') &&
-      g2pSample.includes("Ar-hive's") &&
+      g2pSample.includes('info at Arr Hive construction dot com') &&
+      g2pSample.includes('office at Arr Hive construction dot com') &&
+      g2pSample.includes('Arr Hive construction dot com') &&
+      g2pSample.includes("Arr Hive's") &&
+      normalizeRoofingTranscript("Arr Hive's AI Roof Specialist") === "R-HIVE's AI Roof Specialist" &&
       !g2pSample.includes('@rhiveconstruction.com') &&
       !g2pSample.includes('https://rhiveconstruction.com') &&
       serverSrc.includes('applyG2pToToolOutput(result)') &&
       flashWhisperSrc.includes('applyG2pBrandLock'),
-      `applyG2pBrandLock converts info@/office@/domain & brand variants phonetically and wires tool outputs + Flash TTS whispers`
+      `applyG2pBrandLock converts info@/office@/domain & brand variants phonetically ("Arr Hive") and wires tool outputs + Flash TTS whispers`
     );
 
     // 2. Calendar privacy separation, specialist notifications, non-self-to-self staff SMS,
@@ -1187,7 +1191,7 @@ async function runTests() {
       durationSec: 20,
       turns: [
         { role: 'user', text: 'Hi, calling with a cold sales pitch for exclusive roofing leads.' },
-        { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Ar-hive construction dot com. Have a great day!' }
+        { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Arr Hive construction dot com. Have a great day!' }
       ]
     });
     const spokenViolations = (spokenQuarantineAudit.data.audit?.violations || []).map(v => v.id);
@@ -1195,7 +1199,7 @@ async function runTests() {
       spokenQuarantineAudit.status === 200 &&
       spokenQuarantineAudit.data.audit?.scamRobocallDetected === true &&
       !spokenViolations.includes('I-17'),
-      'Decisions Auditor I-17 accepts spoken "info at Ar-hive construction dot com" solicitor redirect'
+      'Decisions Auditor I-17 accepts spoken "info at Arr Hive construction dot com" solicitor redirect'
     );
 
     // 5. Instant chime-cued accept bridge ("You're now being connected to [Name]" + "di-ding!" chime + waitUrl="") + JustCall MICHAEL_TRANSFER_NUMBER routing lock

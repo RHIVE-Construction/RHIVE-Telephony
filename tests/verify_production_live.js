@@ -194,7 +194,7 @@ async function verifyProduction() {
     durationSec: 20,
     turns: [
       { role: 'user', text: 'Calling with a cold sales pitch for roofing leads.' },
-      { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Ar-hive construction dot com. Have a great day!' }
+      { role: 'assistant', text: 'Thanks for reaching out! All vendor proposals must be emailed to info at Arr Hive construction dot com. Have a great day!' }
     ]
   });
   const prodSpokenVIds = (prodSpokenQuarantine.data.audit?.violations || []).map(v => v.id);
@@ -204,7 +204,8 @@ async function verifyProduction() {
     prodSubagents.data.subagents.length === 5 &&
     prodSubagents.data.subagents.some(s => s.id === 'municipal_code_and_signs') &&
     prodSettings.status === 200 &&
-    prodSettings.data.systemInstruction.includes('this call is recorded for quality') &&
+    prodSettings.data.systemInstruction.toLowerCase().includes('this call is recorded for quality') &&
+    prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
     !prodSettings.data.systemInstruction.includes('on a recorded line') &&
     prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist") &&
     prodSettings.data.systemInstruction.includes('~1.08x–1.12x') &&

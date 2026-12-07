@@ -392,7 +392,7 @@ async function runSuite() {
 Return strict JSON only:
 {
   "verbatimTranscript": "exact words heard",
-  "pronouncedRLetterClearly": true or false (true if the speaker pronounces the letter R before hive like "R-hive's" / "Are-hive's", false if pronounced like "rive's" rhyming with five without the initial "ar" syllable),
+  "pronouncedRLetterClearly": true or false (true ONLY if the speaker clearly pronounces both separated syllables "R" + "hive's" / "Are" + "hive's"; FALSE if slurred or blurred into "Arv's", "Arb's", "Archives", or "Rive's"),
   "heardAiRoofSpecialist": true or false
 }`
         }

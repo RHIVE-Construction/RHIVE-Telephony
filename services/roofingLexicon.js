@@ -10,10 +10,10 @@
 
 const LEXICON_REPLACEMENTS = [
   // 1. Brand Phonetics ("R-hive" / "R-hive's" & G2P wire "Ar-hive" / "Ar-hive's" -> crisp "R-HIVE" written transcript)
-  { pattern: /\b(?:r[\s-]+hive'?s|ar[\s-]+hive'?s|are[\s-]+hive'?s|arhive'?s|archive'?s|rive'?s|rye[\s-]*hive'?s|ry[\s-]*hive'?s|re[\s-]*hive'?s)(?=\s+(?:ai\s+roof(?:ing)?|roof(?:ing)?|construction|project|specialist|team|certified))/gi, replacement: "R-HIVE's" },
-  { pattern: /\b(?:arhive|archive|r[\s-]+hive|ar[\s-]+hive|are[\s-]+hive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\s+(?:roofing|construction)\b/gi, replacement: 'R-HIVE Construction' },
-  { pattern: /\b(?:r-hive's|ar[\s-]+hive'?s|are[\s-]+hive'?s)\b/gi, replacement: "R-HIVE's" },
-  { pattern: /\b(?:r-hive|ar[\s-]+hive|are[\s-]+hive|arhive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\b/gi, replacement: 'R-HIVE' },
+  { pattern: /\b(?:r[\s-]+hive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s|arhive'?s|archive'?s|rive'?s|rye[\s-]*hive'?s|ry[\s-]*hive'?s|re[\s-]*hive'?s)(?=\s+(?:ai\s+roof(?:ing)?|roof(?:ing)?|construction|project|specialist|team|certified))/gi, replacement: "R-HIVE's" },
+  { pattern: /\b(?:arhive|archive|r[\s-]+hive|arr?[\s-]+hive|are[\s-]+hive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\s+(?:roofing|construction)\b/gi, replacement: 'R-HIVE Construction' },
+  { pattern: /\b(?:r[\s-]+hive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s)\b/gi, replacement: "R-HIVE's" },
+  { pattern: /\b(?:r[\s-]+hive|arr?[\s-]+hive|are[\s-]+hive|arhive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\b/gi, replacement: 'R-HIVE' },
 
   // 2. Roofing Materials & Engineering Systems
   { pattern: /\b(?:owens|owen'?s|owns)\s+(?:corning|cornering)\s+duration\s+flex\b/gi, replacement: 'Owens Corning Duration FLEX' },
@@ -132,17 +132,16 @@ const NON_BLOCKING_TOOL_SCHEDULING = {
 /**
  * Acoustic Wire Adapter (Grapheme-to-Phoneme Lock for Gemini 3.8 Live Native Audio):
  * Canonical UI/prompts stay "R-hive" / "R-hive's", while at the exact WebSocket wire
- * boundary into `gemini-3.8-live` (`Laomedeia`), bare `R-h` without a preceding vowel
- * letter triggers BPE onset merging (`/ɹaɪvz/` = "rives"). Injecting the minimal 2-char
- * closed vowel `Ar-hive` / `Ar-hive's` (without the silent `-e` drag of `Are`) forces
- * 100% deterministic 2-syllable `/ˈɑɹˌhaɪvz/` ("R-hive's") articulation on 8kHz PSTN.
+ * boundary into `gemini-3.8-live` (`Laomedeia`), `R-hive's` / `R Hive's` can slip into
+ * "rive's" and hyphenated `Ar-hive's` can elide into "Arv's"/"Archives". Space-separated
+ * double-r `Arr Hive` / `Arr Hive's` scored 3/3 verbatim `"R Hive's"` / `"R-Hive's"` on 8kHz PSTN.
  */
 function applyG2pBrandLock(text) {
   if (!text || typeof text !== 'string') return text || '';
   return text
-    .replace(/\b([a-z0-9._%+-]+)@rhiveconstruction\.com\b/gi, '$1 at Ar-hive construction dot com')
-    .replace(/\b(?:https?:\/\/)?(?:www\.)?rhiveconstruction\.com\b/gi, 'Ar-hive construction dot com')
-    .replace(/(\b)r-?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "Ar-hive's" : 'Ar-hive'));
+    .replace(/\b([a-z0-9._%+-]+)@rhiveconstruction\.com\b/gi, '$1 at Arr Hive construction dot com')
+    .replace(/\b(?:https?:\/\/)?(?:www\.)?rhiveconstruction\.com\b/gi, 'Arr Hive construction dot com')
+    .replace(/(\b)r-?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "Arr Hive's" : 'Arr Hive'));
 }
 
 module.exports = {
