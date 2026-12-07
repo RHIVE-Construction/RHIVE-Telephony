@@ -296,18 +296,23 @@ class JustCallCarrierAdapter extends CarrierAdapter {
       data = { raw: rawText };
     }
 
+    const statusLower = String(data.status || data.data?.status || '').toLowerCase();
+    const extractedId =
+      data.id ||
+      data.data?.id ||
+      (Array.isArray(data.data) ? data.data[0]?.id : null) ||
+      null;
     const okStatus =
       res.ok &&
-      (data.status === 'success' ||
-        data.status === 'sent' ||
-        data.status === 'queued' ||
-        Boolean(data.id || data.data?.id));
+      !data.error &&
+      statusLower !== 'error' &&
+      statusLower !== 'failed';
 
     if (!okStatus) {
       return {
         success: false,
         provider: 'justcall',
-        messageSid: data.id ? String(data.id) : null,
+        messageSid: extractedId ? String(extractedId) : null,
         status: 'failed',
         httpStatus: res.status,
         code: `HTTP_${res.status}`,
@@ -319,7 +324,7 @@ class JustCallCarrierAdapter extends CarrierAdapter {
     return {
       success: true,
       provider: 'justcall',
-      messageSid: String(data.id || data.data?.id || ''),
+      messageSid: extractedId ? String(extractedId) : null,
       status: data.status || 'sent',
       httpStatus: res.status,
       raw: data

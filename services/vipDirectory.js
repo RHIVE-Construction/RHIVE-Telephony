@@ -798,6 +798,21 @@ function evaluateTransferAttempt({
   };
 }
 
+function extractInvoiceNumberFromText(text = '') {
+  const match = String(text || '').match(
+    /\b(?:invoice|inv\.?|p\.?o\.?|bill|ticket|ref(?:erence)?)(?:\s+(?:number|num|no\.?))?(?:\s*[:#-]|\s+)([a-z0-9-]*\d[a-z0-9-]*)\b/i
+  );
+  return match && match[1] ? match[1].trim() : '';
+}
+
+function sanitizeInvoiceNumber(raw = '') {
+  const cleaned = String(raw || '').replace(/^#/, '').trim();
+  if (!cleaned || cleaned.length > 32) return '';
+  if (/^(?:none|n\/?a|inquiry|general|unknown|invoicing|billing)$/i.test(cleaned)) return '';
+  if (!/\d/.test(cleaned)) return '';
+  return cleaned;
+}
+
 module.exports = {
   COMMERCIAL_VIP_SEEDS,
   INTERNAL_TEST_PHONES,
@@ -809,5 +824,7 @@ module.exports = {
   normalizeMatchText,
   levenshteinDistance,
   fuzzyTokenMatch,
-  evaluateTransferAttempt
+  evaluateTransferAttempt,
+  extractInvoiceNumberFromText,
+  sanitizeInvoiceNumber
 };

@@ -18,6 +18,7 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
   const recentInboundCallerLegs = new Map();
   const outboundScreeningSids = new Map();
   const callerDisconnectedSids = new Set();
+  const preHoldContexts = new Map();
 
   function addBounded(set, val, max = 300) {
     if (!val) return;
@@ -171,6 +172,38 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     return false;
   }
 
+  function savePreHoldContext(callSid, { turns = [], sessionMeta = {} } = {}) {
+    if (!callSid) return;
+    const payload = {
+      turns: Array.isArray(turns) ? turns.slice(-40) : [],
+      sessionMeta: { ...(sessionMeta || {}) },
+      savedAt: Date.now()
+    };
+    setBounded(preHoldContexts, callSid, payload, 250);
+    mirrorToFirestore(callSid, {
+      preHoldTurns: payload.turns,
+      preHoldSessionMeta: payload.sessionMeta,
+      hasTransferPreHold: true
+    }).catch(() => {});
+  }
+
+  async function getPreHoldContext(callSid) {
+    if (!callSid) return null;
+    const mem = preHoldContexts.get(callSid);
+    if (mem) return mem;
+    const remote = await readFromFirestore(callSid);
+    if (remote && (Array.isArray(remote.preHoldTurns) || remote.preHoldSessionMeta || remote.hasTransferPreHold)) {
+      const restored = {
+        turns: Array.isArray(remote.preHoldTurns) ? remote.preHoldTurns : [],
+        sessionMeta: remote.preHoldSessionMeta || {},
+        savedAt: Date.now()
+      };
+      setBounded(preHoldContexts, callSid, restored, 250);
+      return restored;
+    }
+    return null;
+  }
+
   function cleanupExpired() {
     const now = Date.now();
     for (const [k, v] of recentSmsRouting.entries()) {
@@ -181,6 +214,9 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     }
     for (const [k, v] of recentInboundCallerLegs.entries()) {
       if (now - (v.timestamp || 0) > 60000) recentInboundCallerLegs.delete(k);
+    }
+    for (const [k, v] of preHoldContexts.entries()) {
+      if (now - (v.savedAt || 0) > 7200000) preHoldContexts.delete(k);
     }
   }
 
@@ -193,6 +229,7 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     recentInboundCallerLegs,
     outboundScreeningSids,
     callerDisconnectedSids,
+    preHoldContexts,
     persistTransferRuntimeState: mirrorToFirestore,
     readTransferRuntimeState: readFromFirestore,
     markTransferAccepted,
@@ -208,6 +245,8 @@ function createRuntimeStateStore({ initFirestore, safeUpsert, isSyntheticCallSid
     getOutboundScreeningSid,
     markCallerDisconnected,
     isCallerDisconnected,
+    savePreHoldContext,
+    getPreHoldContext,
     cleanupExpired
   };
 }

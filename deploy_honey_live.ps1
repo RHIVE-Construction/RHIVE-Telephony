@@ -50,6 +50,24 @@ if (Test-Path $dwdSaPath) {
     $envPairs += "GOOGLE_WORKSPACE_DWD_SA_BASE64=$dwdB64"
     Write-Host "  [OK] Loaded GOOGLE_WORKSPACE_DWD_SA_BASE64 in memory ($($dwdBytes.Length) bytes)." -ForegroundColor Green
 }
+
+# Sync Work Gmail OAuth token (michael@rhiveconstruction.com) in memory (never committed or printed)
+$workTokenPath = "C:\Users\mjrob\.gemini\antigravity-ide\playground\Antigravity-OS\auth\work_token.json"
+$workCredsPath = "C:\Users\mjrob\.gemini\antigravity-ide\playground\Antigravity-OS\auth\credentials.json"
+if ((Test-Path $workTokenPath) -and (Test-Path $workCredsPath)) {
+    $wt = Get-Content $workTokenPath -Raw | ConvertFrom-Json
+    $wc = Get-Content $workCredsPath -Raw | ConvertFrom-Json
+    $cw = if ($wc.installed) { $wc.installed } elseif ($wc.web) { $wc.web } else { $wc }
+    $mergedObj = [ordered]@{
+        client_id     = if ($wt.client_id) { $wt.client_id } else { $cw.client_id }
+        client_secret = if ($wt.client_secret) { $wt.client_secret } else { $cw.client_secret }
+        refresh_token = $wt.refresh_token
+    }
+    $mergedJson = $mergedObj | ConvertTo-Json -Compress
+    $gmailB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($mergedJson))
+    $envPairs += "RHIVE_GMAIL_TOKEN_BASE64=$gmailB64"
+    Write-Host "  [OK] Loaded RHIVE_GMAIL_TOKEN_BASE64 (michael@rhiveconstruction.com) in memory." -ForegroundColor Green
+}
 $syncKeys = @(
     "PROJECT_ID",
     "GEMINI_API_KEY",
@@ -66,6 +84,8 @@ $syncKeys = @(
     "TWILIO_TWIML_APP_SID"
 )
 
+$resolvedMichaelCell = "+18014491451"
+$hasExplicitTransfer = $false
 Get-Content ".env" | ForEach-Object {
     $line = $_.Trim()
     if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
@@ -74,8 +94,13 @@ Get-Content ".env" | ForEach-Object {
         $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
         if ($syncKeys -contains $k -and $v) {
             $envPairs += "$k=$v"
+            if ($k -eq "MICHAEL_CELL") { $resolvedMichaelCell = $v }
+            if ($k -eq "MICHAEL_TRANSFER_NUMBER") { $hasExplicitTransfer = $true }
         }
     }
+}
+if (-not $hasExplicitTransfer) {
+    $envPairs += "MICHAEL_TRANSFER_NUMBER=$resolvedMichaelCell"
 }
 
 $updateEnvArg = "^@^" + ($envPairs -join "@")

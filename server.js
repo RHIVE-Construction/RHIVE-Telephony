@@ -40,6 +40,8 @@ const {
   getVipDirectorySummary,
   cleanPhone10,
   evaluateTransferAttempt,
+  extractInvoiceNumberFromText,
+  sanitizeInvoiceNumber,
   SOLICITOR_KEYWORD_REGEX: IMPORTED_SOLICITOR_KEYWORD_REGEX
 } = require('./services/vipDirectory');
 
@@ -103,7 +105,9 @@ const {
 } = require('./prompts/honeyIntake');
 const {
   FLASH_TTS_MODEL,
+  configureWhisperStore,
   getWhisperClip,
+  getWhisperClipAsync,
   getWhisperClipId,
   synthesizeHoneyWhisperClip
 } = require('./services/flashTtsWhisper');
@@ -308,7 +312,7 @@ function generateTwilioVoiceToken({ accountSid, apiKeySid, apiSecret, identity, 
 const PORT = process.env.PORT || 8080;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const MICHAEL_CELL = process.env.MICHAEL_CELL || '+18014491451';
-const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || '+18019284434';
+const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || MICHAEL_CELL;
 const KARA_CELL = process.env.KARA_CELL || '+18014410024';
 const TWILIO_NUMBER = process.env.TWILIO_PHONE_NUMBER || '+18398676637';
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || '';
@@ -461,6 +465,7 @@ const {
 
 // Initial firestore bootstrap
 initFirestore();
+configureWhisperStore({ initFirestore, safeUpsert });
 // Non-blocking initial warmup of VIP Commercial & Residential Drive / Contacts directory
 setTimeout(() => {
   syncVipDirectory({ driveClient, fetchGoogleContacts, initFirestore }).catch(() => {});
@@ -1733,8 +1738,12 @@ async function sendExecutiveSummarySms(body) {
         body: cleanBody,
         metadata: { source: 'executive_summary_sms' }
       });
-      if (routed && routed.success) {
+      if (routed && (routed.success || (routed.httpStatus >= 200 && routed.httpStatus < 300))) {
         console.log(`[Executive Summary SMS] Delivered via carrierRouter (${routed.provider}) to Main Line feed (435-417-6637)`);
+        return routed;
+      }
+      if (routed && routed.code && !['JUSTCALL_CREDENTIALS_MISSING', 'ADAPTER_NOT_FOUND'].includes(routed.code)) {
+        console.warn(`[Executive Summary SMS] Carrier router attempt did not succeed (${routed.code}: ${routed.error || 'unknown'}); skipping duplicate dispatch.`);
         return routed;
       }
     }
@@ -1765,7 +1774,11 @@ async function sendStaffAlertSms(toNumber, body, source = 'staff_alert') {
         body: cleanBody,
         metadata: { source }
       });
-      if (routed && routed.success) return routed;
+      if (routed && (routed.success || (routed.httpStatus >= 200 && routed.httpStatus < 300))) return routed;
+      if (routed && routed.code && !['JUSTCALL_CREDENTIALS_MISSING', 'ADAPTER_NOT_FOUND'].includes(routed.code)) {
+        console.warn(`[Staff Alert SMS] Carrier router attempt did not succeed (${routed.code}: ${routed.error || 'unknown'}); skipping duplicate dispatch.`);
+        return routed;
+      }
     } catch (_) {}
   }
   const jcRes = await sendJustCallSms({
@@ -2688,6 +2701,7 @@ function formatAcronymsForTts(text = '') {
     .replace(/\bACS\b/g, 'A C S')
     .replace(/\bABC\b/g, 'A B C')
     .replace(/\bSRS\b/g, 'S R S')
+    .replace(/\bRSU\b/gi, 'R S U')
     .replace(/\bTPO\b/gi, 'T P O')
     .replace(/\bHOA\b/gi, 'H O A')
     .replace(/\bPO\b/g, 'P O')
@@ -2762,6 +2776,7 @@ async function executeSpecialistTextRequest(params) {
     companyName = '',
     invoiceNumber = '',
     reason = 'Accounts & Operations Inquiry',
+    additionalDetails = '',
     targetSpecialist = 'Kara Robinson',
     targetEntity = 'our operations team',
     departmentLabel = 'our operations team',
@@ -2772,7 +2787,9 @@ async function executeSpecialistTextRequest(params) {
   const isGenericCaller = !callerName || /^(Direct Caller|VIP Caller|Customer|Caller|Unknown|there)$/i.test(String(callerName).trim());
   const safeCallerName = !isGenericCaller ? String(callerName).trim() : 'there';
   const safePhone = customerPhone || 'Unknown';
+  const cleanInvoice = sanitizeInvoiceNumber(invoiceNumber);
   const safeReason = reason || 'Inquiry';
+  const cleanAdditional = String(additionalDetails || '').trim();
   const cleanCustomerTopic = sanitizeCustomerFacingTopic(safeReason);
   const safeCompany = companyName ? ` with ${companyName}` : '';
   const isKara = /kara|carrie|cara/i.test(targetSpecialist || '');
@@ -2798,19 +2815,20 @@ async function executeSpecialistTextRequest(params) {
     }
   }
 
-  console.log(`[Request Specialist Text] Urgent text request received for ${targetSpecialist} (${departmentLabel}) from ${safeCallerName}${safeCompany} (${safePhone}) regarding "${safeReason}"${invoiceNumber ? ' (Invoice #' + invoiceNumber + ')' : ''}`);
+  console.log(`[Request Specialist Text] Urgent text request received for ${targetSpecialist} (${departmentLabel}) from ${safeCallerName}${safeCompany} (${safePhone}) regarding "${safeReason}"${cleanInvoice ? ' (Invoice #' + cleanInvoice + ')' : ''}`);
 
   // 1. Urgent SMS alert directly to specialist's personal mobile cell from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
-  const invoiceLine = invoiceNumber ? `\n📄 Invoice: #${invoiceNumber}` : '';
-  const alertMsg = `🚨 URGENT TEXT REQUEST FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 ${isGenericCaller ? 'Caller' : safeCallerName}${safeCompany} (${safePhone})${invoiceLine}\n📋 Topic: ${safeReason}\n⚡ Caller requested: Please text them back directly on this cell as soon as possible.`;
+  const invoiceLine = cleanInvoice ? `\n📄 Invoice: #${cleanInvoice}` : '';
+  const detailsLine = cleanAdditional ? `\n📝 Extra Details: ${cleanAdditional}` : '';
+  const alertMsg = `🚨 URGENT TEXT REQUEST FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 ${isGenericCaller ? 'Caller' : safeCallerName}${safeCompany} (${safePhone})${invoiceLine}\n📋 Topic: ${safeReason}${detailsLine}\n⚡ Caller requested: Please text them back directly as soon as possible.`;
   sendStaffAlertSms(specialistCell, alertMsg, 'executeSpecialistTextRequest').catch(e => {
     console.warn('[Specialist Text Alert SMS Warning]', e.message);
   });
 
   // 2. Clean, natural, human interactive SMS to caller via JustCall 10DLC (ZERO internal VIP metadata)
   if (safePhone && !isSimulationOrTest(safePhone) && safePhone !== 'Unknown') {
-    const topicPhrase = (invoiceNumber && !cleanCustomerTopic.toLowerCase().includes(invoiceNumber.toLowerCase()))
-      ? `${cleanCustomerTopic} (Invoice #${invoiceNumber})`
+    const topicPhrase = (cleanInvoice && !cleanCustomerTopic.toLowerCase().includes(cleanInvoice.toLowerCase()))
+      ? `${cleanCustomerTopic} (Invoice #${cleanInvoice})`
       : cleanCustomerTopic;
     const callerConfirmMsg = topicPhrase === 'your call'
       ? `Hi ${safeCallerName}, this is ${resolvedSenderTitle}. Thanks for reaching out—feel free to text me back right here with what you need, or let me know when works best for a quick call!`
@@ -2822,14 +2840,14 @@ async function executeSpecialistTextRequest(params) {
       senderTitle: resolvedSenderTitle,
       departmentLabel,
       callerName: safeCallerName,
-      invoiceNumber
+      invoiceNumber: cleanInvoice
     });
   }
 
   // 3. Priority Google Chat Card tagged for the specialist & department
   if (!params.skipChatAlert) {
     postGoogleChat(
-      `<b>📱 Immediate Text Message Requested for ${escapeXml(targetEntity)}!</b><br>👤 Caller: <b>${escapeXml(safeCallerName)}</b> (${escapeXml(safePhone)})<br>🏢 Company: <b>${escapeXml(companyName || 'N/A')}</b><br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}🏢 Department: <b>${escapeXml(departmentLabel)}</b><br>📋 Regarding: <b>${escapeXml(safeReason)}</b><br>⚡ <i>Caller requested ${escapeXml(targetEntity)} message them now via text ASAP.</i>`,
+      `<b>📱 Immediate Text Message Requested for ${escapeXml(targetEntity)}!</b><br>👤 Caller: <b>${escapeXml(safeCallerName)}</b> (${escapeXml(safePhone)})<br>🏢 Company: <b>${escapeXml(companyName || 'N/A')}</b><br>${cleanInvoice ? `📄 Invoice: <b>#${escapeXml(cleanInvoice)}</b><br>` : ''}🏢 Department: <b>${escapeXml(departmentLabel)}</b><br>📋 Regarding: <b>${escapeXml(safeReason)}</b><br>${cleanAdditional ? `📝 Extra Details: <b>${escapeXml(cleanAdditional)}</b><br>` : ''}⚡ <i>Caller requested ${escapeXml(targetEntity)} message them now via text ASAP.</i>`,
       `📱 Urgent Text Message Requested for ${targetEntity}`
     );
   }
@@ -2841,6 +2859,7 @@ async function executeSpecialistTextRequest(params) {
     senderTitle: resolvedSenderTitle,
     callerName: safeCallerName,
     phone: safePhone,
+    additionalDetails: cleanAdditional || null,
     message: `Urgent text alert sent to ${targetSpecialist}. Interactive confirmation SMS dispatched to caller.`
   };
 }
@@ -3217,20 +3236,51 @@ function buildScreenWhisperSpokenText({
   reason = 'their call',
   vipNote = '',
   phoneClausePlain = '',
-  isAfterHours = false
+  isAfterHours = false,
+  followUpOnly = false
 }) {
   const cleanCaller = formatAcronymsForTts(callerName);
   const companyPart = companyName ? ` with ${formatAcronymsForTts(companyName)}` : '';
-  const invoicePart = (invoiceNumber && invoiceNumber.toLowerCase() !== 'inquiry') ? `, regarding invoice number ${invoiceNumber}` : '';
-  const projectPart = (propertyAddress && propertyAddress !== 'None' && propertyAddress !== 'Property on file')
-    ? `, regarding project at ${formatAcronymsForTts(propertyAddress)}`
-    : '';
-  const trimmedReason = String(reason || '').trim();
-  const cleanReason = formatAcronymsForTts(trimmedReason);
-  const reasonPart = (trimmedReason && !/^(your call|their call)$/i.test(trimmedReason)) ? ` for ${cleanReason}` : '';
+  const safeInv = sanitizeInvoiceNumber(invoiceNumber);
+  const invoicePart = safeInv ? `, regarding invoice ${safeInv}` : '';
+
+  const rawProp = String(propertyAddress || '').trim();
+  const hasRealProp = Boolean(rawProp && !/^(none|property on file|n\/?a)$/i.test(rawProp));
+  const rawReason = String(reason || '').trim();
+  const hasRealReason = Boolean(rawReason && !/^(your call|their call|a direct transfer request|general inquiry)$/i.test(rawReason));
+
+  const cleanProp = hasRealProp ? formatAcronymsForTts(rawProp) : '';
+  const cleanReason = hasRealReason ? formatAcronymsForTts(rawReason) : '';
+
+  // Deduplicate property vs reason so "RSU project invoicing" never repeats "RSU project" twice
+  let aboutPart = '';
+  if (hasRealReason && hasRealProp) {
+    const rLow = rawReason.toLowerCase();
+    const pLow = rawProp.toLowerCase();
+    if (rLow.includes(pLow)) {
+      aboutPart = ` about ${cleanReason}`;
+    } else if (pLow.includes(rLow)) {
+      aboutPart = ` about ${cleanProp}`;
+    } else {
+      aboutPart = ` about ${cleanReason} at ${cleanProp}`;
+    }
+  } else if (hasRealReason) {
+    aboutPart = ` about ${cleanReason}`;
+  } else if (hasRealProp) {
+    aboutPart = ` about ${cleanProp}`;
+  }
+
   const vipPart = vipNote ? ` ${formatAcronymsForTts(vipNote)}` : '';
-  const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
-  return `Hi ${targetFirstName}! Honey here with R hive. ${callLeadIn} ${cleanCaller}${companyPart}${invoicePart}${projectPart}${reasonPart}.${vipPart}${phoneClausePlain} Say connect or press 1, or say reject or press 2.`;
+  const tailPrompt = isAfterHours
+    ? 'Say accept or press 1 to take it, or say reject or press 2 to send them to callback options.'
+    : 'Say accept or press 1, or say reject or press 2.';
+
+  if (followUpOnly) {
+    return `That's ${cleanCaller}${companyPart}${invoicePart}${aboutPart}.${vipPart}${phoneClausePlain} ${tailPrompt}`.replace(/\s+/g, ' ').trim();
+  }
+  const leadIn = isAfterHours ? 'I have an after-hours call from' : "I've got";
+  const lineClause = isAfterHours ? '' : ' on the line';
+  return `Hey ${targetFirstName}, it's Honey—${leadIn} ${cleanCaller}${companyPart}${lineClause}${aboutPart}${invoicePart}.${vipPart}${phoneClausePlain} ${tailPrompt}`.replace(/\s+/g, ' ').trim();
 }
 
 // Periodic unreferenced TTL pruning for telephony state (prevents serverless memory bloat)
@@ -3563,10 +3613,21 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     }
 
     try {
-      const isTradeOrAdmin = sessionData.leadType === 'Trade Partner / Administrative Transfer' ||
+      const isTradeOrAdmin = !sessionData.inspectionBooked && !sessionData.isQuoteVerified && (
+                             sessionData.leadType === 'Trade Partner / Administrative Transfer' ||
                              sessionData.isTransfer ||
+                             sessionData.wasTransferredBeforeFallback ||
+                             sessionData.isFallbackResume ||
+                             sessionData.isTextRequested ||
+                             sessionData.isConsultation ||
+                             sessionData.isNoteTaken ||
                              sessionData.selection === '5' ||
-                             (conversationTurns && conversationTurns.some(t => /kara|carrie|cara|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text)));
+                             (conversationTurns && conversationTurns.some(t => /kara|carrie|cara|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text))));
+
+      const summarySpecialist = sessionData.targetSpecialist || (sessionData.selection === '5' ? 'Kara Robinson' : 'Michael Robinson');
+      const summaryDisposition = sessionData.isTextRequested
+        ? 'Direct text thread requested & dispatched'
+        : (sessionData.isConsultation ? '15-minute callback scheduled' : (sessionData.isNoteTaken ? 'Follow-up note captured' : 'Direct transfer handled'));
 
       let summaryPrompt = '';
       if (isScamRobocall) {
@@ -3574,20 +3635,22 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       } else if (hasZeroCallerSpeech) {
         summaryText = `### 📞 Short / Silent Inbound Call (No Caller Speech Captured)\n- **Caller Phone:** ${callerPhone}\n- **Duration:** ${callDurationSec}s | **STIR/SHAKEN:** ${sessionData.stirVerstat || 'unknown'}\n- **Notes:** Caller disconnected before speaking or audio was silent. Zero roofing defaults fabricated; executive SMS suppressed for sub-12s silent hangup.`;
       } else if (isTradeOrAdmin) {
-        summaryPrompt = 'Analyze this inbound trade partner / billing / administrative phone conversation at RHIVE Construction.\n' +
-          'STRICT GROUNDING RULE: Cite ONLY facts explicitly stated in the transcript. Write "Not Stated" for any missing field.\n' +
+        const safeInv = sanitizeInvoiceNumber(sessionData.invoiceNumber || '');
+        summaryPrompt = 'Analyze this inbound trade partner / billing / administrative / direct transfer phone conversation at RHIVE Construction.\n' +
+          'STRICT GROUNDING RULE: Cite ONLY facts explicitly stated in the transcript or call context. Write "Not Stated" for any missing field. Do NOT invent residential roofing/solar/decking inspection checklists.\n' +
           'Caller Phone: ' + callerPhone + '\n' +
-          'Caller Name: ' + (sessionData.callerName || 'Unknown') + '\n' +
+          'Caller Name: ' + (sessionData.callerName || sessionData.customerName || 'Unknown') + '\n' +
           'Company Name: ' + (sessionData.companyName || 'Not Stated') + '\n' +
-          'Transfer Target: ' + (sessionData.targetSpecialist || 'Kara Robinson (Operations / AP & AR)') + '\n' +
-          'Selection: Option ' + (sessionData.selection || '5') + ' (' + (sessionData.selectionLabel || 'Billing & Operations') + ')\n' +
+          'Project / Topic: ' + (sessionData.verifiedAddress || sessionData.transferReason || 'Not Stated') + '\n' +
+          'Invoice / Ref #: ' + (safeInv || 'Not Stated') + '\n' +
+          'Transfer Target: ' + summarySpecialist + ' (' + (sessionData.departmentLabel || 'Direct Request') + ')\n' +
+          'Outcome / Disposition: ' + summaryDisposition + '\n' +
           'Turns:\n' + transcriptText + '\n\n' +
-          'Output a clean Markdown administrative dossier with:\n' +
-          '1. Executive Administrative Summary\n' +
-          '2. Caller & Company Identity (Contact Name, Company / Organization, Direct Callback Phone, Project / Invoice Referenced)\n' +
-          '3. Specific Invoicing & Accounts Payable / Receivable Details (Invoice numbers, payment status, questions)\n' +
-          '4. Transfer Status (Routed specialist & disposition)\n' +
-          '5. Priority Action Items for Kara Robinson / Executive Team';
+          'Output a clean, concise Markdown administrative dossier with:\n' +
+          '1. Executive Administrative Summary (who called, who they asked for, what outcome occurred)\n' +
+          '2. Caller & Project Identity (Contact Name, Company, Direct Phone, Project / Invoice Referenced)\n' +
+          '3. Key Conversation & Request Details (specific questions, notes, callback/text outcome)\n' +
+          '4. Priority Action Items for ' + summarySpecialist + (summarySpecialist.includes('Michael') ? ' & Kara Robinson' : '');
       } else {
         summaryPrompt = 'Analyze this inbound roofing phone conversation at RHIVE Construction.\n' +
           'STRICT GROUNDING RULE: Cite ONLY facts explicitly stated by the caller. NEVER invent roof layers, shingle brands, addresses, or DISC profiles if not supported by caller speech; output "Not Stated" for omitted fields.\n' +
@@ -4840,22 +4903,22 @@ async function executeInspectionBooking(params) {
 // ============================================================================
 const DYNAMIC_GREETINGS = {
   direct_switchboard: [
-    "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist—this call is recorded for quality. How may I assist you today?"
   ],
   '1': [
-    "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"
+    "Hi! This is Honey, R-hive's AI Roof Specialist—this call is recorded for quality. How may I assist you today?"
   ],
   '2': [
-    "Hi! This is Honey on a recorded line, R-hive's emergency dispatch—where is the active leak located?"
+    "Hi! This is Honey with R-hive Emergency Dispatch—this call is recorded for quality. Where is the active leak located?"
   ],
   '3': [
-    "Hi! This is Honey on a recorded line with R-hive Commercial—how can I assist with your property today?"
+    "Hi! This is Honey with R-hive Commercial—this call is recorded for quality. How can I assist with your property today?"
   ],
   '4': [
-    "Hi! This is Honey on a recorded line with R-hive Storm Restoration—how can I assist with your claim today?"
+    "Hi! This is Honey with R-hive Storm Restoration—this call is recorded for quality. How can I assist with your claim today?"
   ],
   '5': [
-    "Hi! This is Honey on a recorded line with R-hive Operations—how may I direct your call today?"
+    "Hi! This is Honey with R-hive Operations—this call is recorded for quality. How may I direct your call today?"
   ]
 };
 
@@ -4867,8 +4930,8 @@ const AGENT_PROFILES = {
     name: 'Honey Intake Specialist',
     version: '2.0.0',
     voice: 'Laomedeia',
-    speed: 1.15,
-    tone: 'smiling_high_energy',
+    speed: 1.1,
+    tone: 'light_warm_friendly',
     bargeInThreshold: 2200,
     systemInstruction: HONEY_CORE_SYSTEM_INSTRUCTION,
     tools: [
@@ -5154,9 +5217,10 @@ const AGENT_PROFILES = {
                 customerPhone: { type: 'STRING', description: 'Caller cell phone number to receive the text.' },
                 companyName: { type: 'STRING', description: 'Company or business name if applicable.' },
                 reason: { type: 'STRING', description: 'Specific invoice, project, or topic the caller needs addressed.' },
+                additionalDetails: { type: 'STRING', description: 'Any extra details, questions, or context the caller asked to add to the message.' },
                 targetSpecialist: { type: 'STRING', enum: ['kara', 'michael'], description: 'Assigned specialist: "kara" or "michael".' },
                 targetEntity: { type: 'STRING', description: 'Department label or requested person name to display.' },
-                invoiceNumber: { type: 'STRING', description: 'Specific invoice, PO, or reference number if applicable.' }
+                invoiceNumber: { type: 'STRING', description: 'Specific numeric/alphanumeric invoice, PO, or reference number if explicitly stated (leave empty if none).' }
               },
               required: ['callerName']
             }
@@ -5578,11 +5642,13 @@ class CallSession {
           honeyAudioChunksSent: Math.max(1, this.honeyAudioChunksSent || 0),
           firstAudioLatencyMs: this.firstAudioLatencyMs,
           hangupReason: this.hangupReason || 'customer_goodbye',
+          isFallbackResume: Boolean(this.isFallbackResume),
           closedAt: Date.now()
         };
-        setBoundedMap(completedCallSessions, this.callSid, completionRecord, 150);
         if (this.isFallbackResume) {
           setBoundedMap(completedFallbackLegs, this.callSid, completionRecord, 150);
+        } else {
+          setBoundedMap(completedCallSessions, this.callSid, completionRecord, 150);
         }
       }
       await terminateTwilioCall(this.callSid);
@@ -5817,7 +5883,7 @@ class CallSession {
         const specParam = isKara ? 'kara' : 'michael';
         const safeCallerArg = hasKnownName ? rawKnownName : 'Customer';
 
-        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, feminine, warm Utah executive-professional energy, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
+        triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, bright, genuinely friendly, warm Utah executive-professional energy, natural contractions, and a smooth, upbeat conversational pace (~1.08x–1.12x). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling R-hive", "Thank you for calling", or "Hi! This is Honey! R-hive's AI Roof Specialist"!\n` +
           `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver Step 1 as ONE crisp choice-first question (<=30 words) and WAIT for the caller's choice before asking for extra details!\n` +
           (hasKnownName || knownProperty
             ? `CALLER IDENTITY & PROJECT PRE-VERIFIED (PRIVATE — NEVER ANNOUNCE "VIP", "VIP PROTOCOL", OR INTERNAL TAGS): Name: "${rawKnownName || 'Caller'}", Phone: "${this.callerPhone}", Company: "${this.sessionData.companyName || 'N/A'}", Property/Project: "${knownProperty || 'N/A'}", Topic: "${knownTopic}", Invoice/PO: "${this.sessionData.invoiceNumber || 'N/A'}".\nCRITICAL DIRECTIVE: DO NOT ask for their name, phone number, property, project, invoice number, or company again!\n`
@@ -5827,7 +5893,7 @@ class CallSession {
           'STEP 2 — CONFIRM CHOSEN OPTION FIRST, THEN ASK FOR EXTRA DETAILS:\n' +
           '- OPTION A (Text you now):\n' +
           '  1. Confirm their choice FIRST (e.g., "I\'ll get that text sent right over for you.") and ask: "Are there any other details you\'d like me to add to the message?"\n' +
-          `  2. After they reply, call "request_kara_text" with callerName="${safeCallerArg}", customerPhone="${this.callerPhone}", companyName="${this.sessionData.companyName || ''}", invoiceNumber="${this.sessionData.invoiceNumber || ''}", reason="${knownTopic}", targetSpecialist="${specParam}", targetEntity="${targetEntity}".\n` +
+          `  2. After they reply, call "request_kara_text" with callerName="${safeCallerArg}", customerPhone="${this.callerPhone}", companyName="${this.sessionData.companyName || ''}", invoiceNumber="${this.sessionData.invoiceNumber || ''}", reason="${knownTopic}", additionalDetails=<any extra details the caller shared, or empty if none>, targetSpecialist="${specParam}", targetEntity="${targetEntity}".\n` +
           `  3. Confirm the text has been started from ${targetEntity}, then proceed to Step 3.\n` +
           '- OPTION B (Follow up when free / back in, or leave a message):\n' +
           '  1. Confirm their choice FIRST (e.g., "I\'ll make sure they follow up with you right away.") and ask: "Are there any other details you\'d like me to add to the message?"\n' +
@@ -5849,11 +5915,11 @@ class CallSession {
           '- Zero laughter/chuckles; zero banned words ("help", "happy to", "VIP", "concierge").';
       } else {
         triggerPrompt = 'A caller has just connected directly to your executive desk at R-hive Construction.\n' +
-          'Deliver your opening greeting immediately with a light, feminine, genuinely bubbly smiling voice, natural contractions, and a lively, crisp conversational pace (~1.12x–1.15x—brisk, energetic, and effortless with zero slow dragging pauses):\n' +
+          'Deliver your opening greeting immediately with a light, bright, genuinely friendly, warm smiling voice, natural contractions, and an upbeat, smooth conversational pace (~1.08x–1.12x—effortless warmth with zero stiff or rushing pauses):\n' +
           '"' + chosenGreeting + '"\n' +
           'ACOUSTIC & PROSODY RULES:\n' +
           '- PRONUNCIATION LOCK: Pronounce "Ar-hive" (/ˈɑɹˌhaɪv/) and possessive "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s. Your official concise title is strictly "AI Roof Specialist".\n' +
-          '- Light, feminine, bubbly, brisk warmth—smiling naturally through the phone (never slow, stiff, flat, or robotic).\n' +
+          '- Light, bright, genuinely warm, friendly tone—smiling naturally through the phone (never heavy, rushed, flat, or robotic).\n' +
           '- ZERO NAME-DROPPING: Never say "Michael" or "Kara" in your opening greeting.\n' +
           '- STRICTLY BANNED WORDS: NEVER say "help", "happy to", "happy to help", "we are happy", "VIP", "VIP protocol", or "fast-pass". Deliver the exact greeting above naturally.\n' +
           '- STRICTLY NO laughter, giggles, chuckles, or audible "haha" sounds.';
@@ -6848,16 +6914,13 @@ class CallSession {
           .join(' ');
         const rawCallerName = (args?.callerName || this.sessionData.callerName || this.sessionData.customerName || '').trim();
         let companyName = (args?.companyName || args?.vendorName || this.sessionData.companyName || '').trim();
-        let invoiceNumber = (args?.invoiceNumber || this.sessionData.invoiceNumber || '').trim();
+        let invoiceNumber = sanitizeInvoiceNumber(args?.invoiceNumber) || sanitizeInvoiceNumber(this.sessionData.invoiceNumber);
         let propertyAddress = (args?.propertyAddress || this.sessionData.verifiedAddress || '').trim();
         const rawReason = (args?.reason || this.sessionData.transferReason || '').trim();
 
-        // Dynamically extract invoice number if not explicitly in args
+        // Strictly extract numeric/alphanumeric invoice or PO numbers (never partial words like "invoicing" -> "oicing")
         if (!invoiceNumber) {
-          const invMatch = `${rawReason} ${propertyAddress}`.match(/\b(?:invoice|inv|po|bill|ticket|ref)\s*(?:#|num|number|no\.?)?\s*([a-z0-9-]+)\b/i);
-          if (invMatch) {
-            invoiceNumber = invMatch[1];
-          }
+          invoiceNumber = extractInvoiceNumberFromText(`${rawReason} ${propertyAddress} ${callerSpokenText}`);
         }
 
         // 1. SILENT VIP COMMERCIAL ACCOUNT & KNOWN CUSTOMER FAST-PASS + STIR/SHAKEN HARDENING (checked FIRST so verified VIPs like ABC/SRS/UNPHC are NEVER falsely blocked by keyword filters)
@@ -6962,14 +7025,14 @@ class CallSession {
             /kara|carrie|cara|billing|payable|receivable|invoice|subcontractor|vendor|unphc|utah nonprofit|order|supplier|material|customer service/i.test(`${reason} ${companyName} ${callerSpokenText}`)
           ));
         const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
-        const targetCell = isKara
-          ? KARA_CELL
-          : (cleanPhone10(this.callerPhone) === cleanPhone10(MICHAEL_TRANSFER_NUMBER) ? MICHAEL_CELL : MICHAEL_TRANSFER_NUMBER);
+        const targetCell = isKara ? KARA_CELL : MICHAEL_TRANSFER_NUMBER;
 
         // Determine specific department name
         let departmentLabel = args?.departmentName;
         if (!departmentLabel) {
-          if (/order|supplier|material|delivery|deliveries|shingle|tpo|underlayment/i.test(reason)) {
+          if (explicitMichael && !isKara) {
+            departmentLabel = 'our project design team';
+          } else if (/order|supplier|material|delivery|deliveries|shingle|tpo|underlayment/i.test(reason)) {
             departmentLabel = 'our ordering department';
           } else if (/billing|payable|receivable|invoice|payment|draw|check|w9|coi/i.test(reason)) {
             departmentLabel = 'our accounting department';
@@ -7026,6 +7089,23 @@ class CallSession {
         // Only mark transferred once the call is actually entering screened PSTN transfer!
         this.isTransferred = true;
         this.sessionData.isTransfer = true;
+        if (this.callSid && !isSyntheticCallSid(this.callSid)) {
+          runtimeState.savePreHoldContext(this.callSid, {
+            turns: this.conversationTurns,
+            sessionMeta: {
+              callerName: this.sessionData.callerName,
+              customerName: this.sessionData.customerName,
+              companyName: this.sessionData.companyName,
+              verifiedAddress: this.sessionData.verifiedAddress,
+              transferReason: this.sessionData.transferReason,
+              targetSpecialist: this.sessionData.targetSpecialist,
+              departmentLabel: this.sessionData.departmentLabel,
+              invoiceNumber: this.sessionData.invoiceNumber || '',
+              askedForPerson: this.sessionData.askedForPerson || 'none',
+              leadType: this.sessionData.leadType
+            }
+          });
+        }
 
         // 2. 24/7 SCREENED WHISPER TRANSFER (BUSINESS HOURS + GRACEFUL AFTER-HOURS SEQUENCE!)
         // Even after hours, Honey gracefully announces office closure while placing the caller on hold and ringing
@@ -7265,8 +7345,9 @@ class CallSession {
         const callerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
         const customerPhone = args?.customerPhone || this.callerPhone;
         const companyName = args?.companyName || this.sessionData.companyName || '';
-        const invoiceNumber = args?.invoiceNumber || this.sessionData.invoiceNumber || '';
+        const invoiceNumber = sanitizeInvoiceNumber(args?.invoiceNumber || this.sessionData.invoiceNumber || '');
         const reason = args?.reason || this.sessionData.transferReason || 'Inquiry';
+        const additionalDetails = String(args?.additionalDetails || '').trim();
         const targetEntity = args?.targetEntity || this.sessionData.targetEntity || (isKara ? 'our operations team' : 'our project design team');
         const departmentLabel = this.sessionData.departmentLabel || (isKara ? 'our operations team' : 'our project design team');
 
@@ -7276,6 +7357,7 @@ class CallSession {
           companyName,
           invoiceNumber,
           reason,
+          additionalDetails,
           targetSpecialist,
           targetEntity,
           departmentLabel,
@@ -7286,11 +7368,13 @@ class CallSession {
         this.sessionData.isTextRequested = true;
         this.sessionData.textSpecialist = targetSpecialist;
         this.sessionData.textReason = reason;
+        if (additionalDetails) this.sessionData.textExtraDetails = additionalDetails;
 
         return {
           textRequested: true,
           specialist: targetSpecialist,
           targetEntity,
+          additionalDetails: additionalDetails || null,
           message: textRes.message,
           instruction: `Confirm warmly that ${targetEntity} has sent a direct text thread to their phone right now, then ask: "Is there anything else I can assist you with today?"`
         };
@@ -7808,18 +7892,48 @@ class CallSession {
           hRecord.session = null; // Unbind session reference to eliminate cyclic memory leak
         }
       }
+      if (!this.isFallbackResume && this.sessionData?.isTransfer && !isSyntheticCallSid(this.callSid)) {
+        runtimeState.savePreHoldContext(this.callSid, {
+          turns: this.conversationTurns,
+          sessionMeta: {
+            callerName: this.sessionData.callerName,
+            customerName: this.sessionData.customerName,
+            companyName: this.sessionData.companyName,
+            verifiedAddress: this.sessionData.verifiedAddress,
+            transferReason: this.sessionData.transferReason,
+            targetSpecialist: this.sessionData.targetSpecialist,
+            departmentLabel: this.sessionData.departmentLabel,
+            invoiceNumber: this.sessionData.invoiceNumber || '',
+            askedForPerson: this.sessionData.askedForPerson || 'none',
+            leadType: this.sessionData.leadType
+          }
+        });
+      }
       if (this.isFallbackResume) {
-        const preHoldSession = completedCallSessions.get(this.callSid);
-        if (preHoldSession && Array.isArray(preHoldSession.conversationTurns) && preHoldSession.conversationTurns.length > 0) {
-          this.conversationTurns = [...preHoldSession.conversationTurns, ...this.conversationTurns];
-          const prevData = preHoldSession.sessionData || {};
-          this.sessionData.verifiedAddress = this.sessionData.verifiedAddress || prevData.verifiedAddress || null;
-          this.sessionData.callerName = this.sessionData.callerName || prevData.callerName || null;
-          this.sessionData.customerName = this.sessionData.customerName || prevData.customerName || null;
-          this.sessionData.companyName = this.sessionData.companyName || prevData.companyName || null;
-          this.sessionData.transferReason = this.sessionData.transferReason || prevData.transferReason || null;
-          this.sessionData.targetSpecialist = this.sessionData.targetSpecialist || prevData.targetSpecialist || null;
-          this.sessionData.durationSec = Math.max(durationSec, Number(prevData.durationSec || 0) + durationSec);
+        if (!this._mergedPreHoldTurns) {
+          this._mergedPreHoldTurns = true;
+          const memPreHold = completedCallSessions.get(this.callSid);
+          const validMemPreHold = (memPreHold && !memPreHold.isFallbackResume && memPreHold.conversationTurns !== this.conversationTurns)
+            ? memPreHold
+            : null;
+          const preHoldSource = validMemPreHold || (!isSyntheticCallSid(this.callSid) ? await runtimeState.getPreHoldContext(this.callSid).catch(() => null) : null);
+          const preHoldTurns = preHoldSource?.conversationTurns || preHoldSource?.turns || [];
+          const prevData = preHoldSource?.sessionData || preHoldSource?.sessionMeta || {};
+          if (Array.isArray(preHoldTurns) && preHoldTurns.length > 0) {
+            this.conversationTurns = [...preHoldTurns, ...this.conversationTurns];
+          }
+          if (prevData && typeof prevData === 'object') {
+            this.sessionData.verifiedAddress = this.sessionData.verifiedAddress || prevData.verifiedAddress || null;
+            this.sessionData.callerName = this.sessionData.callerName || prevData.callerName || null;
+            this.sessionData.customerName = this.sessionData.customerName || prevData.customerName || null;
+            this.sessionData.companyName = this.sessionData.companyName || prevData.companyName || null;
+            this.sessionData.transferReason = this.sessionData.transferReason || prevData.transferReason || null;
+            this.sessionData.targetSpecialist = this.sessionData.targetSpecialist || prevData.targetSpecialist || null;
+            this.sessionData.departmentLabel = this.sessionData.departmentLabel || prevData.departmentLabel || null;
+            this.sessionData.invoiceNumber = sanitizeInvoiceNumber(this.sessionData.invoiceNumber) || sanitizeInvoiceNumber(prevData.invoiceNumber) || '';
+            this.sessionData.askedForPerson = this.sessionData.askedForPerson || prevData.askedForPerson || 'none';
+            this.sessionData.durationSec = Math.max(durationSec, Number(prevData.durationSec || 0) + durationSec);
+          }
         }
         this.sessionData.wasTransferredBeforeFallback = true;
         setBoundedMap(completedFallbackLegs, this.callSid, {
@@ -7833,24 +7947,27 @@ class CallSession {
           pendingHangup: Boolean(this.pendingHangup),
           geminiCloseCode: this.geminiCloseCode || null,
           geminiCloseReason: this.geminiCloseReason || null,
+          isFallbackResume: true,
           durationSec,
           closedAt: Date.now()
         }, 150);
+      } else {
+        setBoundedMap(completedCallSessions, this.callSid, {
+          callSid: this.callSid,
+          callerPhone: this.callerPhone,
+          conversationTurns: this.conversationTurns,
+          sessionData: this.sessionData,
+          journeyNodes: this.journeyNodes || [],
+          honeyAudioChunksSent: this.honeyAudioChunksSent || 0,
+          firstAudioLatencyMs: this.firstAudioLatencyMs,
+          hangupReason: this.hangupReason || null,
+          geminiCloseCode: this.geminiCloseCode || null,
+          geminiCloseReason: this.geminiCloseReason || null,
+          isFallbackResume: false,
+          durationSec: this.sessionData.durationSec,
+          closedAt: Date.now()
+        }, 150);
       }
-      setBoundedMap(completedCallSessions, this.callSid, {
-        callSid: this.callSid,
-        callerPhone: this.callerPhone,
-        conversationTurns: this.conversationTurns,
-        sessionData: this.sessionData,
-        journeyNodes: this.journeyNodes || [],
-        honeyAudioChunksSent: this.honeyAudioChunksSent || 0,
-        firstAudioLatencyMs: this.firstAudioLatencyMs,
-        hangupReason: this.hangupReason || null,
-        geminiCloseCode: this.geminiCloseCode || null,
-        geminiCloseReason: this.geminiCloseReason || null,
-        durationSec: this.sessionData.durationSec,
-        closedAt: Date.now()
-      }, 150);
 
       // Trigger asynchronous Google AQuA (Ambient Quality Agent) outer-loop trajectory audit (0ms hot-path cost)
       if (typeof runAquaPostCallAudit === 'function') {
@@ -8292,7 +8409,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
           {
             role: 'user',
             parts: [{
-              text: applyG2pBrandLock('The web audio connection has established with R-hive Construction. Speak your exact opening greeting immediately with high energy, bubbly warmth, fast conversational tempo (~115%), and an audible vocal smile: "Hi! This is Honey on a recorded line, R-hive\'s AI Roof Specialist—how may I assist your call today?" PRONUNCIATION LOCK: Pronounce "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s!')
+              text: applyG2pBrandLock('The web audio connection has established with R-hive Construction. Speak your exact opening greeting immediately with a light, bright, genuinely friendly and warm conversational tempo (~1.08x–1.12x) and an audible smile: "Hi! This is Honey, R-hive\'s AI Roof Specialist—this call is recorded for quality. How may I assist you today?" PRONUNCIATION LOCK: Pronounce "Ar-hive\'s" (/ˈɑɹˌhaɪvz/) crisply as the letter R + hive\'s!')
             }]
           }
         ],
@@ -8979,7 +9096,7 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
       intent: 'EXECUTIVE_BRIDGE',
       summary: 'Direct executive bridge & field inspection verification on Michael Robinson Google Fi line for 9420 S Granite Ridge Rd.',
       suggested_sms: 'Hi Michael, we are messaging to confirm the field inspection and 38-square Owens Corning Duration delivery review at 9420 S Granite Ridge Rd, Sandy for Friday at 10:30 AM. - RHIVE Roofing',
-      transcript: `[00:01] Honey (AI Roof Specialist): "Hi! This is Honey on a recorded line, R-hive's AI Roof Specialist—how may I assist your call today?"\n[00:06] Michael Robinson: "Checking the Sandy residential roof inspection notes and ridge cap measurements."\n[00:13] Honey (AI Roof Specialist): "I have the Chad Evenhuis Sandy folder open with 38 squares of Owens Corning Duration."`
+      transcript: `[00:01] Honey (AI Roof Specialist): "Hi! This is Honey, R-hive's AI Roof Specialist—this call is recorded for quality. How may I assist you today?"\n[00:06] Michael Robinson: "Checking the Sandy residential roof inspection notes and ridge cap measurements."\n[00:13] Honey (AI Roof Specialist): "I have the Chad Evenhuis Sandy folder open with 38 squares of Owens Corning Duration."`
     },
     '8015550192': {
       name: 'Chad Evenhuis',
@@ -13063,8 +13180,8 @@ app.get(['/audio/transfer_ring_bridge.wav', '/transfer-ring-bridge'], (req, res)
 });
 
 // Serve cached Gemini 3.8 Flash TTS Honey (Laomedeia) whisper WAV clips
-app.get('/audio/whisper/:clipId.wav', (req, res) => {
-  const entry = getWhisperClip(req.params.clipId);
+app.get('/audio/whisper/:clipId.wav', async (req, res) => {
+  const entry = await getWhisperClipAsync(req.params.clipId);
   if (entry && entry.buffer) {
     res.set('Content-Type', entry.mimeType || 'audio/wav');
     res.set('Cache-Control', 'public, max-age=900');
@@ -13259,7 +13376,7 @@ app.all('/voice-stream-fallback', async (req, res) => {
     : null;
   const completed = (callSid ? completedCallSessions.get(callSid) : null) || activeMatch || null;
 
-  const spokeSuccessfully = Boolean(
+  let spokeSuccessfully = Boolean(
     completed && (
       (completed.honeyAudioChunksSent && completed.honeyAudioChunksSent > 0) ||
       (Array.isArray(completed.conversationTurns) && completed.conversationTurns.length > 0) ||
@@ -13269,10 +13386,23 @@ app.all('/voice-stream-fallback', async (req, res) => {
       completed.hangupReason
     )
   );
+  if (!spokeSuccessfully && callSid && !isSyntheticCallSid(callSid)) {
+    try {
+      const [outSid, wasAccepted, wasFallback, preHold] = await Promise.all([
+        runtimeState.getOutboundScreeningSid(callSid),
+        runtimeState.isTransferAccepted(callSid),
+        runtimeState.hasFallbackTriggered(callSid),
+        runtimeState.getPreHoldContext(callSid)
+      ]);
+      if (outSid || wasAccepted || wasFallback || preHold) {
+        spokeSuccessfully = true;
+      }
+    } catch (_) {}
+  }
 
   res.type('text/xml');
   if (spokeSuccessfully) {
-    console.log(`[Voice Stream Post-Connect] Call ${callSid} completed normally (${completed.honeyAudioChunksSent || 0} audio chunks). Ending cleanly.`);
+    console.log(`[Voice Stream Post-Connect] Call ${callSid} completed normally (${completed?.honeyAudioChunksSent || 'transfer-handoff'} audio chunks). Ending cleanly.`);
     return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
   }
 
@@ -13432,7 +13562,7 @@ app.post('/recording-callback', async (req, res) => {
 app.all('/screen-whisper', async (req, res) => {
   const callerName = req.query.callerName || req.body.callerName || 'A customer';
   const companyName = req.query.companyName || req.body.companyName || '';
-  const invoiceNumber = req.query.invoiceNumber || req.body.invoiceNumber || '';
+  const invoiceNumber = sanitizeInvoiceNumber(req.query.invoiceNumber || req.body.invoiceNumber || '');
   const reason = req.query.reason || req.body.reason || 'their call';
   const vipNote = req.query.vipNote || req.body.vipNote || '';
   const isAfterHours = String(req.query.afterHours || req.body.afterHours || '') === 'true';
@@ -13450,42 +13580,35 @@ app.all('/screen-whisper', async (req, res) => {
 
   res.type('text/xml');
   const ttsCallerName = escapeXml(formatAcronymsForTts(callerName));
-  const companyClause = companyName ? ` with ${escapeXml(formatAcronymsForTts(companyName))}` : '';
-  const invoiceClause = (invoiceNumber && invoiceNumber.toLowerCase() !== 'inquiry') ? `, regarding invoice number ${escapeXml(invoiceNumber)}` : '';
-  const projectClause = (propertyAddress && propertyAddress !== 'None' && propertyAddress !== 'Property on file')
-    ? `, regarding project at ${escapeXml(formatAcronymsForTts(propertyAddress))}`
-    : '';
-  const ttsReason = escapeXml(formatAcronymsForTts(reason));
-  const reasonClause = (reason && !/^(your call|their call)$/i.test(String(reason).trim())) ? ` regarding ${ttsReason}` : '';
-  const vipClause = vipNote ? ` ${escapeXml(formatAcronymsForTts(vipNote))}` : '';
-  const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
 
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query || {})) {
-    if (k !== 'conf' && k !== 'callSid' && k !== 'noAnswer' && k !== 'tts') {
+    if (k !== 'conf' && k !== 'callSid' && k !== 'noAnswer' && k !== 'tts' && k !== 'invoiceNumber') {
       params.set(k, Array.isArray(v) ? v[0] : v);
     }
   }
+  if (invoiceNumber) params.set('invoiceNumber', invoiceNumber);
   params.set('conf', confName);
   params.set('callSid', callSid);
   const actionUrl = `/screen-decision?${params.toString().replace(/&/g, '&amp;')}`;
-  const fullBriefingSay = `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. ${callLeadIn} ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line${reasonClause}.${vipClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>`;
+  const plainWhisper = buildScreenWhisperSpokenText({
+    targetFirstName,
+    callerName,
+    companyName,
+    invoiceNumber,
+    propertyAddress,
+    reason,
+    vipNote,
+    isAfterHours
+  });
+  const xmlNaturalSay = escapeXml(plainWhisper).replace(/\bR hive\b/g, '<sub alias="R hive">R-hive</sub>');
+  const fullBriefingSay = `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>${xmlNaturalSay}</Say>`;
 
   let primaryWhisperTag = fullBriefingSay;
   const forceFlashTts = String(req.query.tts || '') === 'flash';
   const useFlashTts = forceFlashTts || (Boolean(GEMINI_API_KEY) && callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid) && process.env.NODE_ENV !== 'test');
   if (useFlashTts && GEMINI_API_KEY) {
-    const plainWhisper = buildScreenWhisperSpokenText({
-      targetFirstName,
-      callerName,
-      companyName,
-      invoiceNumber,
-      propertyAddress,
-      reason,
-      vipNote,
-      isAfterHours
-    });
-    const ttsRes = await synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: forceFlashTts ? 9000 : 350 });
+    const ttsRes = await synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: forceFlashTts ? 9000 : 4200 });
     if (ttsRes.ok && ttsRes.clipId) {
       const protocol = host.includes('localhost') ? 'http' : 'https';
       primaryWhisperTag = `<!-- flash-tts-laomedeia (${ttsRes.model}) -->\n        <Play>${protocol}://${host}/audio/whisper/${ttsRes.clipId}.wav</Play>`;
@@ -13496,19 +13619,20 @@ app.all('/screen-whisper', async (req, res) => {
 
   // 4 consecutive Gather loops (~42s total window) so JustCall's 11s pre-ring announcement
   // + 30s of live mobile phone ringing complete without cutting off Kara or Michael before they answer.
+  // Repeat primaryWhisperTag across Gather 1-3 so Honey's Laomedeia Flash TTS clip plays even AFTER JustCall consumes Gather 1!
   return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
         ${primaryWhisperTag}
     </Gather>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
-        ${fullBriefingSay}
+        ${primaryWhisperTag}
     </Gather>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
-        ${fullBriefingSay}
+        ${primaryWhisperTag}
     </Gather>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard" action="${actionUrl}" method="POST" timeout="6">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say connect or press 1 to accept the call from ${ttsCallerName}, or say reject, deny, or press 2 to send them to callback options.</Say>
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send them to callback options.</Say>
     </Gather>
     <Redirect>${actionUrl}&amp;noAnswer=true</Redirect>
 </Response>`);
@@ -13528,7 +13652,7 @@ app.all('/screen-decision', async (req, res) => {
   const callSid = (Array.isArray(rawSid) ? rawSid[0] : rawSid).split(',')[0].trim();
   const callerName = req.query.callerName || req.body.callerName || 'A customer';
   const companyName = req.query.companyName || req.body.companyName || '';
-  const invoiceNumber = req.query.invoiceNumber || req.body.invoiceNumber || '';
+  const invoiceNumber = sanitizeInvoiceNumber(req.query.invoiceNumber || req.body.invoiceNumber || '');
   const reason = req.query.reason || req.body.reason || 'their call';
   const vipNote = req.query.vipNote || req.body.vipNote || '';
   const isAfterHours = String(req.query.afterHours || req.body.afterHours || '') === 'true';
@@ -13554,10 +13678,11 @@ app.all('/screen-decision', async (req, res) => {
 
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query || {})) {
-    if (k !== 'conf' && k !== 'callSid' && k !== 'noAnswer' && k !== 'retry') {
+    if (k !== 'conf' && k !== 'callSid' && k !== 'noAnswer' && k !== 'retry' && k !== 'invoiceNumber') {
       params.set(k, Array.isArray(v) ? v[0] : v);
     }
   }
+  if (invoiceNumber) params.set('invoiceNumber', invoiceNumber);
   params.set('conf', confName);
   params.set('callSid', callSid);
 
@@ -13603,7 +13728,7 @@ app.all('/screen-decision', async (req, res) => {
       const callerBridgeTwiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
-        <Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>${confName}</Conference>
+        <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>${confName}</Conference>
     </Dial>
 </Response>`;
       axios.post(
@@ -13619,11 +13744,11 @@ app.all('/screen-decision', async (req, res) => {
       ).catch(err => console.warn('[Screen Decision Caller Direct Bridge Warning]', err.message));
     }
 
-    // Instant live conference bridge for specialist (no "Connecting you now!" delay!)
+    // Instant silent live conference bridge for specialist (zero ClockworkWaltz S3 music, $0 Twilio cost)
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Dial>
-        <Conference beep="false" endConferenceOnExit="true">${confName}</Conference>
+        <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">${confName}</Conference>
     </Dial>
 </Response>`);
   }
@@ -13635,29 +13760,33 @@ app.all('/screen-decision', async (req, res) => {
     params.set('retry', String(retryCount + 1));
     const retryActionUrl = `/screen-decision?${params.toString().replace(/&/g, '&amp;')}`;
     const ttsCallerName = escapeXml(formatAcronymsForTts(callerName));
-    const companyClause = companyName ? ` with ${escapeXml(formatAcronymsForTts(companyName))}` : '';
-    const invoiceClause = (invoiceNumber && invoiceNumber.toLowerCase() !== 'inquiry') ? `, regarding invoice number ${escapeXml(invoiceNumber)}` : '';
-    const projectClause = (propertyAddress && propertyAddress !== 'None' && propertyAddress !== 'Property on file')
-      ? `, regarding project at ${escapeXml(formatAcronymsForTts(propertyAddress))}`
-      : '';
-    const ttsReason = escapeXml(formatAcronymsForTts(reason));
-    const reasonClause = (reason && !/^(your call|their call)$/i.test(String(reason).trim())) ? ` regarding ${ttsReason}` : '';
-    const vipClause = vipNote ? ` ${escapeXml(formatAcronymsForTts(vipNote))}` : '';
     const callerPhoneParam = req.query.callerPhone || req.body.callerPhone || '';
     const wantsNumber = /\b(number|phone|callback|caller id)\b/i.test(speech);
-    const phoneClause = (wantsNumber && callerPhoneParam)
-      ? ` Their phone number is ${escapeXml(callerPhoneParam.replace(/^\+1/, '').split('').join(' '))}.`
+    const phoneClausePlain = (wantsNumber && callerPhoneParam)
+      ? ` Their number is ${callerPhoneParam.replace(/^\+1/, '').split('').join(' ')}.`
       : '';
-    const callLeadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
+    const naturalReplyText = buildScreenWhisperSpokenText({
+      targetFirstName,
+      callerName,
+      companyName,
+      invoiceNumber,
+      propertyAddress,
+      reason,
+      vipNote,
+      phoneClausePlain,
+      isAfterHours,
+      followUpOnly: retryCount > 0
+    });
+    const naturalReplyXml = escapeXml(naturalReplyText).replace(/\bR hive\b/g, '<sub alias="R hive">R-hive</sub>');
 
     console.log(`[Screen Decision] 🎙️ Specialist conversed: "${speech}" (Turn ${retryCount + 1}). Briefing specialist while caller stays on hold.`);
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline, take, busy, number, who is it" action="${retryActionUrl}" method="POST" timeout="10">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Hi ${targetFirstName}! Honey here with <sub alias="R hive">R-hive</sub>. ${callLeadIn} ${ttsCallerName}${companyClause}${invoiceClause}${projectClause} holding on the line${reasonClause}.${vipClause}${phoneClause} Say connect or press 1 to take the call, or say reject, deny, or press 2 to send them to callback options.</Say>
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>${naturalReplyXml}</Say>
     </Gather>
     <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline" action="${retryActionUrl}" method="POST" timeout="8">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say connect or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send to callback options.</Say>
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send them to callback options.</Say>
     </Gather>
     <Redirect>${retryActionUrl}&amp;noAnswer=true</Redirect>
 </Response>`);
@@ -13747,24 +13876,42 @@ app.all('/screen-status-callback', async (req, res) => {
 });
 
 app.all('/transfer-completed', async (req, res) => {
-  const dialStatus = req.body.DialCallStatus || req.query.DialCallStatus || '';
+  const dialStatus = String(req.body.DialCallStatus || req.query.DialCallStatus || '').toLowerCase();
   const dialDuration = parseInt(req.body.DialCallDuration || req.query.DialCallDuration || 0, 10);
   const callStatus = String(req.body.CallStatus || req.query.CallStatus || '').toLowerCase();
+  const confParam = String(req.query.conf || req.body.conf || '');
+  const isLiveBridgeConf = Boolean(confParam && !confParam.includes('RHIVE_HOLD_'));
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
-
-  console.log(`[Transfer Completed] DialCallStatus="${dialStatus}", CallStatus="${callStatus}", Duration=${dialDuration}s`);
 
   const rawSid = req.body.CallSid || req.query.callSid || req.body.callSid || '';
   const callSid = (Array.isArray(rawSid) ? rawSid[0] : rawSid).split(',')[0].trim();
+  const wasAccepted = callSid ? (await runtimeState.isTransferAccepted(callSid)) : false;
+
+  console.log(`[Transfer Completed] DialCallStatus="${dialStatus}", CallStatus="${callStatus}", Duration=${dialDuration}s, Accepted=${wasAccepted}, LiveConf=${isLiveBridgeConf}`);
+
   res.type('text/xml');
-  if (dialStatus === 'completed' && dialDuration > 0) {
-    console.log(`[Transfer Completed] Screened call was answered, bridged, and completed normally (${dialDuration}s).`);
-    if (callSid) {
-      const session = completedCallSessions.get(callSid);
-      if (session) {
-        session.sessionData = session.sessionData || {};
-        session.sessionData.dialDuration = dialDuration;
-        session.sessionData.callDuration = `${Math.floor(dialDuration / 60)}m ${dialDuration % 60}s`;
+  if (wasAccepted || (dialStatus === 'completed' && dialDuration > 0) || (isLiveBridgeConf && (dialStatus === 'answered' || dialStatus === 'completed'))) {
+    console.log(`[Transfer Completed] Screened call was accepted/bridged (status=${dialStatus}, dur=${dialDuration}s, liveConf=${isLiveBridgeConf}). Ending cleanly without triggering fallback.`);
+    const session = callSid ? completedCallSessions.get(callSid) : null;
+    if (session && dialDuration > 0) {
+      session.sessionData = session.sessionData || {};
+      session.sessionData.dialDuration = dialDuration;
+      session.sessionData.callDuration = `${Math.floor(dialDuration / 60)}m ${dialDuration % 60}s`;
+    }
+    if (isLiveBridgeConf && callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid) && !isTwilioPaidRecordingEnabled() && !archivedDossierSids.has(callSid)) {
+      const preHold = session || (await runtimeState.getPreHoldContext(callSid).catch(() => null));
+      if (preHold) {
+        archiveCallToPhoneFolder({
+          callSid,
+          callerPhone: req.query.callerPhone || preHold.callerPhone || 'Unknown',
+          conversationTurns: preHold.conversationTurns || preHold.turns || [],
+          sessionData: preHold.sessionData || preHold.sessionMeta || {
+            isTransfer: true,
+            targetSpecialist: req.query.target || 'Michael Robinson',
+            callerName: req.query.callerName || 'Customer',
+            transferReason: req.query.reason || ''
+          }
+        }).catch(err => console.warn('[Accepted Transfer Archival Note]', err.message));
       }
     }
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
@@ -13812,7 +13959,7 @@ app.all('/transfer-fallback', async (req, res) => {
   const callerName = req.query.callerName || 'Customer';
   const companyName = req.query.companyName || '';
   const callerPhone = req.query.callerPhone || req.body.From || req.query.From || '';
-  const invoiceNumber = req.query.invoiceNumber || req.body.invoiceNumber || '';
+  const invoiceNumber = sanitizeInvoiceNumber(req.query.invoiceNumber || req.body.invoiceNumber || '');
   const propertyAddress = req.query.propertyAddress || 'Property on file';
   const rawReason = req.query.reason || 'General inquiry';
   const reason = sanitizeCustomerFacingTopic(rawReason);
@@ -13825,7 +13972,9 @@ app.all('/transfer-fallback', async (req, res) => {
 
   let departmentLabel = req.query.departmentLabel || '';
   if (!departmentLabel) {
-    if (/order|supplier|material|delivery|deliveries|shingle|tpo|underlayment/i.test(reason)) {
+    if (explicitMichael && !isKara) {
+      departmentLabel = 'our project design team';
+    } else if (/order|supplier|material|delivery|deliveries|shingle|tpo|underlayment/i.test(reason)) {
       departmentLabel = 'our ordering department';
     } else if (/billing|payable|receivable|invoice|payment|draw|check|w9|coi/i.test(reason)) {
       departmentLabel = 'our accounting department';

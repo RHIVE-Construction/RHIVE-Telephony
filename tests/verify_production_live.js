@@ -141,7 +141,7 @@ async function verifyProduction() {
   assert(
     pbxScreen.data.includes('pbxPassed=true') &&
     helloScreen.data.includes('Joe with S R S') &&
-    connectScreen.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
+    connectScreen.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
     !connectScreen.data.includes('Connecting you now') &&
     !connectScreen.data.includes('transfer_ring_bridge.wav') &&
     rejectScreen.data.includes('<Hangup/>') &&
@@ -155,7 +155,26 @@ async function verifyProduction() {
     fallbackClean.data.includes('name="reason" value="your call"') &&
     fallbackClean.data.includes('/transfer-fallback-rescue') &&
     !fallbackClean.data.includes('VIP Account Direct Transfer'),
-    `Production 24/7 screening passes all angles (PBX absorb, "Hello?" w/ S R S, phone readback, U N P H C TTS, speechTimeout="1" instant beep="false" Connect w/ zero WAV delay, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
+    `Production 24/7 screening passes all angles (PBX absorb, "Hello?" w/ S R S, phone readback, U N P H C TTS, speechTimeout="1" instant waitUrl="" Connect, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
+  );
+
+  // 5A. Live Call-Trace Replay Checks: Natural Whisper (zero "oicing"/triple-regarding) & /transfer-completed Accepted Hangup
+  const replayWhisperProd = await axios.post(
+    `https://${CLOUD_RUN_HOST}/screen-whisper?callSid=SIM_PROD_REPLAY&target=Michael+Robinson&callerName=Sharpie&invoiceNumber=oicing&reason=RSU+project+invoicing&propertyAddress=RSU+project&conf=RHIVE_PROD_REPLAY`
+  );
+  const replayAcceptedCompletedProd = await axios.post(
+    `https://${CLOUD_RUN_HOST}/transfer-completed?callSid=SIM_PROD_REPLAY&conf=RHIVE_PROD_REPLAY&target=Michael+Robinson`,
+    { DialCallStatus: 'answered', CallStatus: 'in-progress', CallSid: 'SIM_PROD_REPLAY' }
+  );
+  assert(
+    replayWhisperProd.status === 200 &&
+    !/invoice(?:\s+number)?\s+oicing/i.test(replayWhisperProd.data) &&
+    !replayWhisperProd.data.includes('invoiceNumber=oicing') &&
+    !replayWhisperProd.data.includes('regarding project at') &&
+    replayAcceptedCompletedProd.status === 200 &&
+    replayAcceptedCompletedProd.data.includes('<Hangup/>') &&
+    !replayAcceptedCompletedProd.data.includes('/transfer-fallback'),
+    `Production Replay checks pass: natural whisper rejects "oicing" & triple-regarding, and /transfer-completed returns <Hangup/> on live conf`
   );
 
   const prodSubagents = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/subagents`);
@@ -176,14 +195,15 @@ async function verifyProduction() {
     prodSubagents.data.subagents.length === 5 &&
     prodSubagents.data.subagents.some(s => s.id === 'municipal_code_and_signs') &&
     prodSettings.status === 200 &&
-    prodSettings.data.systemInstruction.includes('on a recorded line') &&
+    prodSettings.data.systemInstruction.includes('this call is recorded for quality') &&
+    !prodSettings.data.systemInstruction.includes('on a recorded line') &&
     prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist") &&
-    prodSettings.data.systemInstruction.includes('~1.12x–1.15x') &&
+    prodSettings.data.systemInstruction.includes('~1.08x–1.12x') &&
     prodSettings.data.systemInstruction.includes('info at R-hive construction dot com') &&
     prodSpokenQuarantine.status === 200 &&
     prodSpokenQuarantine.data.audit?.scamRobocallDetected === true &&
     !prodSpokenVIds.includes('I-17'),
-    `Production V2.1 standards verified (5 subagents incl. municipal_code_and_signs, recorded-line greeting, ~1.12x-1.15x cadence, email G2P pronunciation lock & spoken I-17 audit pass)`
+    `Production V2.1 standards verified (5 subagents incl. municipal_code_and_signs, smooth recorded-for-quality greeting, light/friendly ~1.08x-1.12x cadence, email G2P lock & spoken I-17 audit pass)`
   );
 
   const decisionsProd = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/decisions-audit`, {

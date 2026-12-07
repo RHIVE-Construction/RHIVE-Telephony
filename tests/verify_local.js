@@ -328,7 +328,7 @@ async function runTests() {
     const res = await axios.get(`http://localhost:${TEST_PORT}/screen-whisper?target=Kara&callerName=Michael&invoiceNumber=4229&reason=Invoice&conf=RHIVE_CALL_123`);
     assert(res.status === 200, 'GET /screen-whisper returns 200 OK');
     assert(res.data.includes('input="dtmf speech"'), 'Screen whisper enables dual input="dtmf speech" (supports saying 1/2 or pressing 1/2)');
-    assert(res.data.includes('Say connect or press 1') && res.data.includes('say reject, deny, or press 2'), 'Screen whisper instructs recipient to say connect/press 1 or say reject/deny/press 2');
+    assert(res.data.includes('Say accept or press 1') && res.data.includes('say reject or press 2'), 'Screen whisper conversationally instructs recipient to say accept/press 1 or say reject/press 2');
     assert(res.data.includes('<break time="150ms"/>'), 'Screen whisper injects +150ms settle pause upon recipient answering');
     assert(!res.data.includes('conf=RHIVE_CALL_123&amp;conf=') && !res.data.includes('conf=RHIVE_CALL_123,RHIVE_CALL_123'), 'Screen whisper does NOT duplicate conference name in actionUrl');
   } catch(e) {
@@ -341,7 +341,7 @@ async function runTests() {
       Digits: '1'
     });
     assert(res.status === 200, 'POST /screen-decision returns 200 OK');
-    assert(res.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_TEST_CONF</Conference>'), 'Screen decision joins sanitized silent conference room (beep="false", endConferenceOnExit="true") without duplicate commas');
+    assert(res.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_TEST_CONF</Conference>'), 'Screen decision joins sanitized silent conference room (beep="false", waitUrl="", startConferenceOnEnter="true", endConferenceOnExit="true") without duplicate commas');
   } catch(e) {
     assert(false, 'POST /screen-decision error: ' + e.message);
   }
@@ -654,10 +654,10 @@ async function runTests() {
     );
     assert(
       connectVoiceRes.status === 200 &&
-      connectVoiceRes.data.includes('<Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference>') &&
+      connectVoiceRes.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_JOE_1</Conference>') &&
       !connectVoiceRes.data.includes('Connecting you now') &&
       !connectVoiceRes.data.includes('transfer_ring_bridge.wav'),
-      'Scenario D: When Kara says "Connect me", agent bridges her INSTANTLY into silent <Conference beep="false" endConferenceOnExit="true">RHIVE_JOE_1</Conference> with zero Connecting-you-now/WAV delay'
+      'Scenario D: When Kara says "Connect me", agent bridges her INSTANTLY into silent <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_JOE_1</Conference> with zero ClockworkWaltz/WAV delay'
     );
 
     const disregardRes = await axios.post(
@@ -749,8 +749,8 @@ async function runTests() {
       afterHoursWhisper.data.includes('after-hours call') &&
       afterHoursWhisper.data.includes('U N P H C') &&
       afterHoursWhisper.data.includes('VIP commercial account') &&
-      afterHoursWhisper.data.includes('reject, deny, or press 2 to send them to callback options'),
-      'After-hours /screen-whisper announces after-hours call, pronounces "U N P H C" letter-by-letter, shares VIP status privately, and prompts Connect/Reject'
+      afterHoursWhisper.data.includes('reject or press 2 to send them to callback options'),
+      'After-hours /screen-whisper announces after-hours call conversationally, pronounces "U N P H C" letter-by-letter, shares VIP status privately, and prompts accept/reject'
     );
 
     const rejectRes = await axios.post(
@@ -998,10 +998,11 @@ async function runTests() {
     const deployPs1Src = fs.readFileSync(path.join(__dirname, '..', 'deploy_honey_live.ps1'), 'utf8');
     const flashWhisperSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'flashTtsWhisper.js'), 'utf8');
     assert(
-      intakeSrc.includes('light, feminine, genuinely bubbly') &&
-      intakeSrc.includes('~1.12x–1.15x') &&
+      intakeSrc.includes('light, bright, genuinely warm, friendly') &&
+      intakeSrc.includes('~1.08x–1.12x') &&
       intakeSrc.includes('CALL-WIDE MEMORY & VERIFICATION RULE') &&
-      intakeSrc.includes('on a recorded line') &&
+      intakeSrc.includes('this call is recorded for quality') &&
+      !intakeSrc.includes('on a recorded line') &&
       intakeSrc.includes("R-hive's AI Roof Specialist") &&
       serverSrc.includes('temperature: 0.9') &&
       serverSrc.includes('isSoloProfileUpdate') &&
@@ -1015,7 +1016,7 @@ async function runTests() {
       serverSrc.includes('add to the message?') &&
       serverSrc.includes('put that on their calendar and have you scheduled for') &&
       serverSrc.includes('update_callback_details'),
-      'Voice prosody tuned (~1.12x-1.15x, temp 0.9), recorded-line greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
+      'Voice prosody tuned (light, warm, friendly ~1.08x-1.12x, temp 0.9), smooth recorded-for-quality greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
     );
 
     // OmniVoice Adaptive Screening Memory, Handoff Sync & Post-Reject Fallback Continuity Checks
@@ -1197,7 +1198,7 @@ async function runTests() {
       'Decisions Auditor I-17 accepts spoken "info at Ar-hive construction dot com" solicitor redirect'
     );
 
-    // 5. Instant accept bridge (speechTimeout="1", zero WAV/Connecting delay) + MICHAEL_TRANSFER_NUMBER (+18019284434) self-call guard
+    // 5. Instant silent accept bridge (speechTimeout="1", waitUrl="" zero ClockworkWaltz/WAV delay) + JustCall MICHAEL_TRANSFER_NUMBER routing lock
     const acceptBranchStart = serverSrc.indexOf('if (isAccepted && confName)');
     const acceptBranchBlock = acceptBranchStart > -1 ? serverSrc.slice(acceptBranchStart, acceptBranchStart + 1800) : '';
     const acceptBranchCodeOnly = acceptBranchBlock.replace(/\/\/[^\n]*/g, '');
@@ -1205,14 +1206,14 @@ async function runTests() {
       swMulti.data.includes('speechTimeout="1"') &&
       swMulti.data.includes('speechModel="phone_call"') &&
       swMulti.data.includes('enhanced="true"') &&
-      acceptBranchCodeOnly.includes('<Conference beep="false" startConferenceOnEnter="true" endConferenceOnExit="true"') &&
-      acceptBranchCodeOnly.includes('<Conference beep="false" endConferenceOnExit="true"') &&
+      acceptBranchCodeOnly.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"') &&
+      acceptBranchCodeOnly.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>') &&
       !acceptBranchCodeOnly.includes('transfer_ring_bridge.wav') &&
       !acceptBranchCodeOnly.includes('Connecting you now') &&
-      serverSrc.includes("const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || '+18019284434'") &&
-      serverSrc.includes('cleanPhone10(this.callerPhone) === cleanPhone10(MICHAEL_TRANSFER_NUMBER) ? MICHAEL_CELL : MICHAEL_TRANSFER_NUMBER') &&
-      deployPs1Src.includes('"MICHAEL_TRANSFER_NUMBER"'),
-      'Instant accept bridge (<Conference beep="false" endConferenceOnExit="true"> w/ speechTimeout="1", zero bridge WAV delay) & MICHAEL_TRANSFER_NUMBER (+18019284434) with self-call guard + deploy sync verified'
+      serverSrc.includes('const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || MICHAEL_CELL;') &&
+      serverSrc.includes('const targetCell = isKara ? KARA_CELL : MICHAEL_TRANSFER_NUMBER;') &&
+      deployPs1Src.includes('MICHAEL_TRANSFER_NUMBER=$resolvedMichaelCell'),
+      'Instant silent accept bridge (<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"> w/ speechTimeout="1", zero ClockworkWaltz/WAV delay) & JustCall MICHAEL_TRANSFER_NUMBER routing lock + deploy sync verified'
     );
 
     // 6. Rescue endpoint hardening: /voice-stream-fallback no unscreened <Dial>, /fallback-decision <sub alias="R hive"> & XML escape
