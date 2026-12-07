@@ -136,13 +136,18 @@ async function getWhisperClipAsync(clipId) {
   }
 }
 
+function buildSanitizedTtsInput(cleanText) {
+  // Strictly send ONLY the exact spoken words to gemini-3.8-flash-tts (never prompt/stage instructions, which Flash TTS reads aloud!)
+  return applyG2pBrandLock(String(cleanText || '').trim());
+}
+
 /**
  * Generates or retrieves a cached WAV clip for Honey's Laomedeia voice via `gemini-3.8-flash-tts`.
  * Deduplicates concurrent in-flight requests and persists clips to Firestore so scaled containers
  * serve the exact Laomedeia voice cleanly.
  */
 async function synthesizeHoneyWhisperClip(aiClient, spokenText, { timeoutMs = 4500, persistent = false } = {}) {
-  const cleanText = applyG2pBrandLock(String(spokenText || '').trim());
+  const cleanText = buildSanitizedTtsInput(spokenText);
   if (!aiClient || !cleanText) {
     return { ok: false, error: 'missing_ai_or_text' };
   }
@@ -159,7 +164,7 @@ async function synthesizeHoneyWhisperClip(aiClient, spokenText, { timeoutMs = 45
     synthPromise = (async () => {
       const resp = await aiClient.models.generateContent({
         model: FLASH_TTS_MODEL,
-        contents: `Read aloud in a light, warm, genuinely friendly, natural conversational tone with an audible smile (never stiff, rushed, or robotic): ${cleanText}`,
+        contents: cleanText,
         config: {
           responseModalities: ['AUDIO'],
           speechConfig: {

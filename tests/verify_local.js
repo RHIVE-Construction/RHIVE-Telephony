@@ -328,8 +328,8 @@ async function runTests() {
     const res = await axios.get(`http://localhost:${TEST_PORT}/screen-whisper?target=Kara&callerName=Michael&invoiceNumber=4229&reason=Invoice&conf=RHIVE_CALL_123`);
     assert(res.status === 200, 'GET /screen-whisper returns 200 OK');
     assert(res.data.includes('input="dtmf speech"'), 'Screen whisper enables dual input="dtmf speech" (supports saying 1/2 or pressing 1/2)');
-    assert(res.data.includes('Say accept or press 1') && res.data.includes('say reject or press 2'), 'Screen whisper conversationally instructs recipient to say accept/press 1 or say reject/press 2');
-    assert(res.data.includes('<break time="150ms"/>'), 'Screen whisper injects +150ms settle pause upon recipient answering');
+    assert(res.data.includes('Would you like to accept or reject?') && res.data.includes('Say accept or reject.'), 'Screen whisper conversationally asks strictly Accept or Reject (no third option)');
+    assert(res.data.includes('<break time="150ms"/>'), 'Screen whisper injects +150ms settle pause on final prompt');
     assert(!res.data.includes('conf=RHIVE_CALL_123&amp;conf=') && !res.data.includes('conf=RHIVE_CALL_123,RHIVE_CALL_123'), 'Screen whisper does NOT duplicate conference name in actionUrl');
   } catch(e) {
     assert(false, 'GET /screen-whisper error: ' + e.message);
@@ -654,10 +654,10 @@ async function runTests() {
     );
     assert(
       connectVoiceRes.status === 200 &&
+      connectVoiceRes.data.includes('/audio/bridge_chime.wav') &&
       connectVoiceRes.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_JOE_1</Conference>') &&
-      !connectVoiceRes.data.includes('Connecting you now') &&
       !connectVoiceRes.data.includes('transfer_ring_bridge.wav'),
-      'Scenario D: When Kara says "Connect me", agent bridges her INSTANTLY into silent <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_JOE_1</Conference> with zero ClockworkWaltz/WAV delay'
+      'Scenario D: When Kara says "Connect me", agent announces connection + plays "di-ding!" bridge chime and joins <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_JOE_1</Conference>'
     );
 
     const disregardRes = await axios.post(
@@ -749,8 +749,8 @@ async function runTests() {
       afterHoursWhisper.data.includes('after-hours call') &&
       afterHoursWhisper.data.includes('U N P H C') &&
       afterHoursWhisper.data.includes('VIP commercial account') &&
-      afterHoursWhisper.data.includes('reject or press 2 to send them to callback options'),
-      'After-hours /screen-whisper announces after-hours call conversationally, pronounces "U N P H C" letter-by-letter, shares VIP status privately, and prompts accept/reject'
+      afterHoursWhisper.data.includes('Would you like to accept or reject?'),
+      'After-hours /screen-whisper announces after-hours call conversationally, pronounces "U N P H C" letter-by-letter, shares VIP status privately, and prompts strictly accept or reject'
     );
 
     const rejectRes = await axios.post(
@@ -1198,22 +1198,23 @@ async function runTests() {
       'Decisions Auditor I-17 accepts spoken "info at Ar-hive construction dot com" solicitor redirect'
     );
 
-    // 5. Instant silent accept bridge (speechTimeout="1", waitUrl="" zero ClockworkWaltz/WAV delay) + JustCall MICHAEL_TRANSFER_NUMBER routing lock
+    // 5. Instant chime-cued accept bridge ("You're now being connected to [Name]" + "di-ding!" chime + waitUrl="") + JustCall MICHAEL_TRANSFER_NUMBER routing lock
     const acceptBranchStart = serverSrc.indexOf('if (isAccepted && confName)');
-    const acceptBranchBlock = acceptBranchStart > -1 ? serverSrc.slice(acceptBranchStart, acceptBranchStart + 1800) : '';
-    const acceptBranchCodeOnly = acceptBranchBlock.replace(/\/\/[^\n]*/g, '');
+    const acceptBranchBlock = acceptBranchStart > -1 ? serverSrc.slice(acceptBranchStart, acceptBranchStart + 2600) : '';
+    const acceptBranchCodeOnly = acceptBranchBlock.replace(/^\s*\/\/[^\n]*/gm, '');
     assert(
       swMulti.data.includes('speechTimeout="1"') &&
       swMulti.data.includes('speechModel="phone_call"') &&
       swMulti.data.includes('enhanced="true"') &&
+      acceptBranchCodeOnly.includes("You're now being connected to") &&
+      acceptBranchCodeOnly.includes('/audio/bridge_chime.wav') &&
       acceptBranchCodeOnly.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"') &&
       acceptBranchCodeOnly.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>') &&
       !acceptBranchCodeOnly.includes('transfer_ring_bridge.wav') &&
-      !acceptBranchCodeOnly.includes('Connecting you now') &&
       serverSrc.includes('const MICHAEL_TRANSFER_NUMBER = process.env.MICHAEL_TRANSFER_NUMBER || MICHAEL_CELL;') &&
       serverSrc.includes('const targetCell = isKara ? KARA_CELL : MICHAEL_TRANSFER_NUMBER;') &&
       deployPs1Src.includes('MICHAEL_TRANSFER_NUMBER=$resolvedMichaelCell'),
-      'Instant silent accept bridge (<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"> w/ speechTimeout="1", zero ClockworkWaltz/WAV delay) & JustCall MICHAEL_TRANSFER_NUMBER routing lock + deploy sync verified'
+      'Accept bridge ("You\'re now being connected to [Name]" + "di-ding!" bridge_chime.wav + waitUrl="") & JustCall MICHAEL_TRANSFER_NUMBER routing lock verified'
     );
 
     // 6. Rescue endpoint hardening: /voice-stream-fallback no unscreened <Dial>, /fallback-decision <sub alias="R hive"> & XML escape

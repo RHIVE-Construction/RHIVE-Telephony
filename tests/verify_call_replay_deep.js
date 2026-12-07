@@ -129,7 +129,14 @@ async function runDeepReplaySuite() {
   // --------------------------------------------------------------------------
   // 3. FLASH TTS 24kHz -> 8kHz DOWNSAMPLER & IN-FLIGHT DEDUPLICATION
   // --------------------------------------------------------------------------
-  console.log('\n[3] Flash TTS Downsampler & Concurrent Synthesis Dedupe');
+  console.log('\n[3] Flash TTS Stage-Direction Guard, Downsampler & Concurrent Dedupe');
+  const flashSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'flashTtsWhisper.js'), 'utf8');
+  check(
+    !flashSrc.includes('Read aloud') &&
+    !flashSrc.includes('audible smile') &&
+    flashSrc.includes('contents: cleanText'),
+    'flashTtsWhisper sends strictly pure spoken text (zero leaked prompt/stage directions)'
+  );
   const sampleRate24k = 24000;
   const numSamples24k = 24000; // 1 second
   const pcm24 = Buffer.alloc(numSamples24k * 2);
@@ -259,31 +266,59 @@ async function runDeepReplaySuite() {
 
   try {
     if (ready) {
-      // A. Sharpie / RSU project invoicing whisper replay
+      // A. Sharpie / RSU project invoicing whisper + Hello-triggered 600ms conversational flow
       const whisperRes = await axios.post(
         `http://localhost:${TEST_PORT}/screen-whisper?callSid=SIM_REPLAY_1&target=Michael+Robinson&targetEntity=Michael&departmentLabel=our+project+design+team&askedForPerson=michael&callerName=Sharpie&companyName=&invoiceNumber=oicing&reason=RSU+project+invoicing&vipNote=&afterHours=false&propertyAddress=RSU+project&callerPhone=%2B17275376637&option=3&conf=RHIVE_REPLAY_1`
       );
+      const helloTurnRes = await axios.post(
+        `http://localhost:${TEST_PORT}/screen-decision?callSid=SIM_REPLAY_1&target=Michael+Robinson&callerName=Sharpie&invoiceNumber=oicing&reason=RSU+project+invoicing&propertyAddress=RSU+project&pbxPassed=true&conf=RHIVE_REPLAY_1`,
+        { SpeechResult: 'Hello?' }
+      );
       check(
         whisperRes.status === 200 &&
-        whisperRes.data.includes("Hey Michael, it&apos;s Honey") &&
+        whisperRes.data.includes('<Pause length="1"/>') &&
+        whisperRes.data.includes('Hi Michael.') &&
         whisperRes.data.includes('R S U project invoicing') &&
+        whisperRes.data.includes('accept or reject') &&
+        !whisperRes.data.includes('callback options') &&
         !/invoice(?:\s+number)?\s+oicing/i.test(whisperRes.data) &&
         !whisperRes.data.includes('invoiceNumber=oicing') &&
-        !whisperRes.data.includes('regarding project at') &&
-        !whisperRes.data.includes('R S U project holding on the line regarding R S U'),
-        '10:58 AM Whisper Replay: eliminates "oicing", triple-"regarding", and duplicate "RSU project" with natural conversational phrasing'
+        helloTurnRes.status === 200 &&
+        helloTurnRes.data.includes('/audio/silence_600ms.wav') &&
+        helloTurnRes.data.includes('Hi Michael.') &&
+        helloTurnRes.data.includes('/audio/silence_400ms.wav') &&
+        helloTurnRes.data.includes('I have Sharpie on the line about R S U project invoicing') &&
+        helloTurnRes.data.includes('Would you like to accept or reject?') &&
+        helloTurnRes.data.includes('greeted=true'),
+        '10:58 AM Whisper Replay: silent pre-answer listener -> 600ms pause on "Hello?" -> "Hi Michael." -> 400ms pause -> concise summary -> strictly accept or reject (no third option, no "oicing")'
       );
 
-      // B. Specialist Accept -> silent conference waitUrl="" (no ClockworkWaltz)
+      // B. Specialist Accept (including ASR homophone "uh, except" from 11:28 AM live trace!) -> "Connecting you now" + "di-ding!" chime + silent waitUrl=""
+      const exceptRes = await axios.post(
+        `http://localhost:${TEST_PORT}/screen-decision?target=Michael+Robinson&callerName=Ned+Barful&reason=TownSquare&conf=RHIVE_REPLAY_HOMOPHONE&callSid=SIM_REPLAY_HOMOPHONE`,
+        { SpeechResult: 'uh, except' }
+      );
       const acceptRes = await axios.post(
         `http://localhost:${TEST_PORT}/screen-decision?target=Michael+Robinson&callerName=Sharpie&reason=RSU+project+invoicing&conf=RHIVE_REPLAY_1&callSid=SIM_REPLAY_1`,
         { SpeechResult: 'Accept.' }
       );
+      const chimeRes = await axios.get(`http://localhost:${TEST_PORT}/audio/bridge_chime.wav`, { responseType: 'arraybuffer' });
+      const s600Res = await axios.get(`http://localhost:${TEST_PORT}/audio/silence_600ms.wav`, { responseType: 'arraybuffer' });
+      const s400Res = await axios.get(`http://localhost:${TEST_PORT}/audio/silence_400ms.wav`, { responseType: 'arraybuffer' });
       check(
+        exceptRes.status === 200 &&
+        exceptRes.data.includes('/audio/bridge_chime.wav') &&
+        exceptRes.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_REPLAY_HOMOPHONE</Conference>') &&
         acceptRes.status === 200 &&
+        acceptRes.data.includes('Connecting you now.') &&
+        acceptRes.data.includes('/audio/silence_600ms.wav') &&
+        acceptRes.data.includes('/audio/bridge_chime.wav') &&
         acceptRes.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_REPLAY_1</Conference>') &&
-        !acceptRes.data.includes('sounds.music'),
-        '10:58 AM Accept Replay: returns waitUrl="" on live conference (zero ClockworkWaltz S3 music, $0 fee)'
+        !acceptRes.data.includes('sounds.music') &&
+        chimeRes.status === 200 && chimeRes.data.length > 5000 &&
+        s600Res.status === 200 && s600Res.data.length === 9644 &&
+        s400Res.status === 200 && s400Res.data.length === 6444,
+        '11:28 AM Accept & Homophone Replay: "uh, except" & "Accept." BOTH bridge with "Connecting you now.", "di-ding!" chime, 600ms/400ms exact WAVs, and waitUrl=""'
       );
 
       // C. Twilio Event 1 (RHIVE_HOLD exit on accept) + Event 2 (RHIVE_CA exit on call end)

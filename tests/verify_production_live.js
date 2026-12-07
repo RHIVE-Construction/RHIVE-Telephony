@@ -138,16 +138,25 @@ async function verifyProduction() {
   const fallbackClean = await axios.post(
     `https://${CLOUD_RUN_HOST}/transfer-fallback?target=Kara+Robinson&callerName=Susan&companyName=UNPHC&callerPhone=SIM_PROD_TEST&callSid=SIM_PROD_TEST&reason=VIP+Account+Direct+Transfer`
   );
+  const exceptScreen = await axios.post(
+    `https://${CLOUD_RUN_HOST}/screen-decision?target=Michael+Robinson&callerName=Sharpie&reason=RSU+project+invoicing&conf=RHIVE_PROD_EXCEPT&callSid=SIM_PROD_EXCEPT`,
+    { SpeechResult: 'uh, except' }
+  );
   assert(
     pbxScreen.data.includes('pbxPassed=true') &&
+    helloScreen.data.includes('/audio/silence_600ms.wav') &&
+    helloScreen.data.includes('Hi Kara.') &&
     helloScreen.data.includes('Joe with S R S') &&
+    connectScreen.data.includes('/audio/bridge_chime.wav') &&
     connectScreen.data.includes('<Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">RHIVE_PROD_TEST</Conference>') &&
-    !connectScreen.data.includes('Connecting you now') &&
+    exceptScreen.data.includes('/audio/bridge_chime.wav') &&
+    exceptScreen.data.includes('RHIVE_PROD_EXCEPT') &&
     !connectScreen.data.includes('transfer_ring_bridge.wav') &&
     rejectScreen.data.includes('<Hangup/>') &&
     phoneAskScreen.data.includes('U N P H C') &&
     phoneAskScreen.data.includes('8 0 1 9 2 8 4 4 3 4') &&
     whisperAfterHours.data.includes('after-hours call') &&
+    whisperAfterHours.data.includes('Would you like to accept or reject?') &&
     whisperAfterHours.data.includes('speechTimeout="1"') &&
     whisperAfterHours.data.includes('speechModel="phone_call"') &&
     fallbackClean.data.includes('name="ambient" value="none"') &&
@@ -155,7 +164,7 @@ async function verifyProduction() {
     fallbackClean.data.includes('name="reason" value="your call"') &&
     fallbackClean.data.includes('/transfer-fallback-rescue') &&
     !fallbackClean.data.includes('VIP Account Direct Transfer'),
-    `Production 24/7 screening passes all angles (PBX absorb, "Hello?" w/ S R S, phone readback, U N P H C TTS, speechTimeout="1" instant waitUrl="" Connect, Reject pull-off-hold, ambient="none", /transfer-fallback-rescue & operations default fallback)`
+    `Production 24/7 screening passes all angles (PBX absorb, 600ms+"Hi Kara." on "Hello?", "uh, except" accept homophone, "di-ding!" bridge chime + waitUrl="", U N P H C TTS, strictly accept/reject, /transfer-fallback-rescue)`
   );
 
   // 5A. Live Call-Trace Replay Checks: Natural Whisper (zero "oicing"/triple-regarding) & /transfer-completed Accepted Hangup
@@ -256,7 +265,14 @@ async function verifyProduction() {
     `https://${CLOUD_RUN_HOST}/screen-whisper?target=Kara+Robinson&callerName=Greg&companyName=UNPHC&reason=roof+inspection&conf=RHIVE_FLASH_TTS_TEST&callSid=SIM_FLASH_TTS_TEST&tts=flash`,
     { timeout: 14000 }
   );
+  const flashDecisionHelloRes = await axios.post(
+    `https://${CLOUD_RUN_HOST}/screen-decision?target=Kara+Robinson&callerName=Greg&companyName=UNPHC&reason=roof+inspection&conf=RHIVE_FLASH_TTS_TEST&callSid=CA_PROD_FLASH_CHECK`,
+    { SpeechResult: 'Hello?' },
+    { timeout: 14000 }
+  );
   const clipMatch = String(flashWhisperRes.data || '').match(/<Play>(https?:\/\/[^<]+\/audio\/whisper\/[^<]+\.wav)<\/Play>/i);
+  const chimeProdRes = await axios.get(`https://${CLOUD_RUN_HOST}/audio/bridge_chime.wav`, { responseType: 'arraybuffer', timeout: 8000 });
+  const s600ProdRes = await axios.get(`https://${CLOUD_RUN_HOST}/audio/silence_600ms.wav`, { responseType: 'arraybuffer', timeout: 8000 });
   let whisperWavBytes = 0;
   let whisperWavType = '';
   if (clipMatch && clipMatch[1]) {
@@ -266,8 +282,11 @@ async function verifyProduction() {
     whisperWavType = String(wavRes.headers['content-type'] || '');
   }
   assert(
-    flashWhisperRes.status === 200 && Boolean(clipMatch) && whisperWavBytes > 4000 && whisperWavType.includes('wav'),
-    `Production Gemini 3.8 Flash TTS (Laomedeia) whisper synthesized & served live WAV (${whisperWavBytes} bytes)`
+    flashWhisperRes.status === 200 && Boolean(clipMatch) && whisperWavBytes > 4000 && whisperWavType.includes('wav') &&
+    flashDecisionHelloRes.status === 200 && flashDecisionHelloRes.data.includes('/audio/silence_600ms.wav') &&
+    chimeProdRes.status === 200 && chimeProdRes.data.byteLength > 5000 &&
+    s600ProdRes.status === 200 && s600ProdRes.data.byteLength === 9644,
+    `Production Gemini 3.8 Flash TTS (Laomedeia) whisper WAV (${whisperWavBytes}B), 600ms hello-triggered pause (${s600ProdRes.data.byteLength}B) & "di-ding!" bridge chime (${chimeProdRes.data.byteLength}B) verified live`
   );
 
   const prodSweepDry = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-nightly-sweep`, { dryRun: true, limit: 3 });

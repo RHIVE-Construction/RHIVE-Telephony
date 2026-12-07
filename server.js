@@ -2186,7 +2186,7 @@ async function preDialSpecialistForTransfer(options) {
 
   if (GEMINI_API_KEY && process.env.NODE_ENV !== 'test') {
     const targetFirstName = String(targetSpecialist || '').toLowerCase().includes('kara') ? 'Kara' : 'Michael';
-    const plainWhisper = buildScreenWhisperSpokenText({
+    const { greetingText, summaryText } = buildScreenWhisperParts({
       targetFirstName,
       callerName,
       companyName,
@@ -2196,7 +2196,10 @@ async function preDialSpecialistForTransfer(options) {
       vipNote,
       isAfterHours: afterHours
     });
-    synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: 9000 }).catch(() => {});
+    synthesizeHoneyWhisperClip(ai, greetingText, { timeoutMs: 9000, persistent: true }).catch(() => {});
+    synthesizeHoneyWhisperClip(ai, summaryText, { timeoutMs: 9000 }).catch(() => {});
+    synthesizeHoneyWhisperClip(ai, `You're now being connected to ${targetFirstName}.`, { timeoutMs: 9000, persistent: true }).catch(() => {});
+    synthesizeHoneyWhisperClip(ai, 'Connecting you now.', { timeoutMs: 9000, persistent: true }).catch(() => {});
   }
 
   try {
@@ -3227,7 +3230,7 @@ const {
   readTransferRuntimeState
 } = runtimeState;
 
-function buildScreenWhisperSpokenText({
+function buildScreenWhisperParts({
   targetFirstName = 'Michael',
   callerName = 'A customer',
   companyName = '',
@@ -3271,16 +3274,102 @@ function buildScreenWhisperSpokenText({
   }
 
   const vipPart = vipNote ? ` ${formatAcronymsForTts(vipNote)}` : '';
-  const tailPrompt = isAfterHours
-    ? 'Say accept or press 1 to take it, or say reject or press 2 to send them to callback options.'
-    : 'Say accept or press 1, or say reject or press 2.';
-
+  const greetingText = `Hi ${targetFirstName}.`;
+  let summaryText = '';
   if (followUpOnly) {
-    return `That's ${cleanCaller}${companyPart}${invoicePart}${aboutPart}.${vipPart}${phoneClausePlain} ${tailPrompt}`.replace(/\s+/g, ' ').trim();
+    summaryText = `That's ${cleanCaller}${companyPart}${invoicePart}${aboutPart}.${vipPart}${phoneClausePlain} Accept or reject?`.replace(/\s+/g, ' ').trim();
+  } else {
+    const leadIn = isAfterHours ? 'I have an after-hours call from' : 'I have';
+    const lineClause = isAfterHours ? '' : ' on the line';
+    summaryText = `${leadIn} ${cleanCaller}${companyPart}${lineClause}${aboutPart}${invoicePart}.${vipPart}${phoneClausePlain} Would you like to accept or reject?`.replace(/\s+/g, ' ').trim();
   }
-  const leadIn = isAfterHours ? 'I have an after-hours call from' : "I've got";
-  const lineClause = isAfterHours ? '' : ' on the line';
-  return `Hey ${targetFirstName}, it's Honey—${leadIn} ${cleanCaller}${companyPart}${lineClause}${aboutPart}${invoicePart}.${vipPart}${phoneClausePlain} ${tailPrompt}`.replace(/\s+/g, ' ').trim();
+
+  return {
+    greetingText,
+    summaryText,
+    fullText: followUpOnly ? summaryText : `${greetingText} ${summaryText}`.trim()
+  };
+}
+
+function buildScreenWhisperSpokenText(options = {}) {
+  return buildScreenWhisperParts(options).fullText;
+}
+
+function buildPcm16MonoWav8k(samplesInt16) {
+  const sampleRate = 8000;
+  const numSamples = samplesInt16.length;
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i++) {
+    buf.writeInt16LE(samplesInt16[i], 44 + i * 2);
+  }
+  return buf;
+}
+
+function buildSilenceWavBuffer(durationMs = 600) {
+  const numSamples = Math.max(1, Math.round(8000 * (durationMs / 1000)));
+  return buildPcm16MonoWav8k(new Int16Array(numSamples));
+}
+
+function buildBridgeChimeWavBuffer() {
+  // Pleasant two-note "di-ding!" chime (G5 -> C6 warm bell tones, ~420ms @ 8kHz mono PCM16 WAV)
+  const sr = 8000;
+  const n1Samples = Math.round(sr * 0.15);
+  const gapSamples = Math.round(sr * 0.03);
+  const n2Samples = Math.round(sr * 0.24);
+  const total = n1Samples + gapSamples + n2Samples;
+  const pcm = new Int16Array(total);
+  const renderBell = (offset, len, freq) => {
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const attack = Math.min(1, t / 0.008);
+      const decay = Math.exp(-t * 14);
+      const env = attack * decay * 0.42;
+      const val = Math.sin(2 * Math.PI * freq * t) + 0.22 * Math.sin(2 * Math.PI * (freq * 2) * t);
+      pcm[offset + i] = Math.max(-32767, Math.min(32767, Math.round(val * env * 32767)));
+    }
+  };
+  renderBell(0, n1Samples, 783.99);
+  renderBell(n1Samples + gapSamples, n2Samples, 1046.5);
+  return buildPcm16MonoWav8k(pcm);
+}
+
+const SILENCE_600MS_WAV = buildSilenceWavBuffer(600);
+const SILENCE_400MS_WAV = buildSilenceWavBuffer(400);
+const BRIDGE_CHIME_WAV = buildBridgeChimeWavBuffer();
+
+async function resolveWhisperAudioTag(spokenText, { host, useFlashTts = false, timeoutMs = 4200, fallbackBreakMs = 0, persistent = false } = {}) {
+  const cleanSpoken = String(spokenText || '').trim();
+  const xmlSafe = escapeXml(cleanSpoken).replace(/\bR hive\b/g, '<sub alias="R hive">R-hive</sub>');
+  const breakTag = fallbackBreakMs > 0 ? `<break time="${fallbackBreakMs}ms"/>` : '';
+  const neuralSayTag = `<Say voice="Google.en-US-Neural2-F">${breakTag}${xmlSafe}</Say>`;
+  if (!useFlashTts || !GEMINI_API_KEY || !cleanSpoken) {
+    return { tag: neuralSayTag, isFlash: false };
+  }
+  const ttsRes = await synthesizeHoneyWhisperClip(ai, cleanSpoken, { timeoutMs, persistent });
+  if (ttsRes.ok && ttsRes.clipId) {
+    const protocol = String(host || '').includes('localhost') ? 'http' : 'https';
+    return {
+      tag: `<!-- flash-tts-laomedeia (${ttsRes.model}) -->\n        <Play>${protocol}://${host}/audio/whisper/${ttsRes.clipId}.wav</Play>`,
+      isFlash: true,
+      clipId: ttsRes.clipId
+    };
+  }
+  console.warn(`[Flash TTS Whisper Fallback] ${ttsRes.error} (${ttsRes.latencyMs || 0}ms)`);
+  return { tag: neuralSayTag, isFlash: false };
 }
 
 // Periodic unreferenced TTL pruning for telephony state (prevents serverless memory bloat)
@@ -13190,6 +13279,23 @@ app.get('/audio/whisper/:clipId.wav', async (req, res) => {
   return res.status(404).send('Whisper clip not found or expired');
 });
 
+// Self-hosted $0 exact-pause & "di-ding!" bridge chime WAV assets
+app.get('/audio/silence_600ms.wav', (_req, res) => {
+  res.set('Content-Type', 'audio/wav');
+  res.set('Cache-Control', 'public, max-age=86400');
+  return res.status(200).send(SILENCE_600MS_WAV);
+});
+app.get('/audio/silence_400ms.wav', (_req, res) => {
+  res.set('Content-Type', 'audio/wav');
+  res.set('Cache-Control', 'public, max-age=86400');
+  return res.status(200).send(SILENCE_400MS_WAV);
+});
+app.get('/audio/bridge_chime.wav', (_req, res) => {
+  res.set('Content-Type', 'audio/wav');
+  res.set('Cache-Control', 'public, max-age=86400');
+  return res.status(200).send(BRIDGE_CHIME_WAV);
+});
+
 // ============================================================================
 // RHIVE OPTION-SPECIFIC HOLD MUSIC STREAMING & TWIML ENDPOINTS
 // ============================================================================
@@ -13556,9 +13662,8 @@ app.post('/recording-callback', async (req, res) => {
 // WARM SCREENED INTERACTIVE TRANSFER & LIVE WHISPER ENDPOINTS
 // ============================================================================
 
-// 1. Screen Whisper Endpoint: Plays live briefing to internal recipient (Michael or Kara)
-// Uses Honey's authentic Laomedeia voice via `gemini-3.8-flash-tts` on live calls (pre-warmed during dial)
-// or when `?tts=flash`, with seamless Google Neural2-F <Say> fallback on timeout/tests.
+// 1. Screen Whisper Endpoint: Listens silently first so JustCall's PBX message clears AND catches
+// specialist "Hello?" immediately, then speaks in Honey's Laomedeia Flash TTS voice (or fallback if silent).
 app.all('/screen-whisper', async (req, res) => {
   const callerName = req.query.callerName || req.body.callerName || 'A customer';
   const companyName = req.query.companyName || req.body.companyName || '';
@@ -13574,12 +13679,13 @@ app.all('/screen-whisper', async (req, res) => {
   const callSid = (Array.isArray(rawSid) ? rawSid[0] : rawSid).split(',')[0].trim();
   const isKara = targetSpecialist.toLowerCase().includes('kara');
   const targetFirstName = isKara ? 'Kara' : 'Michael';
+  const pbxPassed = String(req.query.pbxPassed || '') === 'true';
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+  const protocol = host.includes('localhost') ? 'http' : 'https';
 
-  console.log(`[Screen Whisper] Whispering to ${targetSpecialist}: Caller="${callerName}", Company="${companyName}", Invoice="${invoiceNumber}", Intent="${reason}", VipNote="${vipNote}", AfterHours=${isAfterHours}, Project="${propertyAddress}", Conf="${confName}"`);
+  console.log(`[Screen Whisper] Whispering to ${targetSpecialist}: Caller="${callerName}", Company="${companyName}", Invoice="${invoiceNumber}", Intent="${reason}", VipNote="${vipNote}", AfterHours=${isAfterHours}, Project="${propertyAddress}", PbxPassed=${pbxPassed}, Conf="${confName}"`);
 
   res.type('text/xml');
-  const ttsCallerName = escapeXml(formatAcronymsForTts(callerName));
 
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(req.query || {})) {
@@ -13591,7 +13697,8 @@ app.all('/screen-whisper', async (req, res) => {
   params.set('conf', confName);
   params.set('callSid', callSid);
   const actionUrl = `/screen-decision?${params.toString().replace(/&/g, '&amp;')}`;
-  const plainWhisper = buildScreenWhisperSpokenText({
+
+  const { greetingText, summaryText } = buildScreenWhisperParts({
     targetFirstName,
     callerName,
     companyName,
@@ -13601,48 +13708,41 @@ app.all('/screen-whisper', async (req, res) => {
     vipNote,
     isAfterHours
   });
-  const xmlNaturalSay = escapeXml(plainWhisper).replace(/\bR hive\b/g, '<sub alias="R hive">R-hive</sub>');
-  const fullBriefingSay = `<Say voice="Google.en-US-Neural2-F"><break time="150ms"/>${xmlNaturalSay}</Say>`;
-
-  let primaryWhisperTag = fullBriefingSay;
   const forceFlashTts = String(req.query.tts || '') === 'flash';
   const useFlashTts = forceFlashTts || (Boolean(GEMINI_API_KEY) && callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid) && process.env.NODE_ENV !== 'test');
-  if (useFlashTts && GEMINI_API_KEY) {
-    const ttsRes = await synthesizeHoneyWhisperClip(ai, plainWhisper, { timeoutMs: forceFlashTts ? 9000 : 4200 });
-    if (ttsRes.ok && ttsRes.clipId) {
-      const protocol = host.includes('localhost') ? 'http' : 'https';
-      primaryWhisperTag = `<!-- flash-tts-laomedeia (${ttsRes.model}) -->\n        <Play>${protocol}://${host}/audio/whisper/${ttsRes.clipId}.wav</Play>`;
-    } else {
-      console.warn(`[Screen Whisper Flash TTS Fallback] ${ttsRes.error} (${ttsRes.latencyMs || 0}ms)`);
-    }
-  }
 
-  // 4 consecutive Gather loops (~42s total window) so JustCall's 11s pre-ring announcement
-  // + 30s of live mobile phone ringing complete without cutting off Kara or Michael before they answer.
-  // Repeat primaryWhisperTag across Gather 1-3 so Honey's Laomedeia Flash TTS clip plays even AFTER JustCall consumes Gather 1!
+  const [greetAudio, summaryAudio] = await Promise.all([
+    resolveWhisperAudioTag(greetingText, { host, useFlashTts, timeoutMs: forceFlashTts ? 9000 : 3000, persistent: true }),
+    resolveWhisperAudioTag(summaryText, { host, useFlashTts, timeoutMs: forceFlashTts ? 9000 : 4200 })
+  ]);
+  const fallbackBriefingBlock = `${greetAudio.tag}\n        <Play>${protocol}://${host}/audio/silence_400ms.wav</Play>\n        ${summaryAudio.tag}`;
+  const initialListenTimeout = pbxPassed ? 28 : 10;
+
+  // Gather #1 listens silently during JustCall PBX announcement and catches specialist "Hello?" immediately.
+  // Gather #2-4 fall back cleanly if specialist picks up silently, offering strictly Accept or Reject.
   return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
-        ${primaryWhisperTag}
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, except, connect, reject, deny, decline, disregard, busy, take, hello, hi, who is it, number" action="${actionUrl}" method="POST" timeout="${initialListenTimeout}">
+        <Pause length="1"/>
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
-        ${primaryWhisperTag}
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, except, connect, reject, deny, decline, disregard, busy, take, hello, hi, who is it, number" action="${actionUrl}" method="POST" timeout="8">
+        ${fallbackBriefingBlock}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard, busy, take, hello, who is it, number" action="${actionUrl}" method="POST" timeout="8">
-        ${primaryWhisperTag}
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, except, connect, reject, deny, decline, disregard, busy, take, hello, hi, who is it, number" action="${actionUrl}" method="POST" timeout="8">
+        ${fallbackBriefingBlock}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, connect, reject, deny, decline, disregard" action="${actionUrl}" method="POST" timeout="6">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send them to callback options.</Say>
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, accept, except, connect, reject, deny, decline, disregard" action="${actionUrl}" method="POST" timeout="6">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or reject.</Say>
     </Gather>
     <Redirect>${actionUrl}&amp;noAnswer=true</Redirect>
 </Response>`);
 });
 
 // 2. Screen Decision Endpoint: 4-Branch Intelligent Router
-//   Branch 1: JustCall Pre-Ring PBX Announcement ("Connecting to Kara... calls may be recorded") -> Absorb & continue ringing
-//   Branch 2: Specialist Accepts (1 / "connect" / "accept" / "take it" / "yes") -> Instant Direct Conference Bridge
-//   Branch 3: Specialist Answered Phone ("Hello?" / "Who is it?" / "What's going on?" / "What's their phone number?") -> Interactive AI briefing while caller stays on hold
-//   Branch 4: Explicit Reject / Deny / Disregard (2 / "reject" / "deny" / "disregard" / "decline" / "busy"), Voicemail, or Timeout -> Pull caller off hold immediately back to Honey (/transfer-fallback)
+//   Branch 1: JustCall Pre-Ring PBX Announcement -> Absorb & wait for specialist "Hello?"
+//   Branch 2: Specialist Accepts (1 / "accept" / "except" / "connect" / "take it" / "yes") -> "You're now being connected to [Name]" + "di-ding!" bridge chime
+//   Branch 3: Specialist Answered Phone ("Hello?" / "Hi" / "Who is it?" / "What's their phone number?") -> 600ms pause -> "Hi [Name]." -> 400ms pause -> summary -> accept or reject
+//   Branch 4: Explicit Reject / Deny / Disregard (2 / "reject" / "deny" / "disregard" / "decline" / "busy"), Voicemail, or Timeout -> Return caller off hold to Honey (/transfer-fallback)
 app.all('/screen-decision', async (req, res) => {
   const digits = (req.body.Digits || req.query.Digits || '').trim();
   const speech = (req.body.SpeechResult || req.query.SpeechResult || '').toLowerCase().trim();
@@ -13661,9 +13761,12 @@ app.all('/screen-decision', async (req, res) => {
   const isKara = targetSpecialist.toLowerCase().includes('kara');
   const targetFirstName = isKara ? 'Kara' : 'Michael';
   const retryCount = parseInt(req.query.retry || '0', 10) || 0;
+  const alreadyGreeted = String(req.query.greeted || '') === 'true' || retryCount > 0;
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'rhive-voice-live-bridge-910835773728.us-central1.run.app';
+  const protocol = host.includes('localhost') ? 'http' : 'https';
+  const useFlashTts = Boolean(GEMINI_API_KEY) && callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid) && process.env.NODE_ENV !== 'test';
 
-  console.log(`[Screen Decision] Recipient input: Digits="${digits}", Speech="${speech}", Retry=${retryCount}, AfterHours=${isAfterHours}, NoAnswer=${req.query.noAnswer}, Conf="${confName}", CallSid="${callSid}"`);
+  console.log(`[Screen Decision] Recipient input: Digits="${digits}", Speech="${speech}", Retry=${retryCount}, Greeted=${alreadyGreeted}, AfterHours=${isAfterHours}, NoAnswer=${req.query.noAnswer}, Conf="${confName}", CallSid="${callSid}"`);
 
   res.type('text/xml');
 
@@ -13686,13 +13789,12 @@ app.all('/screen-decision', async (req, res) => {
   params.set('conf', confName);
   params.set('callSid', callSid);
 
-  // 1. Carrier PBX Pre-Ring Announcement Filter (e.g. JustCall "Connecting to Kara at R-Hive Construction. Please note all calls may be recorded...")
+  // 1. Carrier PBX Pre-Ring Announcement Filter (e.g. JustCall "Connecting to Kara... calls may be recorded") -> Do NOT increment retry!
   const isPBXGreeting = /(connecting to|calls may be recorded|quality and training|call has been forwarded|please hold while|transferring your call)/i.test(speech);
   if (isPBXGreeting && digits !== '1' && digits !== '2' && retryCount < 3) {
     params.set('pbxPassed', 'true');
-    params.set('retry', String(retryCount + 1));
     const pbxRedirectUrl = `/screen-whisper?${params.toString().replace(/&/g, '&amp;')}`;
-    console.log(`[Screen Decision] 🛡️ Absorbed JustCall pre-ring PBX announcement ("${speech}"). Keeping transfer ring active for ${targetSpecialist}!`);
+    console.log(`[Screen Decision] 🛡️ Absorbed JustCall pre-ring PBX announcement ("${speech}"). Waiting for ${targetFirstName} to answer.`);
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Redirect method="POST">${pbxRedirectUrl}</Redirect>
@@ -13702,10 +13804,10 @@ app.all('/screen-decision', async (req, res) => {
   // 2. Voicemail Greeting Detector (only triggers if specialist's voicemail box answers)
   const isVoicemailGreeting = /(please leave a message|leave a message|after the tone|after the beep|reached the voicemail|mailbox is full|not available to take your call|person you are trying to reach)/i.test(speech);
 
-  // 3. Explicit Accept (Press 1 or say connect / accept / take it / put them through / yes)
+  // 3. Explicit Accept (Press 1 or say accept / except / connect / take it / put them through / yes)
   const isAccepted = !isPBXGreeting && !isVoicemailGreeting && (
     digits === '1' ||
-    /\b(1|one|accept|connect|connect me|take it|take call|take the call|put them through|put him through|put her through|transfer|patch|talk to|yes|yeah|sure|go ahead|send them through)\b/i.test(speech)
+    /\b(1|one|accept|except|i accept|connect|connect me|take it|take call|take the call|put them through|put him through|put her through|put them on|bridge|transfer|patch|talk to|yes|yeah|sure|go ahead|send them through)\b/i.test(speech)
   );
 
   // 4. Explicit Decline / Disregard / Reject / Deny (Press 2 or say reject / deny / disregard / decline / busy / voicemail / no)
@@ -13718,15 +13820,23 @@ app.all('/screen-decision', async (req, res) => {
     if (callSid) {
       runtimeState.markTransferAccepted(callSid, confName);
     }
-    console.log(`[Screen Decision] ✅ Specialist accepted call! Bridging caller ${callSid} & specialist directly into live conference: ${confName}`);
+    console.log(`[Screen Decision] ✅ Specialist accepted call! Announcing connection + "di-ding!" bridge chime on ${confName}.`);
 
-    // Instant live conference bridge for caller (no transfer_ring_bridge.wav 1.85s wait!)
+    const chimeUrl = `${protocol}://${host}/audio/bridge_chime.wav`;
+    const silence600Url = `${protocol}://${host}/audio/silence_600ms.wav`;
+    const [callerConnectAudio, specConnectAudio] = await Promise.all([
+      resolveWhisperAudioTag(`You're now being connected to ${targetFirstName}.`, { host, useFlashTts, timeoutMs: 1800, persistent: true }),
+      resolveWhisperAudioTag('Connecting you now.', { host, useFlashTts, timeoutMs: 1800, persistent: true })
+    ]);
+
     if (callSid && !callSid.startsWith('SIM_') && !isSyntheticCallSid(callSid)) {
       const qParamsStr = params.toString();
       const xmlQParams = qParamsStr.replace(/&/g, '&amp;');
       const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
       const callerBridgeTwiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
+    ${callerConnectAudio.tag}
+    <Play>${chimeUrl}</Play>
     <Dial action="https://${host}/transfer-completed?${xmlQParams}">
         <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true"${getTwilioConfRecordAttr(host)}>${confName}</Conference>
     </Dial>
@@ -13744,28 +13854,31 @@ app.all('/screen-decision', async (req, res) => {
       ).catch(err => console.warn('[Screen Decision Caller Direct Bridge Warning]', err.message));
     }
 
-    // Instant silent live conference bridge for specialist (zero ClockworkWaltz S3 music, $0 Twilio cost)
+    // Specialist hears "Connecting you now." -> 600ms settle -> "di-ding!" chime -> live conference (zero ClockworkWaltz, $0 Twilio cost)
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
+    ${specConnectAudio.tag}
+    <Play>${silence600Url}</Play>
+    <Play>${chimeUrl}</Play>
     <Dial>
         <Conference beep="false" waitUrl="" startConferenceOnEnter="true" endConferenceOnExit="true">${confName}</Conference>
     </Dial>
 </Response>`);
   }
 
-  // 5. Specialist Answered Phone ("Hello?", "Hi", "Who is it?", "What's going on?", "What's their number?", "Repeat that")
-  // Interactive AI Screening Conversation BEFORE taking the caller off hold!
+  // 5. Specialist Answered Phone ("Hello?", "Hi", "Who is it?", "What's going on?", "What's their phone number?")
+  // Exact live flow: 600ms pause -> "Hi Michael." -> 400ms pause -> quick summary -> strictly "accept or reject".
   if (!isExplicitDecline && !isVoicemailGreeting && !isNoAnswerTimeout && speech.length > 0 && retryCount < 6) {
     params.set('pbxPassed', 'true');
+    params.set('greeted', 'true');
     params.set('retry', String(retryCount + 1));
     const retryActionUrl = `/screen-decision?${params.toString().replace(/&/g, '&amp;')}`;
-    const ttsCallerName = escapeXml(formatAcronymsForTts(callerName));
     const callerPhoneParam = req.query.callerPhone || req.body.callerPhone || '';
     const wantsNumber = /\b(number|phone|callback|caller id)\b/i.test(speech);
     const phoneClausePlain = (wantsNumber && callerPhoneParam)
       ? ` Their number is ${callerPhoneParam.replace(/^\+1/, '').split('').join(' ')}.`
       : '';
-    const naturalReplyText = buildScreenWhisperSpokenText({
+    const { greetingText, summaryText } = buildScreenWhisperParts({
       targetFirstName,
       callerName,
       companyName,
@@ -13775,18 +13888,30 @@ app.all('/screen-decision', async (req, res) => {
       vipNote,
       phoneClausePlain,
       isAfterHours,
-      followUpOnly: retryCount > 0
+      followUpOnly: alreadyGreeted
     });
-    const naturalReplyXml = escapeXml(naturalReplyText).replace(/\bR hive\b/g, '<sub alias="R hive">R-hive</sub>');
 
-    console.log(`[Screen Decision] 🎙️ Specialist conversed: "${speech}" (Turn ${retryCount + 1}). Briefing specialist while caller stays on hold.`);
+    const [greetAudio, summaryAudio] = await Promise.all([
+      alreadyGreeted
+        ? Promise.resolve(null)
+        : resolveWhisperAudioTag(greetingText, { host, useFlashTts, timeoutMs: 2500, persistent: true }),
+      resolveWhisperAudioTag(summaryText, { host, useFlashTts, timeoutMs: 4200 })
+    ]);
+
+    const silence600Tag = `<Play>${protocol}://${host}/audio/silence_600ms.wav</Play>`;
+    const silence400Tag = `<Play>${protocol}://${host}/audio/silence_400ms.wav</Play>`;
+    const spokenLeadBlock = (!alreadyGreeted && greetAudio)
+      ? `${silence600Tag}\n        ${greetAudio.tag}\n        ${silence400Tag}\n        ${summaryAudio.tag}`
+      : `${silence400Tag}\n        ${summaryAudio.tag}`;
+
+    console.log(`[Screen Decision] 🎙️ Specialist conversed: "${speech}" (Turn ${retryCount + 1}, firstGreet=${!alreadyGreeted}). Delivering conversational briefing while caller stays on hold.`);
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline, take, busy, number, who is it" action="${retryActionUrl}" method="POST" timeout="10">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>${naturalReplyXml}</Say>
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, except, reject, deny, disregard, decline, take, busy, number, who is it" action="${retryActionUrl}" method="POST" timeout="10">
+        ${spokenLeadBlock}
     </Gather>
-    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, reject, deny, disregard, decline" action="${retryActionUrl}" method="POST" timeout="8">
-        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or press 1 to talk to ${ttsCallerName}, or say reject or press 2 to send them to callback options.</Say>
+    <Gather input="dtmf speech" numDigits="1" speechTimeout="1" speechModel="phone_call" enhanced="true" hints="1, 2, one, two, connect, accept, except, reject, deny, disregard, decline" action="${retryActionUrl}" method="POST" timeout="8">
+        <Say voice="Google.en-US-Neural2-F"><break time="150ms"/>Say accept or reject.</Say>
     </Gather>
     <Redirect>${retryActionUrl}&amp;noAnswer=true</Redirect>
 </Response>`);
@@ -14799,6 +14924,15 @@ server.listen(PORT, () => {
   console.log('Web Voice Stream: ws://localhost:' + PORT + '/web-voice-stream ($0 Twilio Testing)');
   console.log('AI Co-Pilot Bridge: ws://localhost:' + PORT + '/ws/copilot (Zero-Tax Human-Call Co-Pilot)');
   if (process.env.NODE_ENV !== 'test' && GEMINI_API_KEY && !String(GEMINI_API_KEY).includes('placeholder')) {
-    synthesizeHoneyWhisperClip(ai, 'Connecting you now!', { timeoutMs: 6000, persistent: true }).catch(() => {});
+    const warmPersistentClips = [
+      'Hi Michael.',
+      'Hi Kara.',
+      "You're now being connected to Michael.",
+      "You're now being connected to Kara.",
+      'Connecting you now.'
+    ];
+    for (const clipTxt of warmPersistentClips) {
+      synthesizeHoneyWhisperClip(ai, clipTxt, { timeoutMs: 8000, persistent: true }).catch(() => {});
+    }
   }
 });
