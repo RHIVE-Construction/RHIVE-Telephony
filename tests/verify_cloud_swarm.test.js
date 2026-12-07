@@ -79,6 +79,7 @@ const {
   CARRIER_SHIELD_SIDS,
   TRANSFER_MODES,
   TWILIO_ALREADY_IN_TWILIO_ERROR_CODE,
+  classifyPortingEmailIntent,
   createPortMasterAgent
 } = require('../src/swarm/portMasterAgent');
 
@@ -1177,6 +1178,75 @@ async function runAllTests() {
       const content = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
       assert(!/\b(docRef|tx)\.(set|delete)\s*\(/.test(content), `Banned Firestore .set()/.delete() found in ${rel}`);
     }
+  });
+
+  await test('PortMaster classifyPortingEmailIntent treats Twilio Error 22132 internal transfer guidance as INTERNAL_TRANSFER_UPDATE (zero false rejection alerts) & heals stale rejection status', async () => {
+    const store = createInMemorySwarmStore();
+    const canaryDid = '+17438876637';
+    await store.safeUpsertDoc('porting_waves', canaryDid, {
+      id: canaryDid,
+      e164: canaryDid,
+      wave: 0,
+      status: 'rejected_action_required',
+      lastRejectionNote: 'stale false Error 22132 alert',
+      milestones: {},
+      isDeleted: false
+    });
+
+    const isaBellBody =
+      'Error 22132 means this number needs a Twilio account-to-account transfer, not a port-in. ' +
+      'Our transfer guidance calls for both accounts approval. Michael has already authorized receiving the number, ' +
+      'but JustCall acknowledgment does not yet approve its release. JustCall, can you explicitly authorize releasing +17438876637 from your Twilio account?';
+
+    assert.strictEqual(
+      classifyPortingEmailIntent('Re: Twilio-to-Twilio Account Transfer', isaBellBody),
+      'INTERNAL_TRANSFER_UPDATE'
+    );
+    assert.strictEqual(
+      classifyPortingEmailIntent('Port-In Rejected', 'Your request was rejected due to invalid PIN mismatch.'),
+      'PORT_REJECTED'
+    );
+
+    const chatMessages = [];
+    const mockGmail = {
+      users: {
+        messages: {
+          list: async () => ({ data: { messages: [{ id: 'gmail_isa_bell_22132' }] } }),
+          get: async () => ({
+            data: {
+              id: 'gmail_isa_bell_22132',
+              payload: {
+                headers: [
+                  { name: 'From', value: 'Isa Bell <isa.bell@twilio.com>' },
+                  { name: 'Subject', value: 'Re: Twilio-to-Twilio Account Transfer - +17438876637' },
+                  { name: 'Date', value: 'Mon, 07 Dec 2026 12:04:13 -0600' }
+                ],
+                body: { data: Buffer.from(isaBellBody, 'utf8').toString('base64url') }
+              }
+            }
+          })
+        }
+      }
+    };
+
+    const portMaster = createPortMasterAgent({
+      store,
+      gmailClient: mockGmail,
+      chatDispatcher: async (msg) => {
+        chatMessages.push(msg);
+        return { dispatched: true };
+      }
+    });
+
+    const scanRes = await portMaster.scanPortingEmails();
+    assert.strictEqual(scanRes.ok, true);
+    assert.strictEqual(scanRes.matchedEmails.length, 1);
+    assert.strictEqual(scanRes.matchedEmails[0].intent, 'INTERNAL_TRANSFER_UPDATE');
+    assert.strictEqual(chatMessages.length, 0, 'Must NOT fire PORTMASTER REJECTION ALERT on Error 22132 guidance');
+
+    const healedWave = await store.getDoc('porting_waves', canaryDid);
+    assert.strictEqual(healedWave.status, 'awaiting_losing_approval');
+    assert.strictEqual(healedWave.lastRejectionNote, null);
   });
 
   console.log('======================================================================');

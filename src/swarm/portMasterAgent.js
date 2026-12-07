@@ -180,18 +180,67 @@ async function twilioRequestJson(url, { method = 'GET', headers = {}, body = und
 }
 
 /**
- * Initializes Gmail API client for michael@rhiveconstruction.com using:
- *   1. Domain-Wide Delegation (DWD) Service Account impersonating michael@rhiveconstruction.com:
- *      - GOOGLE_WORKSPACE_DWD_SA_BASE64 env var (Cloud Run production secret)
- *      - GOOGLE_WORKSPACE_DWD_SA_PATH env var or omni-clone/auth/service-account.json
- *   2. RHIVE_GMAIL_TOKEN_BASE64 env var (OAuth token fallback)
- *   3. /tmp/rhive_gmail_token.json or config/rhive_token.json fallback
+ * Build OAuth2 Gmail client from RHIVE_GMAIL_TOKEN_BASE64, /tmp/rhive_gmail_token.json,
+ * or local config/rhive_token.json. Supports flat or nested { installed / web } credentials.
  */
-function getGmailClient() {
+function buildOAuthGmailClient() {
   if (!google) return null;
+  let tokenData = null;
 
-  // 1. Prefer Workspace DWD Service Account impersonating michael@rhiveconstruction.com
-  //    (config/rhive_token.json was empirically verified to belong to personal mjrob14@gmail.com)
+  if (process.env.RHIVE_GMAIL_TOKEN_BASE64) {
+    try {
+      const decoded = Buffer.from(process.env.RHIVE_GMAIL_TOKEN_BASE64, 'base64').toString('utf8');
+      tokenData = JSON.parse(decoded);
+    } catch (err) {
+      console.warn('[PortMaster] Failed decoding RHIVE_GMAIL_TOKEN_BASE64:', err.message);
+    }
+  }
+
+  if (!tokenData) {
+    const candidatePaths = [
+      path.join('/tmp', 'rhive_gmail_token.json'),
+      path.join(__dirname, '..', '..', 'config', 'rhive_token.json')
+    ];
+    const foundPath = candidatePaths.find((p) => fs.existsSync(p));
+    if (foundPath) {
+      try {
+        tokenData = JSON.parse(fs.readFileSync(foundPath, 'utf8'));
+      } catch (err) {
+        console.warn(`[PortMaster] Failed reading Gmail token at ${foundPath}:`, err.message);
+      }
+    }
+  }
+
+  if (!tokenData || (!tokenData.refresh_token && !tokenData.access_token)) {
+    return null;
+  }
+
+  const clientId =
+    tokenData.client_id ||
+    tokenData.installed?.client_id ||
+    tokenData.web?.client_id ||
+    process.env.GOOGLE_OAUTH_CLIENT_ID;
+  const clientSecret =
+    tokenData.client_secret ||
+    tokenData.installed?.client_secret ||
+    tokenData.web?.client_secret ||
+    process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+
+  const oAuth2Client = new google.auth.OAuth2(clientId, clientSecret);
+  oAuth2Client.setCredentials({
+    access_token: tokenData.access_token,
+    refresh_token: tokenData.refresh_token,
+    expiry_date: tokenData.expiry_date
+  });
+  return google.gmail({ version: 'v1', auth: oAuth2Client });
+}
+
+/**
+ * Build Workspace Domain-Wide Delegation (DWD) JWT Gmail client impersonating
+ * michael@rhiveconstruction.com via GOOGLE_WORKSPACE_DWD_SA_BASE64 or local SA JSON.
+ */
+function buildDwdGmailClient() {
+  if (!google) return null;
   const dwdSubject =
     process.env.RHIVE_GMAIL_IMPERSONATE_EMAIL || 'michael@rhiveconstruction.com';
   let dwdSaCreds = null;
@@ -245,48 +294,27 @@ function getGmailClient() {
       console.warn('[PortMaster] Failed initializing DWD JWT Gmail client:', err.message);
     }
   }
-
-  // 2. Fallback to OAuth2 token (RHIVE_GMAIL_TOKEN_BASE64 or local token JSON)
-  let tokenData = null;
-
-  if (process.env.RHIVE_GMAIL_TOKEN_BASE64) {
-    try {
-      const decoded = Buffer.from(process.env.RHIVE_GMAIL_TOKEN_BASE64, 'base64').toString('utf8');
-      tokenData = JSON.parse(decoded);
-    } catch (err) {
-      console.warn('[PortMaster] Failed decoding RHIVE_GMAIL_TOKEN_BASE64:', err.message);
-    }
-  }
-
-  if (!tokenData) {
-    const candidatePaths = [
-      path.join('/tmp', 'rhive_gmail_token.json'),
-      path.join(__dirname, '..', '..', 'config', 'rhive_token.json')
-    ];
-    const foundPath = candidatePaths.find((p) => fs.existsSync(p));
-    if (foundPath) {
-      try {
-        tokenData = JSON.parse(fs.readFileSync(foundPath, 'utf8'));
-      } catch (err) {
-        console.warn(`[PortMaster] Failed reading Gmail token at ${foundPath}:`, err.message);
-      }
-    }
-  }
-
-  if (tokenData && (tokenData.refresh_token || tokenData.access_token)) {
-    const oAuth2Client = new google.auth.OAuth2(
-      tokenData.client_id || process.env.GOOGLE_OAUTH_CLIENT_ID,
-      tokenData.client_secret || process.env.GOOGLE_OAUTH_CLIENT_SECRET
-    );
-    oAuth2Client.setCredentials({
-      access_token: tokenData.access_token,
-      refresh_token: tokenData.refresh_token,
-      expiry_date: tokenData.expiry_date
-    });
-    return google.gmail({ version: 'v1', auth: oAuth2Client });
-  }
-
   return null;
+}
+
+/**
+ * Returns ordered Gmail client candidates for automatic failover if DWD lacks
+ * gmail.modify authorization or an OAuth token is revoked.
+ */
+function getGmailClientCandidates() {
+  const oauthClient = buildOAuthGmailClient();
+  const dwdClient = buildDwdGmailClient();
+  const preferOAuth =
+    Boolean(process.env.RHIVE_GMAIL_TOKEN_BASE64) &&
+    process.env.RHIVE_PREFER_DWD_GMAIL !== 'true';
+  return (preferOAuth ? [oauthClient, dwdClient] : [dwdClient, oauthClient]).filter(Boolean);
+}
+
+/**
+ * Initializes primary Gmail API client for michael@rhiveconstruction.com.
+ */
+function getGmailClient() {
+  return getGmailClientCandidates()[0] || null;
 }
 
 function decodeGmailBody(payload = {}) {
@@ -336,10 +364,20 @@ function extractTwilioAccountSids(text = '', excludeSid = DEFAULT_GAINING_ACCOUN
 
 function classifyPortingEmailIntent(subject = '', body = '') {
   const combined = `${subject}\n${body}`.toLowerCase();
-  if (/\b(reject|rejected|mismatch|error|failed|denied|invalid pin|invalid account)\b/.test(combined)) {
+  const isInternalTransferGuidance =
+    /\b(error\s*22132|already_in_twilio_different_owner|account-to-account transfer|account transfer|ac[a-f0-9]{32}|twilio account sid|approve.*transfer|moving numbers between twilio|authorize releasing)\b/.test(
+      combined
+    );
+  const hasGenuineRejection =
+    /\b(port(?:-in)? rejected|transfer rejected|rejected|reject|mismatch|port(?:-in)? failed|transfer failed|request denied|denied|invalid pin|invalid account|unable to process|cannot release|refuse release)\b/.test(
+      combined
+    ) ||
+    (!isInternalTransferGuidance && /\b(error|failed)\b/.test(combined));
+
+  if (hasGenuineRejection) {
     return 'PORT_REJECTED';
   }
-  if (/\b(transfer complete|successfully moved|moved to your account|port(?:-in)? complete|foc completed|ported)\b/.test(combined)) {
+  if (/\b(transfer complete|successfully moved|moved to your account|port(?:-in)? complete|foc completed|successfully ported|already ported)\b/.test(combined)) {
     return 'PORT_COMPLETED';
   }
   if (/\b(loa|letter of authorization|e-?sign|signature required|docusign|sign your loa)\b/.test(combined)) {
@@ -348,7 +386,7 @@ function classifyPortingEmailIntent(subject = '', body = '') {
   if (/\b(foc|firm order commitment|scheduled port|target port date)\b/.test(combined)) {
     return 'FOC_SCHEDULED';
   }
-  if (/\b(account transfer|ac[a-f0-9]{32}|twilio account sid|approve.*transfer|moving numbers between twilio)\b/.test(combined)) {
+  if (isInternalTransferGuidance) {
     return 'INTERNAL_TRANSFER_UPDATE';
   }
   if (/\b(csr|customer service record|account number|port(?:-out)? pin|transfer pin)\b/.test(combined)) {
@@ -599,8 +637,8 @@ function createPortMasterAgent({
   // --------------------------------------------------------------------------
 
   async function scanPortingEmails({ activeDids = ALL_PORTING_DIDS, maxResults = 20 } = {}) {
-    const gmail = gmailClient || getGmailClient();
-    if (!gmail) {
+    const candidates = gmailClient ? [gmailClient] : getGmailClientCandidates();
+    if (candidates.length === 0) {
       return {
         ok: false,
         skipped: true,
@@ -609,12 +647,37 @@ function createPortMasterAgent({
       };
     }
 
-    const query = 'from:(help@justcall.io OR twilio.com) newer_than:30d';
-    const listRes = await gmail.users.messages.list({
-      userId: 'me',
-      q: query,
-      maxResults
-    });
+    const query = 'from:(justcall.io OR twilio.com) newer_than:30d';
+    let gmail = null;
+    let listRes = null;
+    let lastAuthErr = null;
+    for (const candidate of candidates) {
+      try {
+        listRes = await candidate.users.messages.list({
+          userId: 'me',
+          q: query,
+          maxResults
+        });
+        gmail = candidate;
+        break;
+      } catch (err) {
+        lastAuthErr = err;
+        const msg = String(err?.message || '');
+        const status = Number(err?.code || err?.status || err?.response?.status || 0);
+        const isAuthFail =
+          status === 401 ||
+          status === 403 ||
+          /unauthorized_client|invalid_grant|insufficient|invalid_client/i.test(msg);
+        if (isAuthFail && candidates.length > 1) {
+          console.warn('[PortMaster] Gmail candidate failed auth, trying fallback:', msg);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!gmail || !listRes) {
+      throw lastAuthErr || new Error('All Gmail client candidates failed.');
+    }
     const rawMessages = listRes?.data?.messages || [];
     const matchedEmails = [];
     const newlyProcessedIds = [];
@@ -666,6 +729,12 @@ function createPortMasterAgent({
           extra.arrivalWatcherActive = true;
         }
         if (intent === 'CSR_RECEIVED' || intent === 'INTERNAL_TRANSFER_UPDATE') {
+          const existingWave = await resolvedStore.getDoc('porting_waves', did);
+          if (existingWave?.status === 'rejected_action_required') {
+            extra.status =
+              intent === 'INTERNAL_TRANSFER_UPDATE' ? 'awaiting_losing_approval' : 'csr_received';
+            extra.lastRejectionNote = null;
+          }
           await recordMilestone(did, 'csr_received', `Gmail ${msgId}: ${subject}`, extra);
         } else if (intent === 'PORT_REJECTED') {
           await resolvedStore.safeUpsertDoc('porting_waves', did, {
@@ -1480,6 +1549,7 @@ module.exports = {
   normalizeE164,
   getWaveForDid,
   getGmailClient,
+  classifyPortingEmailIntent,
   buildTwilioInternalTransferKit,
   provisionCarrierShieldForNumber,
   createPortMasterAgent

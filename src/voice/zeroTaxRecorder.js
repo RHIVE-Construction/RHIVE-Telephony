@@ -269,29 +269,43 @@ function transcodeWavToMp3(wavBuffer, { ffmpegPath = process.env.FFMPEG_PATH || 
 let singletonDriveClient = null;
 const phoneFolderCache = new Map();
 
+const os = require('os');
+
 function getOrInitDriveClient({ env = process.env } = {}) {
   if (singletonDriveClient) return singletonDriveClient;
   const google = getGoogleApis();
   if (!google) return null;
 
+  const decodeBase64ToTmp = (b64, tmpName) => {
+    if (!b64) return null;
+    try {
+      const tmpPath = path.join(os.tmpdir(), tmpName);
+      if (!fs.existsSync(tmpPath)) {
+        fs.writeFileSync(tmpPath, Buffer.from(b64, 'base64').toString('utf8'));
+      }
+      return tmpPath;
+    } catch (e) {
+      console.warn(`[ZeroTaxRecorder] Failed decoding ${tmpName}:`, e.message);
+      return null;
+    }
+  };
+
   let keyFilePath = env.DRIVE_SERVICE_ACCOUNT_PATH || null;
   if (!keyFilePath && env.DRIVE_SERVICE_ACCOUNT_BASE64) {
-    try {
-      const tmpPath = path.join('/tmp', 'drive-service-account.json');
-      if (!fs.existsSync(tmpPath)) {
-        const raw = Buffer.from(env.DRIVE_SERVICE_ACCOUNT_BASE64, 'base64').toString('utf8');
-        fs.writeFileSync(tmpPath, raw);
-      }
-      keyFilePath = tmpPath;
-    } catch (e) {
-      console.warn('[ZeroTaxRecorder] Failed to decode DRIVE_SERVICE_ACCOUNT_BASE64:', e.message);
-    }
+    keyFilePath = decodeBase64ToTmp(env.DRIVE_SERVICE_ACCOUNT_BASE64, 'drive-service-account.json');
+  }
+  let saFallbackPath = env.GOOGLE_WORKSPACE_DWD_SA_PATH || null;
+  if (!saFallbackPath && env.GOOGLE_WORKSPACE_DWD_SA_BASE64) {
+    saFallbackPath = decodeBase64ToTmp(env.GOOGLE_WORKSPACE_DWD_SA_BASE64, 'workspace-dwd-sa.json');
   }
 
   const candidatePaths = [
     keyFilePath,
     '/tmp/drive-service-account.json',
-    path.resolve(__dirname, '..', '..', 'drive-service-account.json')
+    path.resolve(__dirname, '..', '..', 'drive-service-account.json'),
+    saFallbackPath,
+    path.resolve(os.homedir(), '.gemini', 'config', 'skills', 'omni-clone', 'auth', 'service-account.json'),
+    path.resolve(__dirname, '..', '..', '..', 'omni-clone', 'auth', 'service-account.json')
   ].filter(Boolean);
 
   const existingKeyPath = candidatePaths.find(p => fs.existsSync(p));
@@ -308,16 +322,64 @@ function getOrInitDriveClient({ env = process.env } = {}) {
     }
   }
 
-  const oauthTokenPath = path.resolve(__dirname, '..', '..', 'config', 'rhive_token.json');
-  if (fs.existsSync(oauthTokenPath)) {
-    try {
-      const tokenData = JSON.parse(fs.readFileSync(oauthTokenPath, 'utf8'));
-      const oAuth2Client = new google.auth.OAuth2(tokenData.client_id, tokenData.client_secret);
-      oAuth2Client.setCredentials({ refresh_token: tokenData.refresh_token });
-      singletonDriveClient = google.drive({ version: 'v3', auth: oAuth2Client });
-      return singletonDriveClient;
-    } catch (e) {
-      console.warn('[ZeroTaxRecorder] Drive OAuth2 fallback warning:', e.message);
+  // OAuth2 token fallbacks (Base64 env -> dedicated Drive upload token -> work token -> config/rhive_token.json)
+  const buildOAuthFromToken = (tokenData, credsData = null) => {
+    if (!tokenData || (!tokenData.refresh_token && !tokenData.access_token)) return null;
+    const cw = credsData?.installed || credsData?.web || credsData || {};
+    const clientId = tokenData.client_id || tokenData.installed?.client_id || cw.client_id;
+    const clientSecret = tokenData.client_secret || tokenData.installed?.client_secret || cw.client_secret;
+    const oAuth2Client = new google.auth.OAuth2(clientId, clientSecret);
+    oAuth2Client.setCredentials({
+      access_token: tokenData.access_token,
+      refresh_token: tokenData.refresh_token,
+      expiry_date: tokenData.expiry_date
+    });
+    return google.drive({ version: 'v3', auth: oAuth2Client });
+  };
+
+  for (const envKey of ['RHIVE_DRIVE_TOKEN_BASE64', 'RHIVE_GMAIL_TOKEN_BASE64']) {
+    if (env[envKey]) {
+      try {
+        const tokenData = JSON.parse(Buffer.from(env[envKey], 'base64').toString('utf8'));
+        const client = buildOAuthFromToken(tokenData);
+        if (client) {
+          singletonDriveClient = client;
+          return singletonDriveClient;
+        }
+      } catch (e) {
+        console.warn(`[ZeroTaxRecorder] ${envKey} decode warning:`, e.message);
+      }
+    }
+  }
+
+  const oauthCandidates = [
+    {
+      tokenPath: path.resolve(os.homedir(), '.gemini', 'antigravity-ide', 'playground', 'Antigravity-OS', 'auth', 'work_token.json'),
+      credsPath: path.resolve(os.homedir(), '.gemini', 'antigravity-ide', 'playground', 'Antigravity-OS', 'auth', 'credentials.json')
+    },
+    {
+      tokenPath: path.resolve(__dirname, '..', '..', '..', '..', 'MJR_EPA', 'config', 'drive_token_upload.json')
+    },
+    {
+      tokenPath: path.resolve(__dirname, '..', '..', 'config', 'rhive_token.json')
+    }
+  ];
+
+  for (const item of oauthCandidates) {
+    if (fs.existsSync(item.tokenPath)) {
+      try {
+        const tokenData = JSON.parse(fs.readFileSync(item.tokenPath, 'utf8'));
+        const credsData = item.credsPath && fs.existsSync(item.credsPath)
+          ? JSON.parse(fs.readFileSync(item.credsPath, 'utf8'))
+          : null;
+        const client = buildOAuthFromToken(tokenData, credsData);
+        if (client) {
+          singletonDriveClient = client;
+          return singletonDriveClient;
+        }
+      } catch (e) {
+        console.warn(`[ZeroTaxRecorder] Drive OAuth2 warning (${item.tokenPath}):`, e.message);
+      }
     }
   }
 

@@ -14,16 +14,29 @@
     "brandedCallingTrustProductSid": null,
     "brandedCallingConsoleUrl": "https://console.twilio.com/us1/develop/voice/manage/branded-calling"
   },
+  "chatTimeline": {
+    "firstChatStartedAt": "2026-12-01T20:09:36.000Z",
+    "firstProceedApprovedAt": "2026-12-01T22:08:40.000Z"
+  },
   "createdAt": "2026-11-29T23:09:51.407Z",
-  "updatedAt": "2026-11-30T16:32:15.941Z",
+  "updatedAt": "2026-12-07T17:57:00.000Z",
   "milestones": {
     "csr_requested": {
       "at": "2026-11-30T16:32:15.940Z",
       "note": "Sent Day-0 CSR, Account# & PIN email from michael@rhiveconstruction.com to help@justcall.io (Gmail ID: 1a22d4cc97c1e80a)"
+    },
+    "csr_received": {
+      "at": "2026-12-02T03:29:27.000Z",
+      "note": "Pushya sent CSR/PIN 9705 (Gmail ID 1a234ccd4a89f316, Dec 2); Yashasvi sent full Losing Twilio SID AC_REDACTED_LOSING_TWILIO_SID on Dec 4 (1a241e3d3cf891e7)"
+    },
+    "twilio_submitted": {
+      "at": "2026-12-07T17:49:43.000Z",
+      "note": "Sent JustCall approval reply (1a251a03279dfb20) & Twilio porting email (1a251a034e578d51 -> porting@twilio.com, isa.bell@twilio.com, help@justcall.io; help@twilio.com bounced 550)"
     }
   },
   "slaSummaryHours": {
-    "csrTurnaroundHours": null,
+    "csrTurnaroundHours": 34.95,
+    "fullLosingSidHours": 95.96,
     "twilioPortFocHours": null,
     "webhookBindHoursPostFoc": null,
     "tenDlcApprovalHoursPostFoc": null,
@@ -32,6 +45,7 @@
     "totalEndToEndHours": null
   },
   "notes": [
-    "2026-11-30T16:51:16Z — Yashasvi (JustCall Support, Gmail ID 1a22d5e360f8e5f3) confirmed upstream provider request raised for +1-743-887-6637 CSR/PIN (ETA <=24h) and number remains active."
+    "2026-11-30T16:51:16Z — Yashasvi (JustCall Support, Gmail ID 1a22d5e360f8e5f3) confirmed upstream provider request raised for +1-743-887-6637 CSR/PIN (ETA <=24h) and number remains active.",
+    "2026-12-07T17:49:44Z — Error 22132 confirmed (JustCall carrier is Twilio AC_REDACTED_LOSING_TWILIO_SID). Sent JustCall approval reply & porting@twilio.com transfer request; Twilio Console ticket recommended if Twilio requires portal authentication."
   ]
 }

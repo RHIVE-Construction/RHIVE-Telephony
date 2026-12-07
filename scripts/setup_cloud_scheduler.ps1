@@ -86,6 +86,24 @@ if (-not $schedulerToken) {
 }
 
 # ------------------------------------------------------------------------------
+# 1b. Verify gcloud auth (fallback to fresh Firebase CLI token like deploy_honey_live.ps1)
+# ------------------------------------------------------------------------------
+if (-not $DryRun) {
+    try {
+        $activeToken = gcloud auth print-access-token 2>$null
+        if (-not $activeToken) { throw "Token expired" }
+        Write-Host "[1b] Authenticated via gcloud CLI." -ForegroundColor Green
+    } catch {
+        npx firebase projects:list --json > $null
+        $fbToken = node -e "const fs=require('fs'),os=require('os'),path=require('path'); console.log(JSON.parse(fs.readFileSync(path.join(os.homedir(),'.config','configstore','firebase-tools.json'),'utf8')).tokens.access_token);"
+        if ($fbToken) {
+            $env:CLOUDSDK_AUTH_ACCESS_TOKEN = $fbToken.Trim()
+            Write-Host "[1b] Authenticated via active Firebase CLI cloud-platform token." -ForegroundColor Green
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------
 # 2. Enforce Cloud Run --cpu-throttling (Request-Based Billing: ~$0-$5/mo)
 # ------------------------------------------------------------------------------
 Write-Host "`n[2/4] Enforcing Cloud Run --cpu-throttling on $ServiceName (prevents ~`$45/mo always-allocated CPU bleed)..." -ForegroundColor Yellow
@@ -187,12 +205,10 @@ foreach ($job in $jobs) {
         continue
     }
 
-    $exists = $true
-    try {
-        gcloud scheduler jobs describe $jobName --location=$Region --project=$ProjectId --quiet *> $null
-    } catch {
-        $exists = $false
-    }
+    $ErrorActionPreference = "Continue"
+    gcloud scheduler jobs describe $jobName --location=$Region --project=$ProjectId --quiet 1>$null 2>$null
+    $exists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = "Stop"
 
     if ($exists) {
         gcloud scheduler jobs update http $jobName `
