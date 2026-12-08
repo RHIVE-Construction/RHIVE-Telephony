@@ -33,19 +33,19 @@ async function verifyProduction() {
     `Cloud Run /health reports version: ${health.data.version} (${health.data.revision}, Spoken Brand: ${health.data.spokenBrandPhonetic}, Title: ${health.data.agentTitle})`
   );
   assert(
-    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 18 && health.data.models?.decisionsAuditor === 'gemini-4-neon',
-    `Cloud Run /health confirms geminiKeyConfigured=true, zeroDeadAirFallback=true, transfer_ring_bridge.wav, 18 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
+    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 23 && health.data.models?.decisionsAuditor === 'gemini-4-neon',
+    `Cloud Run /health confirms geminiKeyConfigured=true, zeroDeadAirFallback=true, transfer_ring_bridge.wav, 23 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
   );
   assert(
     health.data.promptApproxTokens > 500 && health.data.promptApproxTokens < 5000 && health.data.flashTtsWhispersEnabled === true && health.data.twilioMarkSyncEnabled === true && health.data.piiRedactionActive === true,
     `Cloud Run /health confirms V2.0 optimizations (promptTokens=${health.data.promptApproxTokens}, flashTtsWhispers=true, markSync=true, piiRedaction=true)`
   );
 
-  // 2. Live AQuA 18-Invariant Health + 24/7 Moderator + Live Canary
+  // 2. Live AQuA 23-Invariant Health + 24/7 Moderator + Live Canary
   const aquaHealth = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-health`);
   assert(
-    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 18 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
-    `GET /api/telephony/aqua-health verifies 18 Must Invariants & Command Center Moderator (${aquaHealth.data.executiveSyncSpace})`
+    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 23 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+    `GET /api/telephony/aqua-health verifies 23 Must Invariants & Command Center Moderator (${aquaHealth.data.executiveSyncSpace})`
   );
 
   const canary = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-canary`, { testMode: true });
@@ -228,8 +228,8 @@ async function verifyProduction() {
     ]
   });
   assert(
-    decisionsProd.status === 200 && decisionsProd.data.schema?.invariantsCount === 18 && decisionsProd.data.audit?.scamRobocallDetected === true && (decisionsProd.data.audit?.violations?.length || 0) >= 3,
-    `Production POST /api/telephony/decisions-audit evaluates 18 invariants & catches scam robocall + I-15/I-16/I-17 (${decisionsProd.data.audit?.modelUsed})`
+    decisionsProd.status === 200 && decisionsProd.data.schema?.invariantsCount === 23 && decisionsProd.data.audit?.scamRobocallDetected === true && (decisionsProd.data.audit?.violations?.length || 0) >= 3,
+    `Production POST /api/telephony/decisions-audit evaluates 23 invariants & catches scam robocall + I-15/I-16/I-17 (${decisionsProd.data.audit?.modelUsed})`
   );
 
   // 5B. Live Production Silent VIP Directory (Google Drive Commercial & Residential + UNPHC Fast-Pass + Privacy Shield)

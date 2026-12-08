@@ -126,7 +126,7 @@ async function runTests() {
     assert(res.status === 200 && res.data.status === 'ok', 'GET /health returns 200 OK');
     assert(res.data.revision === 'Rev 76' && res.data.version === '2.0.0', 'Health reports revision: Rev 76 (v2.0.0)');
     assert(res.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && res.data.agentTitle === 'AI Roof Specialist' && res.data.sotaVoiceOptimizations === true, 'Health confirms R-hive IPA lock, AI Roof Specialist title & SOTA voice optimizations');
-    assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 18 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 18 invariants, 2.5s greeting shield & 240ms sustained barge-in');
+    assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 23 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 23 invariants, 2.5s greeting shield & 240ms sustained barge-in');
     assert(res.data.models?.decisionsAuditor === 'gemini-4-neon' && res.data.models?.goldfishVerifier === 'gemini-4-neon', 'Health reports direct Decisions API (gemini-4-neon) & Neon Goldfish (gemini-4-neon)');
     assert(res.data.promptApproxTokens > 500 && res.data.promptApproxTokens < 5000 && res.data.flashTtsWhispersEnabled === true && res.data.twilioMarkSyncEnabled === true && res.data.piiRedactionActive === true, `Health confirms compressed Honey prompt (${res.data.promptApproxTokens} tokens), Flash TTS whispers, Twilio mark sync & PII redaction`);
     assert(res.data.ambientCompositeLoaded === true, 'Health reports ambientCompositeLoaded: true');
@@ -564,8 +564,8 @@ async function runTests() {
     );
 
     assert(
-      aquaHealthRes.data.invariantsCount === 18 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
-      'AQuA health exposes all 18 Must Invariants & 24/7 Omni-Swarm Command Center Space (spaces/AAQACbeNsSM)'
+      aquaHealthRes.data.invariantsCount === 23 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+      'AQuA health exposes all 23 Must Invariants & 24/7 Omni-Swarm Command Center Space (spaces/AAQACbeNsSM)'
     );
 
     const driftAuditRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
@@ -584,8 +584,8 @@ async function runTests() {
 
     const briefRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-daily-brief`, { dispatchChat: false });
     assert(
-      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 18,
-      'POST /api/telephony/aqua-daily-brief builds 18-invariant Command Center report with p50/p95 latency & Goldfish constellations'
+      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 23,
+      'POST /api/telephony/aqua-daily-brief builds 23-invariant Command Center report with p50/p95 latency & Goldfish constellations'
     );
 
     const shieldRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/carrier-shield`);
@@ -603,8 +603,8 @@ async function runTests() {
 
     const invJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'aqua_invariants.json'), 'utf8'));
     assert(
-      Array.isArray(invJson.invariants) && invJson.invariants.length === 18 && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
-      'Canonical tests/aqua_invariants.json (18 invariants) & docs/canary_port_17438876637_kit.md verified'
+      Array.isArray(invJson.invariants) && invJson.invariants.length === 23 && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
+      'Canonical tests/aqua_invariants.json (23 invariants) & docs/canary_port_17438876637_kit.md verified'
     );
 
     const tfRes = await axios.post(`http://localhost:${TEST_PORT}/transfer-fallback?target=Kara+Robinson&targetEntity=our+accounting+department&callerName=Esperanza+Vicente&callerPhone=SIM_TEST&callSid=SIM_TEST_TF`);
@@ -839,12 +839,12 @@ async function runTests() {
     const dViolationIds = (decisionsAuditRes.data.audit?.violations || []).map(v => v.id);
     assert(
       decisionsAuditRes.status === 200 &&
-      decisionsAuditRes.data.schema?.invariantsCount === 18 &&
+      decisionsAuditRes.data.schema?.invariantsCount === 23 &&
       decisionsAuditRes.data.audit?.scamRobocallDetected === true &&
       dViolationIds.includes('I-15') &&
       dViolationIds.includes('I-16') &&
       dViolationIds.includes('I-17'),
-      `POST /api/telephony/decisions-audit (18 invariants) catches scam robocall + I-15/I-16/I-17 (${dViolationIds.join(', ')})`
+      `POST /api/telephony/decisions-audit (23 invariants) catches scam robocall + I-15/I-16/I-17 (${dViolationIds.join(', ')})`
     );
 
     const gfBanRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/goldfish-review`, {
@@ -1014,9 +1014,11 @@ async function runTests() {
       serverSrc.includes('book a 15-minute call—which works best?') &&
       serverSrc.includes('Are there any other details') &&
       serverSrc.includes('add to the message?') &&
-      serverSrc.includes('put that on their calendar and have you scheduled for') &&
-      serverSrc.includes('update_callback_details'),
-      'Voice prosody tuned (light, warm, friendly ~1.08x-1.12x, temp 0.75), crisp period-separated recorded-for-quality greeting active, 45s post-call SMS delay wired, and approved cornerstone choice-first post-reject fallback standard enforced'
+      serverSrc.includes('15-minute phone call on their calendar and have you scheduled for') &&
+      serverSrc.includes('update_callback_details') &&
+      serverSrc.includes('preBargeInRingBuffer') &&
+      !serverSrc.includes("matched.folder : 'Chad_Evenhuis_Sandy'"),
+      'Voice prosody tuned (light, warm, friendly ~1.08x-1.12x, temp 0.75), preBargeInRingBuffer active, zero Chad/0.94 mock fallback, 45s SMS delay, and 15-min phone call calendar clarity verified'
     );
 
     // OmniVoice Adaptive Screening Memory, Handoff Sync & Post-Reject Fallback Continuity Checks
@@ -1234,6 +1236,35 @@ async function runTests() {
       fallbackDecTextRes.data.includes('<sub alias="R hive">R-hive</sub>') &&
       !fallbackDecTextRes.data.includes('R-Hive'),
       'Rescue endpoints hardened: /voice-stream-fallback routes timeout to message capture (zero unscreened <Dial>), /fallback-decision escapes & entities and locks <sub alias="R hive">R-hive</sub> pronunciation'
+    );
+
+    // 7. Fairson Regression & Omni-Bird / QCI Verification
+    const fairsonAudit = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
+      callSid: 'CA_TEST_FAIRSON_REGRESSION',
+      callerPhone: '+17275376637',
+      honeyAudioChunksSent: 150,
+      durationSec: 432,
+      bargeInCount: 5,
+      falseBargeInRecoveredCount: 5,
+      turns: [
+        { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+        { role: 'user', text: 'Hi, my name is Fairson F-A-I-R-S-O-N, I need a roof replacement quote.' },
+        { role: 'assistant', text: 'Is this for storm or insurance damage or an active leak inside the house right now?' },
+        { role: 'user', text: 'No storm damage and no active leak, just a normal roof replacement.' },
+        { role: 'assistant', text: 'Wait—you cut me off, let me ask: is this for storm or insurance damage or an active leak inside the house right now?' },
+        { role: 'user', text: "Stop interrupting me! I already told you there is no leak and nobody gave you my address! I didn't ask for a callback!" }
+      ]
+    });
+    const fIds = (fairsonAudit.data.insight?.anomalies || []).map(a => a.invariantId);
+    assert(
+      fairsonAudit.status === 200 &&
+      fIds.includes('I-14') &&
+      fIds.includes('I-19') &&
+      fIds.includes('I-20') &&
+      fIds.includes('I-22') &&
+      fairsonAudit.data.insight?.callRating?.realSentiment?.label === 'Frustrated' &&
+      fairsonAudit.data.insight?.callRating?.qci?.total < 80,
+      `Fairson regression catches I-14/I-19/I-20/I-22 (${fIds.join(', ')}), real Frustrated sentiment & QCI < 80`
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);

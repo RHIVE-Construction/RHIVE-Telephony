@@ -123,7 +123,7 @@ const TIER_2_TARGET_PATH_PATTERNS = [
   /DYNAMIC_GREETINGS/i
 ];
 
-const REQUIRED_INVARIANTS_COUNT = AQUA_MUST_INVARIANTS.length || 18;
+const REQUIRED_INVARIANTS_COUNT = AQUA_MUST_INVARIANTS.length || 23;
 const MIN_PASS_K_TRIALS = 3;
 
 // ============================================================================
@@ -309,7 +309,7 @@ function buildApprovalCardV2(proposal = {}) {
     const pk = proposal.passKResult;
     widgets.push({
       decoratedText: {
-        topLabel: 'AQUA 18-INVARIANT PASS^K VERIFICATION',
+        topLabel: `AQUA ${REQUIRED_INVARIANTS_COUNT}-INVARIANT PASS^K VERIFICATION`,
         text: `${pk.passed ? '✅ PASS' : '⚠️ ESCALATED'} (${pk.passedTrials || 0}/${pk.k || 0} trials | ${pk.invariantsPassed || 0}/${pk.invariantsTotal || REQUIRED_INVARIANTS_COUNT} invariants)`,
         wrapText: true
       }

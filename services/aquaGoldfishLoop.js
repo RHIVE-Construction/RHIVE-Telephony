@@ -18,6 +18,11 @@ const {
   detectScamRobocallText,
   generateWithModelFallback
 } = require('./decisionsAuditor');
+const {
+  analyzeOmniBirdCallProfile,
+  rateCallPerformance,
+  detectCallerFrustration
+} = require('./omniBirdProfiler');
 
 const BLOCKED_AQUA_SPACES = new Set(['spaces/AAQA_y6BMAI']);
 const RAW_TARGET_SPACE = process.env.AQUA_COMMAND_CENTER_SPACE || process.env.COMMAND_CENTER_SPACE || process.env.EXECUTIVE_SYNC_SPACE || 'spaces/AAQACbeNsSM';
@@ -26,8 +31,8 @@ const KARA_USER_MENTION = '<users/109344996387581606160>';
 const MICHAEL_USER_MENTION = '<users/107294963922631973688>';
 
 /**
- * 18 Canonical Binary "Must" Invariants (I-01 through I-18)
- * Synthesized from founder telephony directives, live Twilio MP3 audits & 2026 SOTA voice standards.
+ * 23 Canonical Binary "Must" Invariants (I-01 through I-23)
+ * Synthesized from founder telephony directives, live Fairson & Twilio audits & 2026 SOTA voice standards.
  */
 const AQUA_MUST_INVARIANTS = [
   {
@@ -137,6 +142,36 @@ const AQUA_MUST_INVARIANTS = [
     name: 'Zero-Hallucination Post-Call Dossiers, 3s Duplicate-Leg Dedupe & Multimodal Audio Audit',
     anchor: 'server.js#/twiml, archiveCallToPhoneFolder & services/decisionsAuditor.js',
     mustRule: 'Never inject fake roofing defaults (1 Layer / Owens Corning Duration) on empty-transcript calls; capture StirVerstat, dedupe simultaneous JustCall call legs (<3s), run multimodal MP3 audio analysis on >=12s silent-transcript calls, suppress executive SMS on scam robocalls or <12s silent hangups, and archive Telemetry JSON to Drive.'
+  },
+  {
+    id: 'I-19',
+    name: 'Upfront Consultative Aerial Walkthrough & Golden Circle Roadmap',
+    anchor: 'prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake',
+    mustRule: 'Before jumping into triage questions on a residential quote call, Honey must warmly explain R-hive\'s free remote high-definition aerial quote process and match the caller\'s Omni-Bird communication style without sounding robotic.'
+  },
+  {
+    id: 'I-20',
+    name: 'Zero Duplicate Triage Questions & Call-Wide Answered-Slot Memory',
+    anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js',
+    mustRule: 'Honey must never ask the same triage or qualification question twice (e.g. repeating storm/damage or active leak after the homeowner already answered), and must ask ice dams and DISC priority cleanly without skipping unasked slots.'
+  },
+  {
+    id: 'I-21',
+    name: 'Zero-Digit Address Guard & Zero Hallucinated West Jordan Parcels',
+    anchor: 'server.js#verify_address, cleanUtahGrid & resolveGisAddress',
+    mustRule: 'Never treat a zero-digit word or caller surname (like "Fairson") as a street address, never double street numbers in cleanUtahGrid (e.g. "10437 10437"), and return verified:false when Nominatim fails rather than guessing fallback West Jordan commercial parcels.'
+  },
+  {
+    id: 'I-22',
+    name: 'Anti-Filler Name Capture, Clear 15-Min Phone Call Framing & Frustration Recovery',
+    anchor: 'server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js',
+    mustRule: 'Never capture filler phrases like "This is" as a caller name, always allow corrected caller names to overwrite regex guesses, never book a callback silently without stating it is a 15-minute phone call, and recover warmly if the caller expresses frustration.'
+  },
+  {
+    id: 'I-23',
+    name: 'Stereo WAV Track Synchronization, Real Measured Sentiment & Closed-Loop MAPE-K',
+    anchor: 'src/voice/zeroTaxRecorder.js, services/omniBirdProfiler.js & src/routes/swarmRoutes.js',
+    mustRule: 'ZeroTaxCallRecorder must silence-pad outbound WAV tracks to stay synchronized with inbound caller audio, post-call APIs must attach real measured Omni-Bird/QCI sentiment (zero hardcoded 0.94 or Chad fallbacks), and daily MAPE-K/nightly sweeps must ingest live 24h calls and Drive WAVs.'
   }
 ];
 
@@ -296,14 +331,20 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-14: False Barge-In Cutoff / Unrecovered Mid-Greeting Interruption
-  if (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) {
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm
+  if (
+    (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) ||
+    falseBargeInRecoveredCount >= 2 ||
+    (bargeInCount >= 3 && /\b(cut me off|cutting me off|stop interrupting|let me finish)\b/i.test(fullCallerText))
+  ) {
     violations.push({
       invariantId: 'I-14',
       cluster: 'FALSE_BARGE_IN_OR_GREETING_CUTOFF',
       severity: 'CRITICAL',
       anchor: 'server.js#CallSession.handleInboundAudio',
-      evidence: `False barge-in cut off Honey (${bargeInCount} barge-ins, 0 caller words, 0 recoveries over ${durationSec}s).`
+      evidence: falseBargeInRecoveredCount >= 2
+        ? `Mid-call false-interruption storm detected (${falseBargeInRecoveredCount} false barge-in recoveries across ${bargeInCount} barge-ins).`
+        : `False barge-in cut off Honey (${bargeInCount} barge-ins, 0 caller words, ${falseBargeInRecoveredCount} recoveries over ${durationSec}s).`
     });
   }
 
@@ -345,6 +386,61 @@ async function evaluateTrajectoryAgainst13Invariants({
     }
   }
 
+  // I-19: Upfront Consultative Aerial Walkthrough on Residential Quote Calls
+  const askedTriageInCall = /\b(storm or insurance|active leak inside|solar panels|skylights|single layer|gutters)\b/i.test(fullHoneyText);
+  const isResQuoteCall = (assistantTurns.length >= 4 || askedTriageInCall) && /\b(roof|storm|leak|gutter|skylight|quote)\b/i.test(`${fullHoneyText} ${fullCallerText}`);
+  const explainedAerialUpfront = /\b(aerial|satellite|remote|without stepping|high-definition)\b/i.test(fullHoneyText);
+  if (isResQuoteCall && !explainedAerialUpfront) {
+    violations.push({
+      invariantId: 'I-19',
+      cluster: 'MISSING_AERIAL_WALKTHROUGH_OR_COLD_ROBOTIC_TONE',
+      severity: 'HIGH',
+      anchor: 'prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake',
+      evidence: 'Residential quote call jumped into triage without explaining R-hive\'s free remote aerial quote process upfront.'
+    });
+  }
+
+  // I-20: Duplicate Storm/Leak Triage Question Guard
+  const duplicateTriagePrompts = assistantTurns.filter(t => /\b(storm|insurance damage).{0,45}(active leak|leak inside)\b|\bis this for storm or insurance\b/i.test(String(t.text || '')));
+  if (duplicateTriagePrompts.length >= 2) {
+    violations.push({
+      invariantId: 'I-20',
+      cluster: 'DUPLICATE_TRIAGE_OR_FORGOTTEN_CALLER_CONTEXT',
+      severity: 'HIGH',
+      anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js',
+      evidence: `Storm/active-leak triage question repeated ${duplicateTriagePrompts.length} times.`
+    });
+  }
+
+  // I-21: Doubled Street Number / Hallucinated Parcel Guard
+  const doubledNumMatch = fullHoneyText.match(/\b(\d{3,5})\s+\1\b/);
+  if (doubledNumMatch || /\b(that'?s not my address|wrong address|never gave an address)\b/i.test(fullCallerText)) {
+    violations.push({
+      invariantId: 'I-21',
+      cluster: 'ADDRESS_HALLUCINATION_OR_DOUBLED_STREET_NUMBER',
+      severity: 'HIGH',
+      anchor: 'server.js#verify_address, cleanUtahGrid & resolveGisAddress',
+      evidence: doubledNumMatch
+        ? `Doubled street number in Honey readback ("${doubledNumMatch[0]}").`
+        : 'Caller corrected hallucinated or wrong verified address.'
+    });
+  }
+
+  // I-22: Frustration / Surprise Callback / Name Glitch Guard
+  const frustration = detectCallerFrustration({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+  });
+  if (frustration.frustrated || /\b(didn'?t ask for a callback|never asked|don'?t want a phone call)\b/i.test(fullCallerText)) {
+    violations.push({
+      invariantId: 'I-22',
+      cluster: 'NAME_CAPTURE_GLITCH_OR_SURPRISE_CALLBACK',
+      severity: 'HIGH',
+      anchor: 'server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js',
+      evidence: frustration.summary || 'Caller expressed frustration, cutoff, or surprise callback booking.'
+    });
+  }
+
   // Stage 4: Stateless Zero-Context Elephant-Goldfish False-Positive Filter
   const verifiedViolations = [];
   for (const v of violations) {
@@ -368,10 +464,29 @@ async function evaluateTrajectoryAgainst13Invariants({
     }
   }
 
+  // Stage 4B: Holistic Zero-Context Goldfish Pass for subtle unflagged multi-turn UX failures (production/live)
+  if (verifiedViolations.length === 0 && aiClient && turns.length >= 6 && process.env.NODE_ENV !== 'test') {
+    const holisticIssues = await runHolisticGoldfishReview({ aiClient, turns });
+    for (const hi of holisticIssues) {
+      verifiedViolations.push(hi);
+    }
+  }
+
   const passedCount = Math.max(0, AQUA_MUST_INVARIANTS.length - verifiedViolations.filter(v => v.invariantId.startsWith('I-')).length);
   const qualityScorePct = isSilentFailure
     ? 0
     : Math.round((passedCount / AQUA_MUST_INVARIANTS.length) * 100);
+
+  const omniBirdProfile = analyzeOmniBirdCallProfile({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+  });
+  const callRating = rateCallPerformance({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    aquaAudit: { anomalies: verifiedViolations },
+    birdProfile: omniBirdProfile
+  });
 
   return {
     id: 'aqua_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
@@ -386,11 +501,59 @@ async function evaluateTrajectoryAgainst13Invariants({
     invariantsPassed: passedCount,
     honeyAudioChunksSent,
     firstAudioLatencyMs,
+    bargeInCount,
+    falseBargeInRecoveredCount,
     turnsCount: (turns || []).length,
     rawFlaggedCount: violations.length,
     goldfishRejectedFalsePositives: violations.length - verifiedViolations.length,
+    omniBirdProfile,
+    callRating,
+    frustrationDetected: frustration.frustrated,
     anomalies: verifiedViolations
   };
+}
+
+/**
+ * Holistic cold-context Goldfish review on clean/unflagged multi-turn calls so repetition,
+ * cold tone, missing walkthroughs, or caller confusion are never invisible to AQuA.
+ */
+async function runHolisticGoldfishReview({ aiClient, turns = [] } = {}) {
+  if (!aiClient || !Array.isArray(turns) || turns.length < 6) return [];
+  try {
+    const compactTranscript = turns
+      .slice(0, 36)
+      .map((t, idx) => `[Turn ${idx + 1} ${String(t.role || '').toUpperCase()}]: ${String(t.text || '')}`)
+      .join('\n');
+    const prompt = `You are THE GOLDFISH, a cold-context telephony QA judge auditing a complete RHIVE Construction phone call.
+Even though deterministic checks saw 0 matches, inspect the full transcript for real UX failures across I-19..I-22 or general breakdown:
+- Repeated triage questions, interruptions, caller frustration, cold robotic interrogation without explaining the remote aerial quote process, wrong address guesses, or booking a phone callback without clearly explaining it.
+
+TRANSCRIPT:
+${compactTranscript}
+
+Return ONLY valid JSON:
+{ "issues": [ { "invariantId": "I-19|I-20|I-21|I-22", "cluster": "SHORT_CLUSTER", "evidence": "quote or fact", "confidence": 0.9 } ] }`;
+    const resp = await generateWithModelFallback(
+      aiClient,
+      [GOLDFISH_MODEL, FALLBACK_AUDIT_MODEL],
+      { contents: prompt, config: { responseMimeType: 'application/json' } }
+    );
+    const parsed = resp.ok ? JSON.parse(resp.text || '{}') : {};
+    return (Array.isArray(parsed.issues) ? parsed.issues : [])
+      .filter((x) => x && x.invariantId && Number(x.confidence ?? 0) >= 0.85)
+      .map((x) => ({
+        invariantId: String(x.invariantId),
+        cluster: String(x.cluster || 'GOLDFISH_HOLISTIC_UX_DRIFT'),
+        severity: 'HIGH',
+        anchor: 'prompts/honeyIntake.js & server.js',
+        evidence: String(x.evidence || 'Flagged by holistic Goldfish review'),
+        goldfishVerified: true,
+        goldfishConfidence: Number(x.confidence),
+        goldfishRationale: 'Detected by holistic zero-context Goldfish full-transcript sweep.'
+      }));
+  } catch (_) {
+    return [];
+  }
 }
 
 /**
@@ -533,7 +696,7 @@ Write ONE surgical <=30-word rule reinforcement anchored to ${topCluster.anchor}
     `🐝 *HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF (${mtDate})*\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
     `🟢 *Moderator Status:* \`${aquaTelemetryState.lastGeminiHandshakeOk === false ? 'DEGRADED_FALLBACK_ACTIVE' : 'ANSWERING_LIVE_24x7'}\`\n` +
-    `📊 *18-Invariant Quality Index:* *${avgQualityPct}%* (${cleanCount}/${totalCalls || 0} clean calls | ${silentCount} silent incidents)\n` +
+    `📊 *${AQUA_MUST_INVARIANTS.length}-Invariant Quality Index:* *${avgQualityPct}%* (${cleanCount}/${totalCalls || 0} clean calls | ${silentCount} silent incidents)\n` +
     `⚡ *TTFA Latency:* \`avg ${avgTtfaMs}ms\` | \`p50 ${p50TtfaMs}ms\` | \`p95 ${p95TtfaMs}ms\` | *Canaries:* \`${moderatorState.totalCanaryChecks}\`\n` +
     `🧠 *Audit Stack:* \`${DECISIONS_AUDIT_MODEL}\` + \`${GOLDFISH_MODEL}\` (fallback \`${FALLBACK_AUDIT_MODEL}\`)\n\n` +
     `🔍 *Goldfish-Verified Drift Constellations:*\n${clusterLines}\n\n` +

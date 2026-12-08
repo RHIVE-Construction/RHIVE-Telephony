@@ -279,6 +279,8 @@ function createSwarmRouter({
   costGuard = null,
   techRadar = null,
   chatWebhookHandler = null,
+  loadRecentCallTrajectories = null,
+  getAquaTelemetryState = null,
   schedulerToken = null,
   requireTwilioSignature = true,
   twilioAuthToken = null,
@@ -399,16 +401,31 @@ function createSwarmRouter({
     }
   });
 
-  // 6. Cloud Scheduler Tick: Daily MAPE-K Self-Healing Optimization Loop
+  // 6. Cloud Scheduler Tick: Daily MAPE-K Self-Healing Optimization Loop (auto-hydrates last 24h calls)
   router.post('/tick/mapek-optimize', schedulerGuard, async (req, res) => {
     try {
       const idempotencyKey = req.headers['x-idempotency-key'] || req.body?.idempotencyKey || null;
+      const hoursBack = Math.min(168, Math.max(1, Number(req.body?.hoursBack || 24)));
+      let recentCallTrajectories = Array.isArray(req.body?.recentCallTrajectories) && req.body.recentCallTrajectories.length > 0
+        ? req.body.recentCallTrajectories
+        : null;
+      if (!recentCallTrajectories && typeof loadRecentCallTrajectories === 'function') {
+        recentCallTrajectories = await loadRecentCallTrajectories(hoursBack);
+      }
+      const aquaTelemetryState =
+        req.body?.aquaTelemetryState ||
+        (typeof getAquaTelemetryState === 'function' ? getAquaTelemetryState() : {});
       const run = await orch.runMapekCycle({
-        recentCallTrajectories: req.body?.recentCallTrajectories || [],
-        aquaTelemetryState: req.body?.aquaTelemetryState || {},
+        recentCallTrajectories: recentCallTrajectories || [],
+        aquaTelemetryState: aquaTelemetryState || {},
         idempotencyKey
       });
-      return res.status(200).json({ ok: true, job: 'mapek-optimize', ...run });
+      return res.status(200).json({
+        ok: true,
+        job: 'mapek-optimize',
+        hydratedTrajectoriesCount: (recentCallTrajectories || []).length,
+        ...run
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, job: 'mapek-optimize', error: err.message });
     }

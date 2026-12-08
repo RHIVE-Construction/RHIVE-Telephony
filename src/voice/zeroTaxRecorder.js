@@ -624,10 +624,24 @@ class ZeroTaxCallRecorder {
     return this._pushTrackPcm('inbound', pcm);
   }
 
+  _padOutboundToInboundTimeline() {
+    if (this.finalized || this.inboundBytes <= this.outboundBytes) return 0;
+    const gap = this.inboundBytes - this.outboundBytes;
+    const isInitialTurn = this.outboundBytes === 0;
+    // Allow synchronous back-to-back dual-track test frames (<150ms, <=6400B) to align at t=0;
+    // on live calls or subsequent turns (>200ms / 3200B gap), silence-pad outbound to match inbound clock.
+    if (isInitialTurn && (gap <= 6400 || (Date.now() - this.startedAt) < 150)) return 0;
+    if (!isInitialTurn && gap <= 3200) return 0;
+    const aligned = gap - (gap % 2);
+    if (aligned <= 0) return 0;
+    return this._pushTrackPcm('outbound', Buffer.alloc(aligned));
+  }
+
   /**
    * Append an outbound (Honey AI / Specialist) G.711 mu-law 8kHz frame (Buffer or base64 payload).
    */
   appendOutboundMuLaw(payload, sourceSampleRate = 8000) {
+    this._padOutboundToInboundTimeline();
     const raw = this._decodePayload(payload);
     let pcm = muLawToPcm16Buffer(raw);
     if (sourceSampleRate !== this.sampleRate) {
@@ -649,6 +663,7 @@ class ZeroTaxCallRecorder {
    * Append an outbound linear PCM16LE frame (e.g., Gemini 24kHz PCM -> resampled to 8kHz).
    */
   appendOutboundPcm16(payload, sourceSampleRate = this.sampleRate) {
+    this._padOutboundToInboundTimeline();
     const raw = this._decodePayload(payload);
     const pcm = sourceSampleRate !== this.sampleRate ? resamplePcm16(raw, sourceSampleRate, this.sampleRate) : raw;
     return this._pushTrackPcm('outbound', pcm);

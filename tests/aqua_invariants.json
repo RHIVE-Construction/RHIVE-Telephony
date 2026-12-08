@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "1.9.7",
+  "schemaVersion": "2.0.0",
   "engine": "RHIVE AQuA + Gemini Decisions API (gemini-decision-1) + Stateless Neon Goldfish (gemini-4-neon)",
   "executiveSyncSpace": "spaces/AAQACbeNsSM",
   "invariants": [
@@ -128,6 +128,41 @@
       "anchor": "server.js#/twiml, archiveCallToPhoneFolder & services/decisionsAuditor.js",
       "mustRule": "Never inject fake roofing defaults (1 Layer / Owens Corning Duration) on empty-transcript calls; capture StirVerstat, dedupe simultaneous JustCall call legs (<3s), run multimodal MP3 audio analysis on >=12s silent-transcript calls, suppress executive SMS on scam robocalls or <12s silent hangups, and archive Telemetry JSON to Drive.",
       "failureCluster": "DOSSIER_HALLUCINATION_OR_SMS_WASTE"
+    },
+    {
+      "id": "I-19",
+      "name": "Upfront Consultative Aerial Walkthrough & Golden Circle Roadmap",
+      "anchor": "prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake",
+      "mustRule": "Before jumping into triage questions on a residential quote call, Honey must warmly explain R-hive's free remote high-definition aerial quote process and match the caller's Omni-Bird communication style without sounding robotic.",
+      "failureCluster": "MISSING_AERIAL_WALKTHROUGH_OR_COLD_ROBOTIC_TONE"
+    },
+    {
+      "id": "I-20",
+      "name": "Zero Duplicate Triage Questions & Call-Wide Answered-Slot Memory",
+      "anchor": "prompts/honeyIntake.js & services/aquaGoldfishLoop.js",
+      "mustRule": "Honey must never ask the same triage or qualification question twice (e.g. repeating storm/damage or active leak after the homeowner already answered), and must ask ice dams and DISC priority cleanly without skipping unasked slots.",
+      "failureCluster": "DUPLICATE_TRIAGE_OR_FORGOTTEN_CALLER_CONTEXT"
+    },
+    {
+      "id": "I-21",
+      "name": "Zero-Digit Address Guard & Zero Hallucinated West Jordan Parcels",
+      "anchor": "server.js#verify_address, cleanUtahGrid & resolveGisAddress",
+      "mustRule": "Never treat a zero-digit word or caller surname (like \"Fairson\") as a street address, never double street numbers in cleanUtahGrid (e.g. \"10437 10437\"), and return verified:false when Nominatim fails rather than guessing fallback West Jordan commercial parcels.",
+      "failureCluster": "ADDRESS_HALLUCINATION_OR_DOUBLED_STREET_NUMBER"
+    },
+    {
+      "id": "I-22",
+      "name": "Anti-Filler Name Capture, Clear 15-Min Phone Call Framing & Frustration Recovery",
+      "anchor": "server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js",
+      "mustRule": "Never capture filler phrases like \"This is\" as a caller name, always allow corrected caller names to overwrite regex guesses, never book a callback silently without stating it is a 15-minute phone call, and recover warmly if the caller expresses frustration.",
+      "failureCluster": "NAME_CAPTURE_GLITCH_OR_SURPRISE_CALLBACK"
+    },
+    {
+      "id": "I-23",
+      "name": "Stereo WAV Track Synchronization, Real Measured Sentiment & Closed-Loop MAPE-K",
+      "anchor": "src/voice/zeroTaxRecorder.js, services/omniBirdProfiler.js & src/routes/swarmRoutes.js",
+      "mustRule": "ZeroTaxCallRecorder must silence-pad outbound WAV tracks to stay synchronized with inbound caller audio, post-call APIs must attach real measured Omni-Bird/QCI sentiment (zero hardcoded 0.94 or Chad fallbacks), and daily MAPE-K/nightly sweeps must ingest live 24h calls and Drive WAVs.",
+      "failureCluster": "RECORDER_DESYNC_OR_OPTIMIZATION_LOOP_BLIND_SPOT"
     }
   ]
 }

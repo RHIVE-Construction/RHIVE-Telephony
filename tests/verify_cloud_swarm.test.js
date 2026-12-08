@@ -349,7 +349,7 @@ async function runAllTests() {
       category: 'vad_threshold_adjust',
       plannerAgent: 'MapekPlanner',
       verifierAgent: 'GoldfishRedTeam',
-      passKResult: { passed: true, k: 3, passedTrials: 3, invariantsPassed: 18, invariantsTotal: 18 }
+      passKResult: { passed: true, k: 3, passedTrials: 3, invariantsPassed: 23, invariantsTotal: 23 }
     });
     assert.strictEqual(t1Pass.tier, BLAST_RADIUS_TIERS.TIER_1);
     assert.strictEqual(t1Pass.canaryPct, 10);
@@ -360,7 +360,7 @@ async function runAllTests() {
       category: 'vad_threshold_adjust',
       plannerAgent: 'MapekPlanner',
       verifierAgent: 'GoldfishRedTeam',
-      passKResult: { passed: false, k: 3, passedTrials: 2, invariantsPassed: 17, invariantsTotal: 18 }
+      passKResult: { passed: false, k: 3, passedTrials: 2, invariantsPassed: 22, invariantsTotal: 23 }
     });
     assert.strictEqual(t1Escalate.tier, BLAST_RADIUS_TIERS.TIER_2);
     assert.strictEqual(t1Escalate.requiresOmniChatApproval, true);
@@ -371,7 +371,7 @@ async function runAllTests() {
         category: cat,
         plannerAgent: 'AquaHarvester',
         verifierAgent: 'GoldfishRedTeam',
-        passKResult: { passed: true, k: 5, passedTrials: 5, invariantsPassed: 18, invariantsTotal: 18 }
+        passKResult: { passed: true, k: 5, passedTrials: 5, invariantsPassed: 23, invariantsTotal: 23 }
       });
       assert.strictEqual(t2.tier, BLAST_RADIUS_TIERS.TIER_2, `${cat} must ALWAYS be Tier 2`);
       assert.strictEqual(t2.autoExecute, false);
@@ -957,9 +957,25 @@ async function runAllTests() {
     const app = createHttpAppAdapter();
     const testSchedulerToken = 'rhive_test_scheduler_token_123456';
 
+    let hydratedRequestedHours = null;
     mountSwarmRoutes(app, {
       orchestrator: orch,
       schedulerToken: testSchedulerToken,
+      getAquaTelemetryState: () => ({ firstAudioLatenciesMs: [640] }),
+      loadRecentCallTrajectories: async (hoursBack) => {
+        hydratedRequestedHours = hoursBack;
+        return [
+          {
+            callSid: 'CA_TEST_HYDRATED_01',
+            callerPhone: '+18015550001',
+            honeyAudioChunksSent: 50,
+            durationSec: 60,
+            bargeInCount: 4,
+            falseBargeInRecoveredCount: 4,
+            turns: [{ role: 'caller', text: 'Stop cutting me off!' }]
+          }
+        ];
+      },
       portMaster: createPortMasterAgent({
         store,
         orchestrator: orch,
@@ -991,7 +1007,16 @@ async function runAllTests() {
       assert.strictEqual(statusRes.status, 200);
       assert.strictEqual(statusRes.data.ok, true);
       assert.strictEqual(statusRes.data.omniSwarmSpace, OMNI_SWARM_SPACE);
-      assert.strictEqual(statusRes.data.invariantsTotal, 18);
+      assert.strictEqual(statusRes.data.invariantsTotal, 23);
+
+      // POST /api/v2/swarm/tick/mapek-optimize with EMPTY body auto-hydrates 24h trajectories
+      const emptyMapekTick = await httpJsonRequest(server, 'POST', '/api/v2/swarm/tick/mapek-optimize', {
+        headers: { 'x-rhive-scheduler-token': testSchedulerToken },
+        body: {}
+      });
+      assert.strictEqual(emptyMapekTick.status, 200);
+      assert.strictEqual(hydratedRequestedHours, 24);
+      assert.strictEqual(emptyMapekTick.data.hydratedTrajectoriesCount, 1);
 
       // POST /api/v2/swarm/tick/cost-guard WITHOUT token -> 401
       const unauthTick = await httpJsonRequest(server, 'POST', '/api/v2/swarm/tick/cost-guard', { body: {} });
@@ -1145,7 +1170,7 @@ async function runAllTests() {
     });
 
     assert.strictEqual(cycle.executed, true);
-    assert.strictEqual(cycle.result.invariantsTotal, 18);
+    assert.strictEqual(cycle.result.invariantsTotal, 23);
     assert(cycle.result.brief.constellations.length >= 1, 'Must detect I-05 spoken $78 slat-deck drift');
     assert.strictEqual(cycle.result.proposalsCreated.length, 1);
     assert.strictEqual(cycle.result.proposalsCreated[0].tier, BLAST_RADIUS_TIERS.TIER_2);

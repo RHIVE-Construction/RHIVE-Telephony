@@ -126,6 +126,13 @@ const carrierRouter = require('./src/services/carrierRouter');
 const fcmPushService = require('./src/services/fcmPushService');
 const { createCallRecorder, createRecordingsRouter } = require('./src/voice/zeroTaxRecorder');
 const { createCopilotStreamBridge } = require('./src/voice/copilotStreamBridge');
+const {
+  analyzeOmniBirdCallProfile,
+  rateCallPerformance,
+  detectCallerFrustration,
+  formatCallRatingForDossier,
+  formatCompactSmsRating
+} = require('./services/omniBirdProfiler');
 
 try { require('dotenv').config(); } catch(e) {}
 
@@ -3788,6 +3795,42 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       summaryText += '\n\n---\n### 🎙️ Complete Post-Transfer Call Audio Brief & Transcript\n' + sessionData.fullCallAudioAnalysis;
     }
 
+    // 2B. Omni-Bird TFL/DISC Psychometric Profile & QCI Call Rating
+    const resolvedCallerName = sessionData.callerName || sessionData.customerName || '';
+    const omniBirdProfile = (!isScamRobocall && !hasZeroCallerSpeech)
+      ? analyzeOmniBirdCallProfile({
+          transcript: conversationTurns || [],
+          telemetry: {
+            durationSec: callDurationSec,
+            bargeInCount: sessionData.bargeInCount || 0,
+            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0
+          },
+          callSummary: { summary: summaryText, callerName: resolvedCallerName },
+          callerName: resolvedCallerName
+        })
+      : null;
+    const callRating = (!isScamRobocall && !hasZeroCallerSpeech)
+      ? rateCallPerformance({
+          transcript: conversationTurns || [],
+          telemetry: {
+            durationSec: callDurationSec,
+            bargeInCount: sessionData.bargeInCount || 0,
+            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0
+          },
+          callSummary: { summary: summaryText, callerName: resolvedCallerName },
+          birdProfile: omniBirdProfile
+        })
+      : null;
+    if (omniBirdProfile && callRating) {
+      sessionData.omniBirdProfile = omniBirdProfile;
+      sessionData.callRating = callRating;
+      summaryText += '\n\n' + formatCallRatingForDossier({
+        birdProfile: omniBirdProfile,
+        callRating,
+        callerName: resolvedCallerName
+      });
+    }
+
     // 3. Upload Summary & Verbatim Transcript (.md) into Phone Folder
     const fullDocument = '# RHIVE TELEPHONY INTAKE DOSSIER\n' +
       '**Caller Phone:** ' + callerPhone + '  \n' +
@@ -3836,7 +3879,11 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           : null,
         summaryDriveUrl: docRes.data.webViewLink,
         turnsCount: (conversationTurns || []).length,
-        callerTurnsCount: userTurns.length
+        callerTurnsCount: userTurns.length,
+        omniBirdProfile: omniBirdProfile || null,
+        callRating: callRating || null,
+        sentiment: callRating?.realSentiment?.display || (isScamRobocall ? 'Spam / Blocked' : 'Neutral (No Speech)'),
+        uxDriftFlagged: Boolean(callRating?.uxDriftFlagged)
       }, null, 2);
       await driveClient.files.create({
         supportsAllDrives: true,
@@ -3877,7 +3924,9 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       phoneFolderUrl: phoneFolder?.webViewLink,
       transcriptDriveUrl: docRes.data.webViewLink,
       recordingUrl: recordingFile ? recordingFile.webViewLink : (sessionData.callRecordingUrl || sessionData.recordingUrl || null),
-      callSummary: summaryText
+      callSummary: summaryText,
+      omniBirdProfile,
+      callRating
     });
 
     let postedChatMsgName = null;
@@ -3913,7 +3962,10 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     if (isScamRobocall || isSilentShortHangup) {
       console.log(`[SMS Cost Guard] Suppressed executive SMS for call ${callSid} (isScamRobocall=${isScamRobocall}, isSilentShortHangup=${isSilentShortHangup}, duration=${callDurationSec}s).`);
     } else {
-      sendExecutiveSummarySms(fullLeadDossier).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
+      const birdSmsBanner = (omniBirdProfile && callRating)
+        ? formatCompactSmsRating({ birdProfile: omniBirdProfile, callRating, callerName: resolvedCallerName }) + '\n\n'
+        : '';
+      sendExecutiveSummarySms(birdSmsBanner + fullLeadDossier).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
     }
 
     // 5. Persist Call Log & Session to Firestore CRM (call_logs & twilio_voice_sessions)
@@ -3928,6 +3980,16 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       summary: summaryText,
       recordingUrl: recordingFile ? recordingFile.webViewLink : null
     }).catch(err => console.warn('[Firestore Call Log Warning]', err.message));
+    if (callSid && !isSyntheticCallSid(callSid) && (omniBirdProfile || callRating)) {
+      safeUpsert('call_logs', callSid, {
+        omniBirdProfile: omniBirdProfile || null,
+        callRating: callRating || null,
+        sentiment: callRating?.realSentiment?.display || 'Neutral',
+        uxDriftFlagged: Boolean(callRating?.uxDriftFlagged),
+        bargeInCount: sessionData?.bargeInCount || 0,
+        falseBargeInRecoveredCount: sessionData?.falseBargeInRecoveredCount || 0
+      }).catch(() => {});
+    }
 
     // 6. Safety Net: If no booking/quote/note/transfer occurred and caller gave a real address, add lightweight lead reminder
     const rawSafetyAddress = String(sessionData?.verifiedAddress || '').trim();
@@ -4153,7 +4215,10 @@ function cleanUtahGrid(raw, houseNum, road, city, zip) {
   }
   
   const leadNum = (raw || '').match(/^\d+/)?.[0] || houseNum || '';
-  const cleanRoad = road || raw;
+  const rawRoad = (road || raw || '').trim();
+  const cleanRoad = (leadNum && rawRoad.startsWith(leadNum))
+    ? rawRoad.slice(leadNum.length).trim()
+    : rawRoad;
   return `${leadNum} ${cleanRoad}, ${city}, UT ${zip}`.replace(/\s+/g, ' ').trim();
 }
 
@@ -4166,8 +4231,8 @@ async function resolveGisAddress(addressStr) {
     'Bountiful', 'Centerville', 'Farmington', 'Kaysville', 'Layton', 'Clearfield', 
     'Ogden', 'Roy', 'Syracuse', 'Tooele', 'Park City', 'Heber City', 'St. George'
   ];
-  let city = 'West Jordan';
-  let zip = '84088';
+  let city = '';
+  let zip = '';
   for (const c of knownCities) {
     if (new RegExp('\\b' + c + '\\b', 'i').test(addressStr)) {
       city = c;
@@ -4175,11 +4240,12 @@ async function resolveGisAddress(addressStr) {
     }
   }
 
-  let formattedAddress = cleanUtahGrid(addressStr, '', addressStr, city, zip);
+  let formattedAddress = cleanUtahGrid(addressStr, '', addressStr, city || 'Utah', zip);
   let propertyName = formatShorthandPropertyName(addressStr, '', addressStr);
   let lat = 40.6097;
   let lng = -111.9391;
   let weatherSummary = 'Clear skies, 81°F tomorrow with 0% rain';
+  let nominatimMatched = false;
 
   try {
     const query = (addressStr + ' Utah').trim();
@@ -4190,12 +4256,13 @@ async function resolveGisAddress(addressStr) {
     });
 
     if (res.data && res.data.length > 0) {
+      nominatimMatched = true;
       const item = res.data[0];
       lat = parseFloat(item.lat);
       lng = parseFloat(item.lon);
       const addr = item.address || {};
-      city = addr.city || addr.town || addr.village || city;
-      zip = (addr.postcode || zip).substring(0, 5);
+      city = addr.city || addr.town || addr.village || city || 'West Jordan';
+      zip = (addr.postcode || zip || '84088').substring(0, 5);
       const road = addr.road || addressStr;
       const houseNumber = addr.house_number || '';
       formattedAddress = cleanUtahGrid(addressStr, houseNumber, road, city, zip);
@@ -4204,6 +4271,39 @@ async function resolveGisAddress(addressStr) {
   } catch(e) {
     console.warn('[GIS] Error in lookup:', e.message);
   }
+
+  // Zero-Hallucination Address Guard: on unmatched Nominatim miss in production, NEVER query hardcoded West Jordan fallback coords!
+  if (!nominatimMatched && process.env.NODE_ENV !== 'test') {
+    console.warn(`[GIS] Nominatim found no exact match for "${addressStr}" — returning verified:false instead of fallback commercial coords.`);
+    return {
+      verified: false,
+      notFound: true,
+      formattedAddress: String(addressStr || '').trim(),
+      propertyName: String(addressStr || '').trim(),
+      propertyType: 'residential',
+      propertyTypeLabel: 'a residential property',
+      isCommercial: false,
+      city: city || null,
+      zip: zip || null,
+      lat: null,
+      lng: null,
+      weatherSummary,
+      hasImpendingStorm: false,
+      stormGuidance: 'Address could not be verified yet; ask caller to repeat full street address and city.',
+      parcelId: null,
+      yearBuilt: null,
+      decadeBuilt: null,
+      bldgSqft: null,
+      subdivision: null,
+      isPre1990sCode: null,
+      isPre1972: null,
+      slatDeckRisk: null,
+      countyService: null,
+      totalMarketValue: null
+    };
+  }
+  city = city || 'West Jordan';
+  zip = zip || '84088';
 
   // Live Public County ArcGIS REST OpenData Query ($0.00 / Zero-Auth)
   let parcel = {
@@ -4741,6 +4841,13 @@ function buildConsolidatedLeadDossier(data) {
     if (data.primaryWarrantyPriority) lines.push(`• Warranty Priority: ${data.primaryWarrantyPriority}`);
     if (data.weatherImpactPriority) lines.push(`• Severe Weather / Impact: ${data.weatherImpactPriority}`);
     if (data.timelinePriority) lines.push(`• Timeline / Schedule: ${data.timelinePriority}`);
+  }
+  if (data.omniBirdProfile && data.callRating) {
+    lines.push(formatCallRatingForDossier({
+      birdProfile: data.omniBirdProfile,
+      callRating: data.callRating,
+      callerName: data.callerName || data.customerName
+    }));
   }
 
   // Special Notes or Invoicing Details
@@ -5565,6 +5672,10 @@ class CallSession {
     this.bargeInCount = 0;
     this.falseBargeInTimer = null;
     this.falseBargeInRecoveredCount = 0;
+    this.falseBargeInMaxRecoveries = 2;
+    this.preBargeInRingBuffer = []; // Rolling 300ms (15 x 20ms) pre-barge-in PCM16k frames
+    this.lastCallerAudioEnergy = 0;
+    this.lastCallerSpeechAt = 0;
 
     // Event-Driven Warm Transfer State (triggers immediately after Honey finishes verbal hold phrase + 450ms drain)
     this.pendingTransferOptions = null;
@@ -6173,16 +6284,24 @@ class CallSession {
   scheduleFalseInterruptionCheck() {
     if (this.falseBargeInTimer) clearTimeout(this.falseBargeInTimer);
     if (this.isClosed || this.pendingHangup || this.isTransferred) return;
+    if ((this.falseBargeInRecoveredCount || 0) >= (this.falseBargeInMaxRecoveries || 2)) return;
     const baselineCallerChars = (this.conversationTurns || [])
       .filter(t => t.role === 'user' || t.role === 'caller')
       .map(t => String(t.text || '').trim())
       .join('').length;
 
-    // LiveKit-style 1.5s false-interruption recovery: if a carrier click / transient spike cleared playback
-    // and ZERO caller speech actually follows within 1500ms, smoothly recover instead of leaving dead air!
+    // LiveKit-style 1.5s false-interruption recovery: ONLY fire if NEITHER delayed inputTranscription
+    // NOR live acoustic speech energy indicates the caller is actively speaking!
     this.falseBargeInTimer = setTimeout(async () => {
       this.falseBargeInTimer = null;
       if (this.isClosed || this.pendingHangup || this.isTransferred || this.isModelSpeaking) return;
+      const spokeRecently = (Date.now() - (this.lastCallerSpeechAt || 0)) < 1200;
+      if (this.isUserSpeaking || spokeRecently || (this.lastCallerAudioEnergy || 0) >= this.ENERGY_THRESHOLD) {
+        return;
+      }
+      if ((this.falseBargeInRecoveredCount || 0) >= (this.falseBargeInMaxRecoveries || 2)) {
+        return;
+      }
       const currentCallerChars = (this.conversationTurns || [])
         .filter(t => t.role === 'user' || t.role === 'caller')
         .map(t => String(t.text || '').trim())
@@ -6190,7 +6309,7 @@ class CallSession {
       if (currentCallerChars === baselineCallerChars && this.geminiSession && this.isGeminiReady) {
         this.falseBargeInRecoveredCount = (this.falseBargeInRecoveredCount || 0) + 1;
         this.sessionData.falseBargeInRecoveredCount = this.falseBargeInRecoveredCount;
-        console.log(`[CallSession ${this.callSid}] 🛡️ False barge-in detected (0 caller speech after 1500ms). Auto-resuming Honey smoothly (#${this.falseBargeInRecoveredCount}).`);
+        console.log(`[CallSession ${this.callSid}] 🛡️ False barge-in detected (0 caller speech & 0 live energy after 1500ms). Auto-resuming Honey smoothly (#${this.falseBargeInRecoveredCount}).`);
         try {
           await this.geminiSession.sendClientContent({
             turns: [
@@ -6293,9 +6412,9 @@ class CallSession {
           this.conversationTurns.push({ role: 'user', text });
         }
 
-        // Live Name Extraction from Caller Speech if not already captured
-        if (!this.sessionData.callerName || this.sessionData.callerName === 'Customer' || this.sessionData.callerName === 'Test Name') {
-          // Strictly match actual self-introductions and strip trailing prepositions ("Joseph with" -> "Joseph")
+        // Live Name Extraction from Caller Speech if not already confirmed by tool call
+        if (!this.sessionData.callerName || this.sessionData.callerNameSource === 'regex' || /^(Customer|Caller|Guest|Unknown|This|This Is|Test Name)$/i.test(this.sessionData.callerName)) {
+          // Strictly match actual self-introductions and reject filler words ("This is", "That", etc.)
           const nameMatch = text.match(/\b(?:my name is|call me|i am|i'm)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
                             text.match(/(?:^|\bhello[,\s]+|\bhi[,\s]+)this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
                             text.match(/^\s*this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i);
@@ -6303,10 +6422,11 @@ class CallSession {
             const candidate = nameMatch[1]
               .replace(/\s+(?:with|from|at|calling|about|for|here|on|in|and|regarding)$/i, '')
               .trim();
-            const invalidAdjectivesOrWords = /^(funny|crazy|cool|awesome|great|wild|nuts|ridiculous|weird|nice|fine|terrible|bad|horrible|hilarious|leaking|dripping|damaged|broken|raining|snowing|calling|looking|interested|just|wondering|reaching|having|with|a|the|here|good|ready|honey|rhive|roof|roofing|commercial|residential|emergency|quote|estimate|bid|inspection|contractor|rep)$/i;
-            if (candidate && !invalidAdjectivesOrWords.test(candidate)) {
+            const invalidAdjectivesOrWords = /^(this|this is|that|there|it|nobody|someone|anybody|funny|crazy|cool|awesome|great|wild|nuts|ridiculous|weird|nice|fine|terrible|bad|horrible|hilarious|leaking|dripping|damaged|broken|raining|snowing|calling|looking|interested|just|wondering|reaching|having|with|a|the|here|good|ready|honey|rhive|roof|roofing|commercial|residential|emergency|quote|estimate|bid|inspection|contractor|rep|yes|yeah|no)$/i;
+            if (candidate && candidate.length >= 2 && !invalidAdjectivesOrWords.test(candidate) && !this.sessionData.callerNameLockedByTool) {
               this.sessionData.callerName = candidate;
               this.sessionData.customerName = candidate;
+              this.sessionData.callerNameSource = 'regex';
               console.log(`[CallSession ${this.callSid}] 👤 Dynamically extracted caller name from speech: "${candidate}"`);
             }
           }
@@ -6428,10 +6548,10 @@ class CallSession {
 
       // 5. Turn Complete Disconnect / Event-Driven Transfer Coordination (Twilio Mark Sync + Drain)
       if (msg.serverContent?.turnComplete) {
-        // Model speech generation complete; allow audio buffer to drain then yield speaking floor
+        // Model speech generation complete; allow short tail drain then yield speaking floor promptly
         setTimeout(() => {
           this.isModelSpeaking = false;
-        }, 600);
+        }, 180);
         if (this.pendingTransferOptions && !this.pendingTransferExecuted) {
           const handoffAudioProduced = Boolean(this.pendingTransferAlreadyAnnounced) || (this.honeyAudioChunksSent || 0) > (this.pendingTransferAudioBaseline || 0);
           if (!handoffAudioProduced) {
@@ -6495,16 +6615,25 @@ class CallSession {
 
       if (name === 'verify_address') {
         const raw = String(args?.address || '').trim();
-        // Guard against partial digit captures mid-pause (e.g. caller pausing after "399" before finishing "3990 South 700 West")
-        if (!raw || raw.length < 6 || /^\d{1,5}$/.test(raw)) {
-          console.log(`[Address Tool Guard] Incomplete address fragment "${raw}" — waiting for full street & city.`);
+        // Guard against partial fragments or non-address words (like caller surname "Fairson" or bare numbers)
+        if (!raw || raw.length < 6 || /^\d{1,5}$/.test(raw) || !/\d/.test(raw)) {
+          console.log(`[Address Tool Guard] Non-address or incomplete fragment "${raw}" — waiting for full street number, street & city.`);
           return {
             verified: false,
             incompleteFragment: true,
-            instructionsForHoney: 'The caller paused mid-address. Do NOT guess a city or read back a partial number; wait warmly and say: "Go ahead with the full street address and city whenever you\'re ready."'
+            instructionsForHoney: 'That is not a complete street address (no street number detected). Do NOT guess a city or parcel; ask warmly for the full street address and city.'
           };
         }
         const prop = await resolveGisAddress(raw);
+        if (!prop.verified || prop.notFound) {
+          console.warn(`[Address Tool Miss] Could not verify "${raw}" via GIS — returning verified:false without fallback parcel.`);
+          return {
+            verified: false,
+            notFound: true,
+            formattedAddress: raw,
+            instructionsForHoney: `No exact Utah parcel matched "${raw}". Do NOT guess a city or commercial parcel—warmly apologize and ask the caller to repeat or spell the street address and city.`
+          };
+        }
         this.sessionData.verifiedAddress = prop.formattedAddress;
         this.sessionData.propertyName = prop.propertyName;
         this.sessionData.weatherSummary = prop.weatherSummary;
@@ -6950,9 +7079,11 @@ class CallSession {
         const companyName = (args?.companyName || '').trim();
         const invoiceNumber = (args?.invoiceNumber || '').trim();
         const reason = (args?.reason || '').trim();
-        if (callerName) {
+        if (callerName && !/^(customer|caller|guest|unknown|this|this is|test name)$/i.test(callerName)) {
           this.sessionData.callerName = callerName;
           this.sessionData.customerName = callerName;
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
         }
         if (companyName) {
           this.sessionData.companyName = companyName;
@@ -7382,7 +7513,7 @@ class CallSession {
           specialist: targetSpecialist,
           slot: bookRes.slotSpoken,
           eventTitle: bookRes.eventTitle,
-          message: `I've put that on their calendar and have you scheduled for ${bookRes.slotSpoken}.${bookRes.hasValidEmail ? ` Calendar invite sent to ${customerEmail}.` : ''}`
+          message: `I've put that 15-minute phone call on their calendar and have you scheduled for ${bookRes.slotSpoken}.${bookRes.hasValidEmail ? ` Calendar invite sent to ${customerEmail}.` : ''}`
         };
       }
 
@@ -7835,7 +7966,12 @@ class CallSession {
         this.zeroTaxRecorder.appendInboundMuLaw(muLawInbound);
       }
       const energy = calculateEnergy(muLawInbound);
+      this.lastCallerAudioEnergy = energy;
+      if (energy >= this.ENERGY_THRESHOLD) {
+        this.lastCallerSpeechAt = Date.now();
+      }
       const pcm16k = muLaw8kToPcm16k(muLawInbound, 1.0); // 1.0 flat gain
+      const pcm16kB64 = pcm16k.toString('base64');
 
       // FAREWELL BUFFER ABORT CHECK:
       // If a hangup was armed or disconnect timer is running, and the caller speaks (e.g. "Wait!", "Hold on!"),
@@ -7881,6 +8017,8 @@ class CallSession {
             }
           });
         } else if (energy >= this.BARGE_IN_ENERGY_THRESHOLD) {
+          this.preBargeInRingBuffer.push(pcm16kB64);
+          if (this.preBargeInRingBuffer.length > 15) this.preBargeInRingBuffer.shift();
           this.speakingFrames++;
           this.silentFrames = 0;
           if (this.speakingFrames >= this.BARGE_IN_MIN_FRAMES) {
@@ -7890,20 +8028,23 @@ class CallSession {
               this.lastClearTime = now;
               this.bargeInCount = (this.bargeInCount || 0) + 1;
               this.sessionData.bargeInCount = this.bargeInCount;
-              console.log(`[CallSession ${this.callSid}] ⚡ Sustained caller barge-in cut-through (${this.speakingFrames * 20}ms, Energy: ${Math.round(energy)}). Purging Twilio queue.`);
+              console.log(`[CallSession ${this.callSid}] ⚡ Sustained caller barge-in cut-through (${this.speakingFrames * 20}ms, Energy: ${Math.round(energy)}). Purging Twilio queue & replaying ${this.preBargeInRingBuffer.length} buffered frames.`);
               if (this.streamSid && this.twilioWs.readyState === WebSocket.OPEN) {
                 this.twilioWs.send(JSON.stringify({ event: 'clear', streamSid: this.streamSid }));
               }
               this.scheduleFalseInterruptionCheck();
             }
-            this.geminiSession.sendRealtimeInput({
-              audio: {
-                mimeType: 'audio/pcm;rate=16000',
-                data: pcm16k.toString('base64')
+            // Replay pre-barge-in audio frames so initial caller syllables ("My name is...") are never lost!
+            while (this.preBargeInRingBuffer.length > 0) {
+              const bufferedB64 = this.preBargeInRingBuffer.shift();
+              if (bufferedB64) {
+                this.geminiSession.sendRealtimeInput({
+                  audio: { mimeType: 'audio/pcm;rate=16000', data: bufferedB64 }
+                });
               }
-            });
+            }
           } else {
-            // Transient spike (<240ms sustained) while Honey speaks -> gate to true digital silence!
+            // Transient spike (<240ms sustained) while Honey speaks -> gate to true digital silence while preserving ring buffer!
             this.geminiSession.sendRealtimeInput({
               audio: {
                 mimeType: 'audio/pcm;rate=16000',
@@ -7912,6 +8053,8 @@ class CallSession {
             });
           }
         } else {
+          this.preBargeInRingBuffer.push(pcm16kB64);
+          if (this.preBargeInRingBuffer.length > 15) this.preBargeInRingBuffer.shift();
           this.speakingFrames = 0;
           this.geminiSession.sendRealtimeInput({
             audio: {
@@ -7921,12 +8064,13 @@ class CallSession {
           });
         }
       } else {
+        this.preBargeInRingBuffer.length = 0;
         // Zone 2: When Honey is listening (caller's turn):
         // Stream full audio freely to Gemini Live with high sensitivity so soft and natural speech is captured effortlessly.
         this.geminiSession.sendRealtimeInput({
           audio: {
             mimeType: 'audio/pcm;rate=16000',
-            data: pcm16k.toString('base64')
+            data: pcm16kB64
           }
         });
 
@@ -7935,6 +8079,10 @@ class CallSession {
           this.silentFrames = 0;
           if (this.speakingFrames >= 4 && !this.isUserSpeaking) {
             this.isUserSpeaking = true;
+            if (this.falseBargeInTimer) {
+              clearTimeout(this.falseBargeInTimer);
+              this.falseBargeInTimer = null;
+            }
           }
         } else {
           if (this.isUserSpeaking) {
@@ -9065,7 +9213,31 @@ app.use('/api/v2', createRecordingsRouter({
   authMiddleware: v2RequireAuth
 }));
 mountSwarmRoutes(app, {
-  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || process.env.TWILIO_API_SECRET || ''
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || process.env.TWILIO_API_SECRET || '',
+  getAquaTelemetryState: () => aquaTelemetryState,
+  loadRecentCallTrajectories: async (hoursBack = 24) => {
+    const trajectories = [...(aquaTelemetryState.recentInsights || [])];
+    const cutoffIso = new Date(Date.now() - (Math.max(1, hoursBack) * 3600000)).toISOString();
+    try {
+      const db = initFirestore();
+      if (db) {
+        const snap = await db.collection('call_verifications')
+          .where('type', '==', 'aqua_goldfish_audit')
+          .orderBy('evaluatedAt', 'desc')
+          .limit(40)
+          .get();
+        snap.forEach((doc) => {
+          const d = doc.data() || {};
+          if (!d.evaluatedAt || d.evaluatedAt >= cutoffIso) {
+            if (!trajectories.some((t) => t.callSid === d.callSid)) {
+              trajectories.push(d);
+            }
+          }
+        });
+      }
+    } catch (_) {}
+    return trajectories;
+  }
 });
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -9251,7 +9423,7 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
   const contactName = fsData.contact_name || c.contact_name || (matched ? matched.name : (rawContactPhone || 'Valued Customer'));
   const firstName = fsData.first_name || c.first_name || (matched ? matched.first_name : (contactName.split(/[\s(]/)[0] || 'there'));
   const driveCategory = fsData.drive_category || c.drive_category || (matched ? matched.category : 'Residential');
-  const driveFolderShort = fsData.drive_folder_short || c.drive_folder_short || (matched ? matched.folder : 'Chad_Evenhuis_Sandy');
+  const driveFolderShort = fsData.drive_folder_short || c.drive_folder_short || (matched ? matched.folder : 'General_Intake');
   const driveFolder = `Customers ➔ ${driveCategory} ➔ ${driveFolderShort}`;
   const propertyAddress = fsData.property_address || c.property_address || (matched ? matched.address : 'Salt Lake Valley, UT');
   const appointmentDateTime = fsData.appointment_date_time || c.appointment_date_time || (matched ? matched.appointment_date_time : 'Upcoming Inspection Window');
@@ -9268,6 +9440,23 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
 
   const summaryText = fsData.notes || fsData.aiParsed?.summary || c.summary || matched?.summary || (isWorkCell ? 'Direct executive call on RHIVE work line.' : 'Inbound Honey AI customer qualification & scheduling.');
   const suggestedSms = fsData.suggested_sms || c.suggested_sms || matched?.suggested_sms || `Hi ${firstName === 'Valued' || firstName === '+1' ? 'there' : firstName}, we are messaging to confirm your roof inspection at ${propertyAddress} (${appointmentDateTime}). Call Summary: ${summaryText} Reply here if you need any adjustments! - Michael, RHIVE Roofing`;
+
+  const resolvedTranscript = fsData.transcript || c.transcript || defaultTranscript;
+  let computedRating = fsData.callRating || null;
+  let computedBirdProfile = fsData.omniBirdProfile || null;
+  if (!computedRating && resolvedTranscript) {
+    computedBirdProfile = analyzeOmniBirdCallProfile({
+      transcript: resolvedTranscript,
+      callerName: contactName,
+      callSummary: { summary: summaryText, callerName: contactName }
+    });
+    computedRating = rateCallPerformance({
+      transcript: resolvedTranscript,
+      callSummary: { summary: summaryText, callerName: contactName },
+      birdProfile: computedBirdProfile
+    });
+  }
+  const computedSentiment = fsData.sentiment || c.sentiment || (computedRating ? computedRating.realSentiment.display : (durSec > 0 ? 'Neutral (No Transcript)' : 'Unanswered / Follow-Up'));
 
   return {
     sid: c.sid,
@@ -9292,11 +9481,13 @@ function resolveRhiveCallMetadata(c, fsData = {}, recordingByCallSid = new Map()
     drive_folder: driveFolder,
     has_recording: hasRec,
     recording_url: recUrl,
-    transcript: fsData.transcript || c.transcript || defaultTranscript,
+    transcript: resolvedTranscript,
     summary: summaryText,
     suggested_sms: suggestedSms,
     intent: fsData.aiParsed?.intent || c.intent || matched?.intent || (driveCategory === 'Commercial' ? 'COMMERCIAL_TPO_BID' : (isWorkCell ? 'WORK_CALL' : 'ROOFING_INQUIRY')),
-    sentiment: fsData.sentiment || c.sentiment || (durSec > 0 ? 'Positive (0.94 Verified)' : 'Unanswered / Follow-Up'),
+    sentiment: computedSentiment,
+    omni_bird_profile: computedBirdProfile,
+    call_rating: computedRating,
     disposition: fsData.disposition || c.disposition || matched?.disposition || (durSec > 0 ? 'QUOTE_SENT' : 'MISSED_CALL'),
     journeyNodes: fsData.journeyNodes || c.journeyNodes || ['node_ingress', 'node_preroll', 'node_media_stream', 'node_stage1_greeting', 'node_stage4_pitch', 'node_stage5_booking'],
     notes: fsData.notes || c.notes || matched?.summary || ''
@@ -11684,7 +11875,7 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
     if (aquaTelemetryState.firstAudioLatenciesMs.length > 50) aquaTelemetryState.firstAudioLatenciesMs.shift();
   }
 
-  // Stage 1, 2 & 4: Evaluate against all 18 RHIVE Must Invariants + Stateless Neon Goldfish False-Positive Filter
+  // Stage 1, 2 & 4: Evaluate against all 23 RHIVE Must Invariants + Holistic Stateless Neon Goldfish Judge
   const insight = await evaluateTrajectoryAgainst13Invariants({
     aiClient: GEMINI_API_KEY ? ai : null,
     callSid,
@@ -11700,10 +11891,33 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
     geminiCloseReason
   });
 
+  const birdProfile = analyzeOmniBirdCallProfile({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    callerName: insight?.callerName || ''
+  });
+  const callRating = rateCallPerformance({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    aquaAudit: insight,
+    birdProfile
+  });
+  insight.omniBirdProfile = birdProfile;
+  insight.callRating = callRating;
+
   const isSilentFailure = insight.status === 'CRITICAL_SILENT_AGENT';
   if (isSilentFailure) {
     aquaTelemetryState.silentAgentIncidents++;
   }
+
+  const uxDriftViolationIds = new Set(['I-14', 'I-19', 'I-20', 'I-21', 'I-22', 'I-23']);
+  const hasUxDriftViolation = (insight.anomalies || []).some((a) => uxDriftViolationIds.has(a.invariantId));
+  const isUxDriftAlert = Boolean(
+    !isSilentFailure &&
+    !isSyntheticCallSid(callSid) &&
+    !String(callSid || '').includes('TEST') &&
+    (insight.qualityScorePct < 85 || falseBargeInRecoveredCount >= 2 || hasUxDriftViolation || callRating?.uxDriftFlagged)
+  );
 
   aquaTelemetryState.recentInsights.unshift(insight);
   if (aquaTelemetryState.recentInsights.length > 40) aquaTelemetryState.recentInsights.pop();
@@ -11712,6 +11926,7 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
   if (callSid && !String(callSid).includes('TEST')) {
     safeUpsert('call_verifications', `AQUA_${callSid}`, {
       type: 'aqua_goldfish_audit',
+      evaluatedAt: insight.evaluatedAt || new Date().toISOString(),
       ...insight
     }).catch(() => {});
   }
@@ -11723,6 +11938,19 @@ async function runAquaPostCallAudit({ callSid, callerPhone, turns = [], honeyAud
       healthy: false,
       source: 'post-call-zero-audio-detector',
       reason: `Call ${callSid} connected ${durationSec}s with 0 Honey audio frames (${geminiCloseReason || 'stream closed before greeting'})`,
+      callSid,
+      callerPhone,
+      getGoogleChatClient,
+      fallbackWebhookUrl: GOOGLE_CHAT_WEBHOOK,
+      axiosClient: axios
+    }).catch(() => {});
+  } else if (isUxDriftAlert) {
+    broadcastRealtimeEvent('aqua_ux_drift_alert', insight);
+    const issueIds = (insight.anomalies || []).map((a) => a.invariantId).join(', ') || 'QCI_UX_DRIFT';
+    handleModeratorHealthTransition({
+      healthy: false,
+      source: 'post-call-ux-drift-detector',
+      reason: `UX Drift Alert on ${callSid} (${callerPhone}): AQuA=${insight.qualityScorePct}%, QCI=${callRating?.qci?.total}/100, FalseBargeIn=${falseBargeInRecoveredCount}, Sentiment=${callRating?.realSentiment?.label}, Issues=[${issueIds}]`,
       callSid,
       callerPhone,
       getGoogleChatClient,
@@ -12350,61 +12578,134 @@ app.post('/api/telephony/aqua-nightly-sweep', async (req, res) => {
       });
     }
 
-    if (!TWILIO_ACCOUNT_SID || !TWILIO_API_KEY_SID || !TWILIO_API_SECRET) {
-      return res.status(400).json({ success: false, error: 'Twilio credentials unavailable for nightly recording sweep' });
+    const cutoffMs = Date.now() - (hoursBack * 3600000);
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const findings = [];
+    const seenRecordingKeys = new Set();
+
+    // Source 1: Zero-Tax Google Drive WAV/MP3 recordings synced under TWILIO_DRIVE_FOLDER_ID
+    if (driveClient && TWILIO_DRIVE_FOLDER_ID) {
+      try {
+        const driveRes = await driveClient.files.list({
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+          q: `(name contains 'Recording_' and (mimeType = 'audio/wav' or mimeType = 'audio/x-wav' or mimeType = 'audio/mpeg') and trashed = false and modifiedTime >= '${cutoffIso}')`,
+          orderBy: 'modifiedTime desc',
+          pageSize: maxRecordings,
+          fields: 'files(id, name, mimeType, size, modifiedTime)'
+        });
+        const driveFiles = driveRes.data?.files || [];
+        for (const f of driveFiles) {
+          if (findings.length >= maxRecordings) break;
+          if (Number(f.size || 0) < 32000) continue; // skip sub-1s stubs
+          const sidMatch = String(f.name || '').match(/(CA[a-f0-9]{32})/i);
+          const inferredCallSid = sidMatch ? sidMatch[1] : `DRV_${f.id}`;
+          if (seenRecordingKeys.has(inferredCallSid)) continue;
+          seenRecordingKeys.add(inferredCallSid);
+          try {
+            const dl = await driveClient.files.get(
+              { fileId: f.id, alt: 'media', supportsAllDrives: true },
+              { responseType: 'arraybuffer' }
+            );
+            const audioBuf = Buffer.from(dl.data);
+            const audioMimeType = String(f.mimeType || '').includes('mpeg') ? 'audio/mp3' : 'audio/wav';
+            const estDurationSec = Math.round(audioBuf.length / (audioMimeType === 'audio/wav' ? 32000 : 8000));
+            const audioAudit = await analyzeCallRecordingAudio({
+              aiClient: GEMINI_API_KEY ? ai : null,
+              audioBuffer: audioBuf,
+              audioMimeType,
+              callSid: inferredCallSid,
+              mode: 'silent_transcript_recovery'
+            });
+            const decisionsAudit = await runMultimodalDecisionsAudit({
+              aiClient: GEMINI_API_KEY ? ai : null,
+              callSid: inferredCallSid,
+              audioBuffer: audioBuf,
+              audioMimeType,
+              turns: audioAudit.transcript ? [{ role: 'caller', text: audioAudit.transcript }] : [],
+              durationSec: estDurationSec,
+              invariants: AQUA_MUST_INVARIANTS
+            });
+            findings.push({
+              source: 'google_drive_zero_tax',
+              fileId: f.id,
+              fileName: f.name,
+              callSid: inferredCallSid,
+              durationSec: estDurationSec,
+              isScamRobocall: Boolean(audioAudit.isScamRobocall || decisionsAudit.scamRobocallDetected),
+              overallQualityPct: decisionsAudit.overallQualityPct,
+              failedCount: decisionsAudit.failedCount,
+              modelUsed: decisionsAudit.modelUsed
+            });
+            await safeUpsert('call_verifications', `NIGHTLY_DRV_${f.id}`, {
+              type: 'aqua_nightly_sweep',
+              source: 'google_drive_zero_tax',
+              driveFileId: f.id,
+              callSid: inferredCallSid,
+              ...decisionsAudit
+            }).catch(() => {});
+          } catch (driveErr) {
+            console.warn(`[Nightly Sweep] Drive file ${f.name} skipped:`, driveErr.message);
+          }
+        }
+      } catch (listErr) {
+        console.warn('[Nightly Sweep] Drive WAV listing note:', listErr.message);
+      }
     }
 
-    const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
-    const recListRes = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings.json?PageSize=30`,
-      { headers: { Authorization: authHeader } }
-    );
-    const recListJson = recListRes.ok ? await recListRes.json() : { recordings: [] };
-    const cutoffMs = Date.now() - (hoursBack * 3600000);
-    const candidates = (recListJson.recordings || [])
-      .filter(r => r.status === 'completed' && Number(r.duration || 0) >= 10 && new Date(r.date_created).getTime() >= cutoffMs)
-      .slice(0, maxRecordings);
+    // Source 2: Optional Twilio cloud recordings (if any exist & capacity remains)
+    if (findings.length < maxRecordings && TWILIO_ACCOUNT_SID && TWILIO_API_KEY_SID && TWILIO_API_SECRET) {
+      const authHeader = 'Basic ' + Buffer.from(TWILIO_API_KEY_SID + ':' + TWILIO_API_SECRET).toString('base64');
+      const recListRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings.json?PageSize=30`,
+        { headers: { Authorization: authHeader } }
+      );
+      const recListJson = recListRes.ok ? await recListRes.json() : { recordings: [] };
+      const candidates = (recListJson.recordings || [])
+        .filter(r => r.status === 'completed' && Number(r.duration || 0) >= 10 && new Date(r.date_created).getTime() >= cutoffMs && !seenRecordingKeys.has(r.call_sid))
+        .slice(0, Math.max(0, maxRecordings - findings.length));
 
-    const findings = [];
-    for (const rec of candidates) {
-      try {
-        const mp3Res = await fetch(
-          `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${rec.sid}.mp3`,
-          { headers: { Authorization: authHeader } }
-        );
-        if (!mp3Res.ok) continue;
-        const audioBuf = Buffer.from(await mp3Res.arrayBuffer());
-        const audioAudit = await analyzeCallRecordingAudio({
-          aiClient: GEMINI_API_KEY ? ai : null,
-          audioBuffer: audioBuf,
-          callSid: rec.call_sid,
-          mode: 'silent_transcript_recovery'
-        });
-        const decisionsAudit = await runMultimodalDecisionsAudit({
-          aiClient: GEMINI_API_KEY ? ai : null,
-          callSid: rec.call_sid,
-          audioBuffer: audioBuf,
-          turns: audioAudit.transcript ? [{ role: 'caller', text: audioAudit.transcript }] : [],
-          durationSec: Number(rec.duration || 0),
-          invariants: AQUA_MUST_INVARIANTS
-        });
-        findings.push({
-          callSid: rec.call_sid,
-          recordingSid: rec.sid,
-          durationSec: Number(rec.duration || 0),
-          isScamRobocall: Boolean(audioAudit.isScamRobocall || decisionsAudit.scamRobocallDetected),
-          overallQualityPct: decisionsAudit.overallQualityPct,
-          failedCount: decisionsAudit.failedCount,
-          modelUsed: decisionsAudit.modelUsed
-        });
-        await safeUpsert('call_verifications', `NIGHTLY_${rec.sid}`, {
-          type: 'aqua_nightly_sweep',
-          recordingSid: rec.sid,
-          callSid: rec.call_sid,
-          ...decisionsAudit
-        }).catch(() => {});
-      } catch (innerErr) {
-        console.warn(`[Nightly Sweep] Recording ${rec.sid} skipped:`, innerErr.message);
+      for (const rec of candidates) {
+        try {
+          const mp3Res = await fetch(
+            `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${rec.sid}.mp3`,
+            { headers: { Authorization: authHeader } }
+          );
+          if (!mp3Res.ok) continue;
+          const audioBuf = Buffer.from(await mp3Res.arrayBuffer());
+          const audioAudit = await analyzeCallRecordingAudio({
+            aiClient: GEMINI_API_KEY ? ai : null,
+            audioBuffer: audioBuf,
+            callSid: rec.call_sid,
+            mode: 'silent_transcript_recovery'
+          });
+          const decisionsAudit = await runMultimodalDecisionsAudit({
+            aiClient: GEMINI_API_KEY ? ai : null,
+            callSid: rec.call_sid,
+            audioBuffer: audioBuf,
+            turns: audioAudit.transcript ? [{ role: 'caller', text: audioAudit.transcript }] : [],
+            durationSec: Number(rec.duration || 0),
+            invariants: AQUA_MUST_INVARIANTS
+          });
+          findings.push({
+            source: 'twilio_recording',
+            callSid: rec.call_sid,
+            recordingSid: rec.sid,
+            durationSec: Number(rec.duration || 0),
+            isScamRobocall: Boolean(audioAudit.isScamRobocall || decisionsAudit.scamRobocallDetected),
+            overallQualityPct: decisionsAudit.overallQualityPct,
+            failedCount: decisionsAudit.failedCount,
+            modelUsed: decisionsAudit.modelUsed
+          });
+          await safeUpsert('call_verifications', `NIGHTLY_${rec.sid}`, {
+            type: 'aqua_nightly_sweep',
+            recordingSid: rec.sid,
+            callSid: rec.call_sid,
+            ...decisionsAudit
+          }).catch(() => {});
+        } catch (innerErr) {
+          console.warn(`[Nightly Sweep] Recording ${rec.sid} skipped:`, innerErr.message);
+        }
       }
     }
 

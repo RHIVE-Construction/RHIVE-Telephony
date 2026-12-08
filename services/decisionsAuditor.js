@@ -11,6 +11,7 @@
  */
 
 const { SOLICITOR_KEYWORD_REGEX } = require('./vipDirectory');
+const { analyzeOmniBirdCallProfile, rateCallPerformance, detectCallerFrustration } = require('./omniBirdProfiler');
 
 const DECISIONS_AUDIT_MODEL = process.env.DECISIONS_AUDIT_MODEL || (process.env.VERTEX_DECISIONS_ENABLED === 'true' ? 'gemini-decision-1' : 'gemini-4-neon');
 const GOLDFISH_MODEL = process.env.GOLDFISH_MODEL || 'gemini-4-neon';
@@ -197,16 +198,20 @@ async function runMultimodalDecisionsAudit({
 
   const deterministicViolations = [];
 
-  // I-14: False Barge-In Cutoff / Unrecovered Mid-Greeting Dead Air
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm
   if (
     (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) ||
-    (honeyAudioChunksSent === 0 && durationSec >= 2)
+    (honeyAudioChunksSent === 0 && durationSec >= 2) ||
+    falseBargeInRecoveredCount >= 2 ||
+    (bargeInCount >= 3 && /\b(cut me off|cutting me off|stop interrupting|let me finish)\b/i.test(fullCallerText))
   ) {
     deterministicViolations.push({
       id: 'I-14',
       status: 'FAIL',
       confidence: 0.98,
-      audioEvidence: `False barge-in or zero-audio cutoff (${bargeInCount} barge-ins, 0 caller words, ${falseBargeInRecoveredCount} recoveries over ${durationSec}s).`,
+      audioEvidence: falseBargeInRecoveredCount >= 2
+        ? `Mid-call false-interruption storm detected (${falseBargeInRecoveredCount} false barge-in recoveries across ${bargeInCount} barge-ins).`
+        : `False barge-in or zero-audio cutoff (${bargeInCount} barge-ins, 0 caller words, ${falseBargeInRecoveredCount} recoveries over ${durationSec}s).`,
       anchor: 'server.js#CallSession.handleInboundAudio'
     });
   }
@@ -260,11 +265,77 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
+  // I-19: Upfront Consultative Aerial Walkthrough on Residential Quote Calls
+  const askedTriageInCall = /\b(storm or insurance|active leak inside|solar panels|skylights|single layer|gutters)\b/i.test(fullHoneyText);
+  const isResQuoteCall = (assistantTurns.length >= 4 || askedTriageInCall) && /\b(roof|storm|leak|gutter|skylight|quote)\b/i.test(`${fullHoneyText} ${fullCallerText}`);
+  const explainedAerialUpfront = /\b(aerial|satellite|remote|without stepping|high-definition)\b/i.test(fullHoneyText);
+  if (isResQuoteCall && !explainedAerialUpfront) {
+    deterministicViolations.push({
+      id: 'I-19',
+      status: 'FAIL',
+      confidence: 0.93,
+      audioEvidence: 'Residential quote conversation proceeded through triage without explaining R-hive\'s free remote aerial quote process upfront.',
+      anchor: 'prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake'
+    });
+  }
+
+  // I-20: Zero Duplicate Triage Questions
+  const stormLeakPrompts = assistantTurns.filter(t => /\b(storm|insurance damage).{0,45}(active leak|leak inside)\b|\bis this for storm or insurance\b/i.test(String(t.text || '')));
+  if (stormLeakPrompts.length >= 2) {
+    deterministicViolations.push({
+      id: 'I-20',
+      status: 'FAIL',
+      confidence: 0.96,
+      audioEvidence: `Duplicate storm/active-leak triage question asked ${stormLeakPrompts.length} times.`,
+      anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js'
+    });
+  }
+
+  // I-21: Doubled Street Number / Hallucinated Parcel Address Guard
+  const doubledNum = fullHoneyText.match(/\b(\d{3,5})\s+\1\b/);
+  if (doubledNum || /\b(that'?s not my address|wrong address|never gave an address)\b/i.test(fullCallerText)) {
+    deterministicViolations.push({
+      id: 'I-21',
+      status: 'FAIL',
+      confidence: 0.95,
+      audioEvidence: doubledNum
+        ? `Doubled street number detected in Honey readback ("${doubledNum[0]}").`
+        : 'Caller flagged mismatched/hallucinated address verification.',
+      anchor: 'server.js#verify_address, cleanUtahGrid & resolveGisAddress'
+    });
+  }
+
+  // I-22: Caller Frustration / Surprise Callback Booking / Filler Name Capture
+  const frustration = detectCallerFrustration({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+  });
+  if (frustration.frustrated || /\b(didn'?t ask for a callback|never asked|don'?t want a phone call)\b/i.test(fullCallerText)) {
+    deterministicViolations.push({
+      id: 'I-22',
+      status: 'FAIL',
+      confidence: 0.94,
+      audioEvidence: frustration.summary || 'Caller expressed surprise/frustration with callback framing or cutoff loops.',
+      anchor: 'server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js'
+    });
+  }
+
+  const omniBirdProfile = analyzeOmniBirdCallProfile({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+  });
+  const callRating = rateCallPerformance({
+    transcript: turns,
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    aquaAudit: { violations: deterministicViolations },
+    birdProfile: omniBirdProfile
+  });
+
   let modelUsed = 'deterministic-decisions-fastpath';
   let llmVerdicts = [];
   let audioTranscriptRecovered = '';
   let recommendedPromptPatch = deterministicViolations.length === 0
-    ? 'All 18 RHIVE Must-Invariants verified clean — zero prompt changes needed.'
+    ? `All ${invariants.length || 23} RHIVE Must-Invariants verified clean — zero prompt changes needed.`
     : `Reinforce ${deterministicViolations.map(v => v.id).join(', ')} at ${deterministicViolations[0].anchor}.`;
 
   const shouldCallLiveModel = Boolean(aiClient) && (forceLiveModel || process.env.NODE_ENV !== 'test');
@@ -282,7 +353,7 @@ async function runMultimodalDecisionsAudit({
     }
     parts.push({
       text: `You are Google Decisions API (${DECISIONS_AUDIT_MODEL}) paired with a stateless zero-context Goldfish verifier for RHIVE Construction.
-Audit this call against all ${invariants.length || 18} Must-Invariants.
+Audit this call against all ${invariants.length || 23} Must-Invariants.
 Call Metadata: callSid=${callSid}, callerPhone=${callerPhone}, stirVerstat=${stirVerstat}, durationSec=${durationSec}s, firstAudioLatencyMs=${firstAudioLatencyMs}ms, isFallbackResume=${isFallbackResume}.
 
 INVARIANTS:
@@ -341,12 +412,12 @@ Return ONLY valid JSON:
     }
   }
 
-  const totalInv = Math.max(invariants.length || 18, 1);
+  const totalInv = Math.max(invariants.length || 23, 1);
   const failedViolations = Array.from(violationMap.values()).filter(v => v.status === 'FAIL');
   const overallQualityPct = Math.max(0, Math.round(((totalInv - failedViolations.length) / totalInv) * 100));
 
   return {
-    schemaVersion: '1.9.7',
+    schemaVersion: '2.0.0',
     engine: DECISIONS_AUDIT_MODEL,
     goldfishVerifier: GOLDFISH_MODEL,
     modelUsed,
@@ -359,6 +430,9 @@ Return ONLY valid JSON:
     overallQualityPct,
     scamRobocallDetected: callerScam.isScamRobocall || detectScamRobocallText(audioTranscriptRecovered).isScamRobocall,
     audioTranscriptRecovered,
+    omniBirdProfile,
+    callRating,
+    frustrationDetected: frustration.frustrated,
     violations: Array.from(violationMap.values()),
     verdicts: llmVerdicts.length > 0
       ? llmVerdicts

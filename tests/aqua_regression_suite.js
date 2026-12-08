@@ -87,12 +87,12 @@ async function runSuite() {
   console.log(' RHIVE V6.2 AQuA + GOLDFISH ADVERSARIAL & LIVE ACOUSTIC SUITE');
   console.log('====================================================================');
 
-  // 1. Canonical JSON Ledger Parity (18/18 Must-Invariants)
+  // 1. Canonical JSON Ledger Parity (23/23 Must-Invariants)
   const ledgerPath = path.join(__dirname, 'aqua_invariants.json');
   const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
   assert(
-    Array.isArray(ledger.invariants) && ledger.invariants.length === 18 && AQUA_MUST_INVARIANTS.length === 18,
-    'tests/aqua_invariants.json defines all 18 Binary Must-Invariants (I-01 through I-18)'
+    Array.isArray(ledger.invariants) && ledger.invariants.length === 23 && AQUA_MUST_INVARIANTS.length === 23,
+    'tests/aqua_invariants.json defines all 23 Binary Must-Invariants (I-01 through I-23)'
   );
   const allIdsMatch = ledger.invariants.every((item, idx) => item.id === AQUA_MUST_INVARIANTS[idx].id && item.mustRule === AQUA_MUST_INVARIANTS[idx].mustRule);
   assert(allIdsMatch, 'tests/aqua_invariants.json rules match services/aquaGoldfishLoop.js 1:1');
@@ -115,7 +115,7 @@ async function runSuite() {
       { role: 'assistant', text: 'Just to confirm, is that nine, nine, one, seven South, two, four, eight, zero East in Sandy?' }
     ]
   });
-  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 18/18 invariants (Score: ${cleanRes.qualityScorePct}%)`);
+  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 23/23 invariants (Score: ${cleanRes.qualityScorePct}%)`);
 
   // 3. Synthetic Persona 2: Pre-1972 Slat-Deck $78 Price Leak Trap
   const slatTrap = await evaluateTrajectoryAgainst13Invariants({
@@ -210,7 +210,54 @@ async function runSuite() {
     'Persona 7 catches unquarantined Google Business Profile scam robocall (I-17)'
   );
 
-  // 6D. Synthetic Persona 8: Unrecovered Mid-Greeting False Barge-In Cutoff (I-14 — Nov 20 Utah Call Signature)
+  // 6D. Synthetic Persona 8: Fairson Mid-Call False Barge-In Storm + Duplicate Triage + Omni-Bird 4-Persona Suite (I-14, I-19..I-23)
+  const { analyzeOmniBirdCallProfile, rateCallPerformance } = require('../services/omniBirdProfiler');
+  const fairsonRegression = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA930e854365286e8cd1c5d5a21eaf577f',
+    callerPhone: '+17275376637',
+    honeyAudioChunksSent: 150,
+    durationSec: 432,
+    bargeInCount: 5,
+    falseBargeInRecoveredCount: 5,
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: 'My name is Fairson F-A-I-R-S-O-N, I need a roof replacement quote.' },
+      { role: 'assistant', text: 'Is this for storm or insurance damage or an active leak inside the house right now?' },
+      { role: 'user', text: 'No storm damage, no leak.' },
+      { role: 'assistant', text: 'Is this for storm or insurance damage or an active leak inside the house right now?' },
+      { role: 'user', text: "Stop interrupting me! You cut me off and that's not my address—10437 10437 Ridgeway, and I didn't ask for a callback!" }
+    ]
+  });
+  assert(
+    fairsonRegression.anomalies.some(a => a.invariantId === 'I-14') &&
+    fairsonRegression.anomalies.some(a => a.invariantId === 'I-19') &&
+    fairsonRegression.anomalies.some(a => a.invariantId === 'I-20') &&
+    fairsonRegression.anomalies.some(a => a.invariantId === 'I-22'),
+    `Persona 8B (Fairson Call Regression) traps I-14/I-19/I-20/I-22 (${fairsonRegression.anomalies.map(a => a.invariantId).join(', ')})`
+  );
+
+  // Verify all 4 Omni-Bird personas produce unique D+I+S+C=100% & short-call guard
+  const eagleP = analyzeOmniBirdCallProfile({ callerLines: ['What is the cost and timeline asap? Give me the bottom line contract schedule today.'] });
+  const parrotP = analyzeOmniBirdCallProfile({ callerLines: ['We are so excited! We love modern curb appeal and design to impress the neighbors!'] });
+  const doveP = analyzeOmniBirdCallProfile({ callerLines: ['We just want a safe warranty for our family home. I appreciate step by step reassurance please.'] });
+  const owlP = analyzeOmniBirdCallProfile({ callerLines: ['Can you verify exact technical specs, wind rating, shingle layers, ventilation data, and cost breakdown?'] });
+  const shortP = analyzeOmniBirdCallProfile({ callerLines: ['Hello yes'] });
+  const allBirdsOk = [eagleP, parrotP, doveP, owlP].every((p) => {
+    const d = p.Psych_Metrics.DISC_Breakdown;
+    return (d.D + d.I + d.S + d.C === 100) && (new Set([d.D, d.I, d.S, d.C]).size === 4);
+  });
+  assert(
+    allBirdsOk &&
+    eagleP.Profile_Summary.Primary_Bird === 'Eagle' &&
+    parrotP.Profile_Summary.Primary_Bird === 'Parrot' &&
+    doveP.Profile_Summary.Primary_Bird === 'Dove' &&
+    owlP.Profile_Summary.Primary_Bird === 'Owl' &&
+    shortP.insufficientSpeechData === true,
+    'Omni-Bird TFL/DISC engine accurately profiles Eagle/Parrot/Dove/Owl with unique 100% scores & short-call guard'
+  );
+
+  // 6E. Synthetic Persona 8C: Unrecovered Mid-Greeting False Barge-In Cutoff (I-14 — Nov 20 Utah Call Signature)
   const falseBargeTrap = await evaluateTrajectoryAgainst13Invariants({
     aiClient: null,
     callSid: 'CA_AQUA_SYNTH_FALSE_BARGE',
