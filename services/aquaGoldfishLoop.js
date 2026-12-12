@@ -29,6 +29,7 @@ const RAW_TARGET_SPACE = process.env.AQUA_COMMAND_CENTER_SPACE || process.env.CO
 const EXECUTIVE_SYNC_SPACE = BLOCKED_AQUA_SPACES.has(RAW_TARGET_SPACE) ? 'spaces/AAQACbeNsSM' : RAW_TARGET_SPACE;
 const KARA_USER_MENTION = '<users/109344996387581606160>';
 const MICHAEL_USER_MENTION = '<users/107294963922631973688>';
+const LIVE_VOICE_MODEL = process.env.LIVE_VOICE_MODEL || 'gemini-4-live';
 
 /**
  * 23 Canonical Binary "Must" Invariants (I-01 through I-23)
@@ -1014,7 +1015,7 @@ function buildAquaConstellationGraph({ recentInsights = [], aquaTelemetryState =
     nodes,
     invariants: invariantsStatus,
     sotaVoiceOptimizations: {
-      model: 'gemini-3.8-live',
+      model: LIVE_VOICE_MODEL,
       decisionsAuditor: DECISIONS_AUDIT_MODEL,
       goldfishVerifier: GOLDFISH_MODEL,
       languageCode: 'en-US',

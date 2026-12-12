@@ -44,8 +44,8 @@ async function runTests() {
   assert(settingsHtml.includes('AI MODEL ROUTING MATRIX'), 'Multi-Model Specialist Architecture Ribbon injected into cockpit header');
   assert(settingsHtml.includes('Gemini 3.8 Flash'), 'UI features Gemini 3.8 Flash for Executive Agentic Writing & DISC synthesis');
   assert(settingsHtml.includes('Gemini 3.8 Flash'), 'UI features Gemini 3.8 Flash for sub-300ms triage & reasoning');
-  assert(settingsHtml.includes('Gemini 3.8 Live'), 'UI features Gemini 3.8 Live for full-duplex speech-to-speech voice');
-  assert(settingsHtml.includes('Gemini 3.8 Live Transcribe') || settingsHtml.includes('gemini-3.8-live'), 'UI features Gemini 3.8 Live Transcribe for bidirectional STT streaming');
+  assert(settingsHtml.includes('Gemini 4 Live') || settingsHtml.includes('Gemini 3.8 Live'), 'UI features Live Voice for full-duplex speech-to-speech voice');
+  assert(settingsHtml.includes('gemini-4-live') || settingsHtml.includes('Gemini 3.8 Live Transcribe') || settingsHtml.includes('gemini-3.8-live'), 'UI features Gemini Live for voice & bidirectional STT streaming');
 
 
   // Static Test 1B: Rev 66 Executive Dashboard (Pure White Background + Zero Checkboxes)
@@ -132,7 +132,7 @@ async function runTests() {
     assert(res.data.ambientCompositeLoaded === true, 'Health reports ambientCompositeLoaded: true');
     assert(res.data.dashboardAvailable === true, 'Health reports Executive Dashboard is available');
     assert(res.data.verifyAvailable === true, 'Health reports Project Verification PWA is available');
-    assert(res.data.models && (res.data.models.voiceEngine === 'gemini-3.8-live' || res.data.models.voiceEngine === 'gemini-3.1-flash-live-preview'), 'Health reports Voice Engine: ' + res.data.models.voiceEngine);
+    assert(res.data.models && res.data.models.voiceEngine === 'gemini-4-live', 'Health reports Voice Engine: ' + res.data.models?.voiceEngine);
     assert(res.data.models && res.data.models.extendedThinking === 'gemini-3.8-live-extended-thinking', 'Health reports Extended Thinking: gemini-3.8-live-extended-thinking');
     assert(res.data.models && res.data.models.agenticWriting === 'gemini-3.8-flash', 'Health reports Agentic Writing & DISC: gemini-3.8-flash');
     assert(res.data.models && (res.data.models.reasoningInspector === 'gemini-3.8-flash' || res.data.models.reasoningInspector === 'gemini-3.5-flash-lite'), 'Health reports Sub-300ms Reasoning Inspector: ' + res.data.models?.reasoningInspector);
@@ -164,10 +164,10 @@ async function runTests() {
     assert(false, 'Verification endpoints error: ' + e.message);
   }
 
-  // Test 2B: Dynamic Google Auth Config Endpoint
+  // Test 2B: Dynamic Google Auth Config Endpoint (Zero Exposed PII / Zero Exposed Client Secret)
   try {
     const authConfig = await axios.get(`http://localhost:${TEST_PORT}/api/auth/config`);
-    assert(authConfig.status === 200 && authConfig.data.clientId, 'GET /api/auth/config returns 200 and clientId');
+    assert(authConfig.status === 200 && authConfig.data.whitelist === undefined && authConfig.data.personnel === undefined, 'GET /api/auth/config returns 200 without leaking whitelist/personnel PII');
     assert(authConfig.data.authEnabled === true, 'GET /api/auth/config reports authEnabled: true');
   } catch(e) {
     assert(false, 'GET /api/auth/config error: ' + e.message);
@@ -507,7 +507,7 @@ async function runTests() {
       });
     });
 
-    assert(liveAudioStats.mediaFrames >= 25, `Live Honey /media-stream synthesized ${liveAudioStats.mediaFrames} G.711u RTP audio frames via gemini-3.8-live (TTFA: ${liveAudioStats.firstAudioMs}ms)`);
+    assert(liveAudioStats.mediaFrames >= 25, `Live Honey /media-stream synthesized ${liveAudioStats.mediaFrames} G.711u RTP audio frames via gemini-4-live (TTFA: ${liveAudioStats.firstAudioMs}ms)`);
 
     const postLiveFallbackRes = await axios.post(`http://localhost:${TEST_PORT}/voice-stream-fallback?callSid=${liveCallSid}&caller=%2B18015550199`);
     assert(postLiveFallbackRes.status === 200 && postLiveFallbackRes.data.includes('<Hangup/>') && !postLiveFallbackRes.data.includes('<Gather'), 'POST /voice-stream-fallback cleanly hangs up (<Hangup/>) after verified Honey spoken session');
@@ -524,7 +524,7 @@ async function runTests() {
     assert(subRes.status === 200 && Array.isArray(subRes.data.subagents) && subRes.data.subagents.length === 5 && subRes.data.subagents.some(s => s.id === 'municipal_code_and_signs') && subRes.data.nonBlockingToolScheduling?.verify_address === 'WHEN_IDLE' && subRes.data.nonBlockingToolScheduling?.update_caller_profile === 'SILENT', 'GET /api/telephony/subagents exposes 5 ADK specialist sub-agents (including municipal_code_and_signs) and NON_BLOCKING WHEN_IDLE/SILENT tool matrix');
 
     const canaryRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-canary`);
-    assert(canaryRes.status === 200 && canaryRes.data.canaryStatus === 'LIVE_VOICE_VERIFIED' && canaryRes.data.handshakeLatencyMs > 0, `POST /api/telephony/aqua-canary verifies live Gemini 3.8 handshake (${canaryRes.data.handshakeLatencyMs}ms)`);
+    assert(canaryRes.status === 200 && canaryRes.data.canaryStatus === 'LIVE_VOICE_VERIFIED' && canaryRes.data.handshakeLatencyMs > 0, `POST /api/telephony/aqua-canary verifies live Gemini 4 Live handshake (${canaryRes.data.handshakeLatencyMs}ms)`);
 
     const selfTuneRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-self-tune`, {});
     assert(selfTuneRes.status === 200 && selfTuneRes.data.goldfishColdAudit?.passed === true && selfTuneRes.data.readyForOneTapApproval === true, `POST /api/telephony/aqua-self-tune synthesizes cold-verified directive: "${(selfTuneRes.data.candidateDirective || '').substring(0, 52)}..."`);
@@ -557,6 +557,7 @@ async function runTests() {
       clustersRes.data.success === true &&
       Array.isArray(clustersRes.data.clusters) &&
       clustersRes.data.clusters.length === 6 &&
+      clustersRes.data.sotaVoiceOptimizations?.model === 'gemini-4-live' &&
       clustersRes.data.sotaVoiceOptimizations?.languageCode === 'en-US' &&
       clustersRes.data.sotaVoiceOptimizations?.startOfSpeechSensitivity === 'START_SENSITIVITY_HIGH' &&
       clustersRes.data.sotaVoiceOptimizations?.endOfSpeechSensitivity === 'END_SENSITIVITY_LOW',

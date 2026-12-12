@@ -33,8 +33,8 @@ async function verifyProduction() {
     `Cloud Run /health reports version: ${health.data.version} (${health.data.revision}, Spoken Brand: ${health.data.spokenBrandPhonetic}, Title: ${health.data.agentTitle})`
   );
   assert(
-    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 23 && health.data.models?.decisionsAuditor === 'gemini-4-neon',
-    `Cloud Run /health confirms geminiKeyConfigured=true, zeroDeadAirFallback=true, transfer_ring_bridge.wav, 23 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
+    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 23 && health.data.models?.voiceEngine === 'gemini-4-live' && health.data.models?.decisionsAuditor === 'gemini-4-neon',
+    `Cloud Run /health confirms voiceEngine=${health.data.models?.voiceEngine}, geminiKeyConfigured=true, zeroDeadAirFallback=true, 23 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
   );
   assert(
     health.data.promptApproxTokens > 500 && health.data.promptApproxTokens < 5000 && health.data.flashTtsWhispersEnabled === true && health.data.twilioMarkSyncEnabled === true && health.data.piiRedactionActive === true,
@@ -51,7 +51,7 @@ async function verifyProduction() {
   const canary = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-canary`, { testMode: true });
   assert(
     canary.status === 200 && canary.data.canaryStatus === 'LIVE_VOICE_VERIFIED',
-    `POST /api/telephony/aqua-canary verified live Gemini 3.8 handshake in ${canary.data.handshakeLatencyMs}ms`
+    `POST /api/telephony/aqua-canary verified live Gemini 4 Live handshake in ${canary.data.handshakeLatencyMs}ms`
   );
 
   // 3. Live Daily Brief Preview + Google Drive `/Audits` Ledger + Carrier Shield Status

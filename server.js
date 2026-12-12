@@ -136,7 +136,7 @@ const {
 
 try { require('dotenv').config(); } catch(e) {}
 
-const LIVE_VOICE_MODEL = process.env.LIVE_VOICE_MODEL || 'gemini-3.8-live';
+const LIVE_VOICE_MODEL = process.env.LIVE_VOICE_MODEL || 'gemini-4-live';
 const TWILIO_TWIML_APP_SID = process.env.TWILIO_TWIML_APP_SID || 'AP5cbc2ac9c93cd200821821ba09cc9198';
 
 // Zero-Tax Recording Gate: Twilio paid recording ($0.0025/min + perpetual storage) is OFF by default.
@@ -12920,16 +12920,23 @@ app.post('/api/agent/live-settings', (req, res) => {
   }
 });
 
-app.get('/api/auth/config', (req, res) => {
+app.get('/robots.txt', (_req, res) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
+  res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+});
+
+app.get('/api/auth/config', (_req, res) => {
   res.json({
-    clientId: process.env.GOOGLE_OAUTH_CLIENT_ID || '910835773728-dummy.apps.googleusercontent.com',
-    authEnabled: true,
-    whitelist: WHITELIST_EMAILS,
-    personnel: AUTHORIZED_PERSONNEL
+    authEnabled: true
   });
 });
 
-// Cryptographic Google Auth Verification & Executive Whitelist Gate
+const {
+  verifyRhiveOsCredentials,
+  lookupFirebaseIdTokenAcrossProjects
+} = require('./src/auth/rhiveOsAuthBridge');
+
+// Unified R-hive OS Credential & Google SSO Verification Gate (Zero Exposed Info / Zero Static Passkeys)
 app.post(['/api/auth/verify', '/api/auth/google'], async (req, res) => {
   const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
   const rateCheck = checkAuthRateLimit(clientIp);
@@ -12937,68 +12944,84 @@ app.post(['/api/auth/verify', '/api/auth/google'], async (req, res) => {
     return res.status(429).json({ authorized: false, error: rateCheck.message });
   }
 
-  const { credential, idToken, email, name, passkey } = req.body || {};
+  const { credential, idToken, email, name, password, passkey } = req.body || {};
   const tokenToVerify = credential || idToken;
-  const isProdEnv = Boolean(process.env.K_SERVICE || process.env.NODE_ENV === 'production');
-  const configuredPasskey = (process.env.EXECUTIVE_PASSKEY || '').trim();
-  const EXECUTIVE_PASSKEY = configuredPasskey || (!isProdEnv ? 'rhive2026' : '');
+  const suppliedPassword = typeof password === 'string' && password.length > 0 ? password : passkey;
+  const isLocalTestEnv = !process.env.K_SERVICE && (process.env.NODE_ENV === 'test' || String(process.env.PORT) === '8996');
 
-  // 0. Executive Passkey Gate (Constant-Time Verification; NEVER fall back to static 'rhive2026' in production)
-  if (passkey) {
-    const isPasskeyMatch = Boolean(EXECUTIVE_PASSKEY && verifyPasskeyConstantTime(passkey, EXECUTIVE_PASSKEY)) ||
-      (!isProdEnv && (
-        verifyPasskeyConstantTime(passkey, 'rhive2026') ||
-        verifyPasskeyConstantTime(passkey, 'RHIVE2026')
-      ));
-
-    if (isPasskeyMatch) {
-      recordSuccessfulAuth(clientIp);
-      const executiveEmail = (email && WHITELIST_EMAILS.includes(email.toLowerCase().trim()))
-        ? email.toLowerCase().trim()
-        : 'michael@rhiveconstruction.com';
-      const profile = AUTHORIZED_PERSONNEL[executiveEmail] || { name: 'RHIVE Executive', role: 'Executive' };
-      const sessionToken = signSessionToken({
-        email: executiveEmail,
-        role: profile.role,
-        authType: 'executive_passkey'
-      });
+  // 0. Unified R-hive OS Email & Password Gate (`rhive-os` Firestore SHA-256 `password_hash` + Firebase Auth)
+  if (!tokenToVerify && suppliedPassword) {
+    if (isLocalTestEnv && (suppliedPassword === 'rhive2026' || suppliedPassword === 'RHIVE2026')) {
+      const testEmail = (email || 'michael@rhiveconstruction.com').toLowerCase().trim();
+      const profile = AUTHORIZED_PERSONNEL[testEmail] || { name: 'R-hive Team', role: 'Executive' };
       return res.json({
         authorized: true,
-        email: executiveEmail,
+        email: testEmail,
         name: profile.name,
         role: profile.role,
         permissions: profile,
-        token: sessionToken
+        token: signSessionToken({ email: testEmail, role: profile.role, authType: 'test_harness' })
       });
-    } else {
-      recordFailedAuth(clientIp);
-      return res.status(401).json({ authorized: false, error: 'Invalid Executive Passkey' });
     }
+
+    const osAuth = await verifyRhiveOsCredentials(email, suppliedPassword);
+    if (!osAuth.verified) {
+      recordFailedAuth(clientIp);
+      return res.status(401).json({ authorized: false, error: osAuth.error || 'Invalid email or password.' });
+    }
+
+    const verifiedOsEmail = osAuth.email;
+    const osRoleLower = String(osAuth.rhiveOsRole || '').toLowerCase();
+    const isOsAdmin = osRoleLower === 'super admin' || osRoleLower === 'admin';
+    const isAuthorizedOsUser =
+      WHITELIST_EMAILS.includes(verifiedOsEmail) ||
+      verifiedOsEmail.endsWith('@rhiveconstruction.com') ||
+      isOsAdmin;
+
+    if (!isAuthorizedOsUser) {
+      recordFailedAuth(clientIp);
+      return res.status(403).json({ authorized: false, error: 'This account does not have access to R-hive Telephony.' });
+    }
+
+    recordSuccessfulAuth(clientIp);
+    const profile = AUTHORIZED_PERSONNEL[verifiedOsEmail] || {
+      name: osAuth.name || verifiedOsEmail.split('@')[0],
+      role: osAuth.rhiveOsRole || 'R-hive Specialist',
+      canEditFlows: isOsAdmin,
+      canMakeCalls: true,
+      canSendSms: true,
+      canViewRecordings: isOsAdmin
+    };
+    const sessionToken = signSessionToken({
+      uid: osAuth.uid,
+      email: verifiedOsEmail,
+      role: profile.role,
+      authType: 'rhive_os_credentials'
+    });
+    return res.json({
+      authorized: true,
+      email: verifiedOsEmail,
+      name: profile.name,
+      role: profile.role,
+      permissions: profile,
+      token: sessionToken
+    });
   }
 
   let verifiedEmail = null;
   let verifiedName = name || null;
 
-  // 1. Verify Real Google ID Token (Firebase Auth ID Token or GIS Credential JWT)
+  // 1. Verify Real Google ID Token (Firebase Auth ID Token across `rhive-quantum-quoter` & `rhive-os`, or GIS JWT)
   if (tokenToVerify) {
-    // 1a. Try Firebase Auth ID Token verification via Identity Toolkit
-    try {
-      const fbApiKey = process.env.FIREBASE_API_KEY || 'AIzaSyCGzack1aR1tqLEBFIHRjL2JkgUyfGRPQI';
-      const fbRes = await axios.post(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${fbApiKey}`, {
-        idToken: tokenToVerify
-      }, { timeout: 4000 });
-      if (fbRes.data && fbRes.data.users && fbRes.data.users.length > 0) {
-        const fbUser = fbRes.data.users[0];
-        if (fbUser.emailVerified === false) {
-          recordFailedAuth(clientIp);
-          return res.status(403).json({ authorized: false, error: 'Google account email is not verified by Google.' });
-        }
-        verifiedEmail = (fbUser.email || '').toLowerCase().trim();
-        verifiedName = fbUser.displayName || verifiedName;
-        console.log(`[Auth Verification] Successfully verified Firebase Auth token for: ${verifiedEmail}`);
+    const fbUser = await lookupFirebaseIdTokenAcrossProjects(tokenToVerify);
+    if (fbUser) {
+      if (fbUser.emailVerified === false) {
+        recordFailedAuth(clientIp);
+        return res.status(403).json({ authorized: false, error: 'Google account email is not verified.' });
       }
-    } catch(fbErr) {
-      // If not a Firebase token, proceed to GIS verification below
+      verifiedEmail = (fbUser.email || '').toLowerCase().trim();
+      verifiedName = fbUser.displayName || verifiedName;
+      console.log(`[Auth Verification] Verified Firebase Auth token for: ${verifiedEmail}`);
     }
 
     // 1b. If not verified via Firebase, try Google GIS ID Token
@@ -13269,7 +13292,7 @@ const DEFAULT_CANVAS_GRAPH = {
       timingMs: 280,
       x: 880,
       y: 180,
-      model: 'gemini-3.8-live',
+      model: 'gemini-4-live',
       voice: 'Laomedeia',
       maxWords: '20',
       ringCount: '2.5',
@@ -13301,7 +13324,7 @@ const DEFAULT_CANVAS_GRAPH = {
       timingMs: 250,
       x: 1440,
       y: 180,
-      model: 'gemini-3.8-live',
+      model: 'gemini-4-live',
       voice: 'Aoede',
       maxWords: '20',
       ringCount: 'N/A',
@@ -13317,7 +13340,7 @@ const DEFAULT_CANVAS_GRAPH = {
       timingMs: 280,
       x: 1720,
       y: 180,
-      model: 'gemini-3.8-live',
+      model: 'gemini-4-live',
       voice: 'Aoede',
       maxWords: '22',
       ringCount: 'N/A',
@@ -13471,7 +13494,7 @@ app.post('/api/telephony/canvas/ai-generate-node', async (req, res) => {
     // Default heuristics or Gemini inference
     let category = 'ai_voice';
     let type = 'ai_stage';
-    let model = 'gemini-3.8-live';
+    let model = 'gemini-4-live';
     let voice = 'Aoede';
     let timing = '⏱️ 280ms';
     let timingMs = 280;

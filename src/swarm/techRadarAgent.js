@@ -60,7 +60,7 @@ const TECH_RADAR_FEEDS = Object.freeze([
     id: 'vertex-gemini-releases',
     vendor: 'Gemini / Vertex AI',
     url: 'https://cloud.google.com/feeds/vertex-ai-release-notes.xml',
-    stackFocus: 'Gemini Live API, gemini-3.8-live, gemini-4-neon, Decisions API, @google/genai'
+    stackFocus: 'Gemini Live API, gemini-4-live, gemini-4-neon, Decisions API, @google/genai'
   },
   {
     id: 'android-jetpack-glance',
@@ -238,7 +238,7 @@ function heuristicScoreEntry(entry = {}) {
 async function scoreEntryImpact({ entry, aiClient = null } = {}) {
   if (aiClient) {
     const prompt = `You are TechRadar, the 24/7 Cloud Platform Watchdog for RHIVE Sovereign Telephony OS.
-RHIVE STACK: Node 22 CommonJS on GCP Cloud Run (us-central1, --cpu-throttling), Firestore, Cloud Scheduler, Gemini Live API (gemini-3.8-live / gemini-4-neon / Decisions API), Twilio Voice/SMS/Porting v1/A2P 10DLC/TrustHub/Voice JS SDK v2, React 19 Chrome WebRTC MediaRecorder cockpit, Android Pixel Glance widgets + FCM push.
+RHIVE STACK: Node 22 CommonJS on GCP Cloud Run (us-central1, --cpu-throttling), Firestore, Cloud Scheduler, Gemini Live API (gemini-4-live / gemini-4-neon / Decisions API), Twilio Voice/SMS/Porting v1/A2P 10DLC/TrustHub/Voice JS SDK v2, React 19 Chrome WebRTC MediaRecorder cockpit, Android Pixel Glance widgets + FCM push.
 
 Score the semantic impact of this vendor changelog entry from 1.0 to 10.0.
 Return ONLY valid JSON:
