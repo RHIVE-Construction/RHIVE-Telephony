@@ -227,8 +227,8 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-16: Strict Spoken Vocabulary Ban ("help", "happy to", "VIP", "fast-pass", "concierge", "AI Roofing Specialist", "$78/sheet")
-  const bannedVocabMatch = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol|concierge|ai roofing specialist)\b|\$\s*78(?:\.\d+)?\s*(?:\/|per\s+)sheet\b/i);
+  // I-16: Strict Spoken Vocabulary Ban ("help", "happy to", "VIP", "fast-pass", "DISC/TFL", "concierge", "AI Roofing Specialist", "$78/sheet")
+  const bannedVocabMatch = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol|disc profile|tfl profile|omni-?bird|you(?:'re| are| sound like) (?:an? )?(?:eagle|parrot|dove|owl)|concierge|ai roofing specialist)\b|\$\s*78(?:\.\d+)?\s*(?:\/|per\s+)sheet\b/i);
   if (bannedVocabMatch) {
     deterministicViolations.push({
       id: 'I-16',

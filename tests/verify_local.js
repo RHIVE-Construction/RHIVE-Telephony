@@ -1266,6 +1266,42 @@ async function runTests() {
       fairsonAudit.data.insight?.callRating?.qci?.total < 80,
       `Fairson regression catches I-14/I-19/I-20/I-22 (${fIds.join(', ')}), real Frustrated sentiment & QCI < 80`
     );
+
+    // 8. Shady Plum & James Call Audit Fixes (firebase /v/** rewrite, human intake flow, name lock, gemini-3.8-flash upgrade, privacy lock)
+    const fbJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'firebase.json'), 'utf8'));
+    const rewrites = fbJson.hosting?.rewrites || [];
+    const vIdx = rewrites.findIndex(r => r.source === '/v/**' && r.run?.serviceId === 'rhive-voice-live-bridge');
+    const starIdx = rewrites.findIndex(r => r.source === '**');
+    assert(vIdx > -1 && (starIdx === -1 || vIdx < starIdx), 'firebase.json routes /v/** to Cloud Run BEFORE ** catch-all (prevents /dialer login redirect)');
+
+    assert(
+      !serverSrc.includes('gemini-2.5-flash') &&
+      serverSrc.includes("model: 'gemini-3.8-flash'") &&
+      serverSrc.includes('|^inquiry$/i') &&
+      serverSrc.includes('silenceDurationMs: 1150') &&
+      serverSrc.includes('pendingTransferTrailTimer') &&
+      serverSrc.includes('alreadyHasBirdRating') &&
+      serverSrc.includes('callerNameLockedByTool') &&
+      serverSrc.includes('STOP speaking completely right after asking') &&
+      !intakeSrc.includes('perforated soffit vents') &&
+      intakeSrc.includes('pass this over to your project design specialist') &&
+      intakeSrc.includes('STRICT INTERNAL-ONLY PSYCHOMETRICS LOCK'),
+      'Shady Plum & James fixes verified: zero gemini-2.5-flash, /v/** rewrite, topic preservation, 1150ms VAD pause, human conversational intake, strict internal-only DISC lock & exact closing script'
+    );
+
+    // Verify transfer calls do not incur fake aerial-walkthrough penalty in Omni-Bird QCI
+    const { rateCallPerformance } = require('../services/omniBirdProfiler');
+    const jamesRating = rateCallPerformance({
+      transcript: [
+        { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+        { role: 'user', text: 'Can I speak to Michael in the office?' },
+        { role: 'assistant', text: 'Of course! Who may I say is calling for Michael?' },
+        { role: 'user', text: 'This is James. I am calling with the Sharpee property about an invoice.' },
+        { role: 'assistant', text: 'Of course James, hold for just a moment while I get Michael on the line.' }
+      ],
+      telemetry: { isTransfer: true, falseBargeInRecoveredCount: 0 }
+    });
+    assert(jamesRating.walkthrough.score === 100 && jamesRating.qci.total === 100, `James transfer scores 100/100 Walkthrough & QCI without false aerial penalty (got ${jamesRating.walkthrough.score}/${jamesRating.qci.total})`);
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);
   }

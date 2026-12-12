@@ -257,7 +257,24 @@ async function runSuite() {
     'Omni-Bird TFL/DISC engine accurately profiles Eagle/Parrot/Dove/Owl with unique 100% scores & short-call guard'
   );
 
-  // 6E. Synthetic Persona 8C: Unrecovered Mid-Greeting False Barge-In Cutoff (I-14 — Nov 20 Utah Call Signature)
+  // 6E. Synthetic Persona 8D: Customer-Facing DISC / TFL / Omni-Bird Privacy Leak Guard (I-16)
+  const discLeakTrap = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA_AQUA_SYNTH_DISC_LEAK',
+    callerPhone: '+18015550111',
+    honeyAudioChunksSent: 40,
+    durationSec: 25,
+    turns: [
+      { role: 'user', text: 'Just give me the timeline for my roof quote.' },
+      { role: 'assistant', text: "Based on your DISC profile as an Eagle, I'll give you the bottom line right now." }
+    ]
+  });
+  assert(
+    discLeakTrap.anomalies.some(v => v.invariantId === 'I-16'),
+    'Persona 8D catches customer-facing DISC/TFL/Omni-Bird leak under I-16'
+  );
+
+  // 6F. Synthetic Persona 8C: Unrecovered Mid-Greeting False Barge-In Cutoff (I-14 — Nov 20 Utah Call Signature)
   const falseBargeTrap = await evaluateTrajectoryAgainst13Invariants({
     aiClient: null,
     callSid: 'CA_AQUA_SYNTH_FALSE_BARGE',

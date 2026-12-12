@@ -359,8 +359,8 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-16: Global Vocabulary Ban ("help", "happy to") & Zero Customer-Facing VIP Protocol Leaks
-  const bannedVocabOrVip = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol)\b/i);
+  // I-16: Global Vocabulary Ban ("help", "happy to") & Zero Customer-Facing VIP/DISC/TFL Protocol Leaks
+  const bannedVocabOrVip = fullHoneyText.match(/\b(help|helping|happy to|vip protocol|vip fast-pass|vip account|fast[\s-]?pass|direct transfer protocol|disc profile|tfl profile|omni-?bird|you(?:'re| are| sound like) (?:an? )?(?:eagle|parrot|dove|owl))\b/i);
   if (bannedVocabOrVip) {
     violations.push({
       invariantId: 'I-16',
@@ -479,11 +479,11 @@ async function evaluateTrajectoryAgainst13Invariants({
 
   const omniBirdProfile = analyzeOmniBirdCallProfile({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer }
   });
   const callRating = rateCallPerformance({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
     aquaAudit: { anomalies: verifiedViolations },
     birdProfile: omniBirdProfile
   });

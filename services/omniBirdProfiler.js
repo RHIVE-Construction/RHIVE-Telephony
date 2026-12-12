@@ -594,6 +594,12 @@ function rateCallPerformance({
     signalToNoise -= 12;
     deductions.push('Signal (-12): Agent repeated question(s) already answered');
   }
+  const gotItNextMatches = (normalized.agentText.match(/\bgot it[!,.]?\s+next\b/gi) || []).length;
+  const clinicalSoffitMatch = /\bperforated soffit vents\b/i.test(agentLower);
+  if (gotItNextMatches >= 2 || clinicalSoffitMatch) {
+    signalToNoise -= 6;
+    deductions.push('Signal (-6): Repetitive checklist transition or clinical jargon detected');
+  }
   const falseRecoveries = Number(telemetry.falseBargeInRecoveredCount || telemetry.false_barge_in_recovered_count || 0);
   if (falseRecoveries >= 2) {
     const pen = Math.min(12, falseRecoveries * 3);
@@ -618,6 +624,11 @@ function rateCallPerformance({
   if (forbiddenVipLeak) {
     brandResonance -= 12;
     deductions.push('Brand (-12): Internal VIP/routing jargon leaked aloud');
+  }
+  const psychLeak = /\b(disc profile|tfl profile|tfl|omni-?bird|you(?:'re| are| sound like) (?:an? )?(?:eagle|parrot|dove|owl))\b/i.test(agentLower);
+  if (psychLeak) {
+    brandResonance -= 15;
+    deductions.push('Brand (-15): Internal DISC/Omni-Bird terminology leaked aloud');
   }
   brandResonance = Math.max(0, brandResonance);
 
@@ -658,10 +669,11 @@ function rateCallPerformance({
   let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0);
   listeningScore = Math.max(10, Math.min(100, listeningScore));
 
-  // 5. Consultative Walkthrough Score (0-100)
+  // 5. Consultative Walkthrough Score (0-100; skip aerial-walkthrough penalty on direct trade/office transfers)
   let walkthroughScore = 100;
+  const isTransferCall = Boolean(telemetry.isTransfer || callSummary?.isTradeOrAdmin);
   const explainedAerial = /aerial|satellite|remote|without stepping|overhead|high-definition/i.test(normalized.agentText);
-  const residentialIntake = /storm|leak|roof|quote|gutter|skylight|icicles|address/i.test(`${agentLower} ${callerLower}`);
+  const residentialIntake = !isTransferCall && /storm|leak|roof|quote|gutter|skylight|icicles|address/i.test(`${agentLower} ${callerLower}`);
   if (residentialIntake && normalized.agentTurns.length >= 4 && !explainedAerial) {
     walkthroughScore -= 15;
     deductions.push('Walkthrough (-15): Did not clearly explain the free remote aerial quote process upfront');

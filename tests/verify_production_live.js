@@ -342,6 +342,16 @@ async function verifyProduction() {
     return { frames: chunkCount, ttfaMs: firstFrameMs };
   }
 
+  // 5C. Live Customer SMS Shortlink Route (/v/:code must redirect to /verify, NEVER internal /dialer login)
+  const prodVLink = await axios.get('https://telephony.rhiveconstruction.com/v/testverify', {
+    maxRedirects: 0,
+    validateStatus: () => true
+  });
+  assert(
+    prodVLink.status === 302 && String(prodVLink.headers.location || '').startsWith('/verify?session=testverify'),
+    `Live https://telephony.rhiveconstruction.com/v/testverify redirects clean HTTP 302 -> ${prodVLink.headers.location} (never /dialer login)`
+  );
+
   const openingWss = await runWssAudioCheck('MZ_PROD_CANARY_TEST', 'CA_PROD_CANARY_TEST', {
     caller: '+18015550199',
     callSid: 'CA_PROD_CANARY_TEST',

@@ -2694,7 +2694,7 @@ async function findKaraAvailableSlots({ requestedDay = null, requestedTime = nul
 function sanitizeCustomerFacingTopic(rawTopic = '') {
   const s = String(rawTopic || '').trim();
   if (!s) return 'your call';
-  if (/\bvip\b|fast[\s-]?pass|direct\s+transfer|privacy\s+shield|protocol|vip commercial account|existing residential|known contact|returning account|direct call|caller requested direct|general inquiry|accounts & operations inquiry|inquiry$/i.test(s)) {
+  if (/\bvip\b|fast[\s-]?pass|direct\s+transfer|privacy\s+shield|protocol|vip commercial account|existing residential|known contact|returning account|direct call|caller requested direct|general inquiry|accounts & operations inquiry|^inquiry$/i.test(s)) {
     return 'your call';
   }
   return s.replace(/^regarding\s+/i, '').trim() || 'your call';
@@ -3701,6 +3701,14 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     const hasZeroCallerSpeech = !callerWordsJoined && !sessionData.audioRecoveredTranscript && !sessionData.isTransfer;
 
     let summaryText = 'No conversation recorded.';
+    let isTradeOrAdminCall = Boolean(
+      sessionData.isTransfer ||
+      sessionData.wasTransferredBeforeFallback ||
+      sessionData.isFallbackResume ||
+      sessionData.isTextRequested ||
+      sessionData.isConsultation ||
+      sessionData.isNoteTaken
+    );
     let transcriptText = conversationTurns && conversationTurns.length > 0
       ? conversationTurns.map(t => t.role.toUpperCase() + ': ' + t.text).join('\n')
       : 'No speech turns captured.';
@@ -3719,6 +3727,7 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
                              sessionData.isNoteTaken ||
                              sessionData.selection === '5' ||
                              (conversationTurns && conversationTurns.some(t => /kara|carrie|cara|invoice|payable|billing|partner|subcontractor|vendor|unphc|united northern/i.test(t.text))));
+      isTradeOrAdminCall = isTradeOrAdmin;
 
       const summarySpecialist = sessionData.targetSpecialist || (sessionData.selection === '5' ? 'Kara Robinson' : 'Michael Robinson');
       const summaryDisposition = sessionData.isTextRequested
@@ -3803,9 +3812,10 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           telemetry: {
             durationSec: callDurationSec,
             bargeInCount: sessionData.bargeInCount || 0,
-            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0
+            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0,
+            isTransfer: isTradeOrAdminCall
           },
-          callSummary: { summary: summaryText, callerName: resolvedCallerName },
+          callSummary: { summary: summaryText, callerName: resolvedCallerName, isTradeOrAdmin: isTradeOrAdminCall },
           callerName: resolvedCallerName
         })
       : null;
@@ -3815,9 +3825,10 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
           telemetry: {
             durationSec: callDurationSec,
             bargeInCount: sessionData.bargeInCount || 0,
-            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0
+            falseBargeInRecoveredCount: sessionData.falseBargeInRecoveredCount || 0,
+            isTransfer: isTradeOrAdminCall
           },
-          callSummary: { summary: summaryText, callerName: resolvedCallerName },
+          callSummary: { summary: summaryText, callerName: resolvedCallerName, isTradeOrAdmin: isTradeOrAdminCall },
           birdProfile: omniBirdProfile
         })
       : null;
@@ -4842,7 +4853,8 @@ function buildConsolidatedLeadDossier(data) {
     if (data.weatherImpactPriority) lines.push(`• Severe Weather / Impact: ${data.weatherImpactPriority}`);
     if (data.timelinePriority) lines.push(`• Timeline / Schedule: ${data.timelinePriority}`);
   }
-  if (data.omniBirdProfile && data.callRating) {
+  const alreadyHasBirdRating = String(data.callSummary || data.executiveCallSummary || '').includes('OMNI-BIRD PSYCHOMETRIC');
+  if (data.omniBirdProfile && data.callRating && !alreadyHasBirdRating) {
     lines.push(formatCallRatingForDossier({
       birdProfile: data.omniBirdProfile,
       callRating: data.callRating,
@@ -5680,6 +5692,7 @@ class CallSession {
     // Event-Driven Warm Transfer State (triggers immediately after Honey finishes verbal hold phrase + 450ms drain)
     this.pendingTransferOptions = null;
     this.pendingTransferTimer = null;
+    this.pendingTransferTrailTimer = null;
     this.pendingTransferExecuted = false;
     this.pendingTransferMarkSent = false;
     this.pendingTransferAlreadyAnnounced = false;
@@ -5997,7 +6010,7 @@ class CallSession {
               startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
               endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
               prefixPaddingMs: 120,
-              silenceDurationMs: 950
+              silenceDurationMs: 1150
             }
           },
           speechConfig: {
@@ -6263,6 +6276,10 @@ class CallSession {
       clearTimeout(this.pendingTransferTimer);
       this.pendingTransferTimer = null;
     }
+    if (this.pendingTransferTrailTimer) {
+      clearTimeout(this.pendingTransferTrailTimer);
+      this.pendingTransferTrailTimer = null;
+    }
     const run = async () => {
       if (opts.callSid && !opts.callSid.startsWith('SIM_') && !isSyntheticCallSid(opts.callSid)) {
         const alreadyDisconnected = await runtimeState.isCallerDisconnected(opts.callSid);
@@ -6295,6 +6312,12 @@ class CallSession {
     this.falseBargeInTimer = setTimeout(async () => {
       this.falseBargeInTimer = null;
       if (this.isClosed || this.pendingHangup || this.isTransferred || this.isModelSpeaking) return;
+      // Avoid stacking a second question if Honey already ended her previous turn with a question
+      const assistantTurns = (this.conversationTurns || []).filter((t) => t.role === 'assistant');
+      const lastAssistantText = String(assistantTurns[assistantTurns.length - 1]?.text || '').trim();
+      if (lastAssistantText.length >= 25 && /\?\s*$/.test(lastAssistantText)) {
+        return;
+      }
       const spokeRecently = (Date.now() - (this.lastCallerSpeechAt || 0)) < 1200;
       if (this.isUserSpeaking || spokeRecently || (this.lastCallerAudioEnergy || 0) >= this.ENERGY_THRESHOLD) {
         return;
@@ -6412,18 +6435,19 @@ class CallSession {
           this.conversationTurns.push({ role: 'user', text });
         }
 
-        // Live Name Extraction from Caller Speech if not already confirmed by tool call
-        if (!this.sessionData.callerName || this.sessionData.callerNameSource === 'regex' || /^(Customer|Caller|Guest|Unknown|This|This Is|Test Name)$/i.test(this.sessionData.callerName)) {
-          // Strictly match actual self-introductions and reject filler words ("This is", "That", etc.)
-          const nameMatch = text.match(/\b(?:my name is|call me|i am|i'm)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
-                            text.match(/(?:^|\bhello[,\s]+|\bhi[,\s]+)this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i) ||
-                            text.match(/^\s*this is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i);
-          if (nameMatch && nameMatch[1]) {
-            const candidate = nameMatch[1]
-              .replace(/\s+(?:with|from|at|calling|about|for|here|on|in|and|regarding)$/i, '')
+        // Live Name Extraction from Caller Speech (strictly preserve already extracted valid names)
+        if (!this.sessionData.callerName || /^(Customer|Caller|Guest|Unknown|This|This Is|Test Name|not sure|not taking)$/i.test(this.sessionData.callerName)) {
+          // Match self-introduction prefix case-insensitively, then validate proper-cased or single genuine name
+          const introTail = text.match(/\b(?:my name is|call me|i am|i'm|this is)\s+([A-Za-z]+(?:\s+[A-Za-z]+)?)\b/i);
+          if (introTail && introTail[1]) {
+            const candidate = introTail[1]
+              .replace(/\s+(?:with|from|at|calling|about|for|here|on|in|and|regarding|is|time|to|sorry|afraid|standard)$/i, '')
               .trim();
-            const invalidAdjectivesOrWords = /^(this|this is|that|there|it|nobody|someone|anybody|funny|crazy|cool|awesome|great|wild|nuts|ridiculous|weird|nice|fine|terrible|bad|horrible|hilarious|leaking|dripping|damaged|broken|raining|snowing|calling|looking|interested|just|wondering|reaching|having|with|a|the|here|good|ready|honey|rhive|roof|roofing|commercial|residential|emergency|quote|estimate|bid|inspection|contractor|rep|yes|yeah|no)$/i;
-            if (candidate && candidate.length >= 2 && !invalidAdjectivesOrWords.test(candidate) && !this.sessionData.callerNameLockedByTool) {
+            const firstWord = candidate.split(/\s+/)[0] || '';
+            const isProperCaseStart = /^[A-Z][a-z]{1,20}$/.test(firstWord);
+            const invalidAdjectivesOrWords = /^(this|this is|that|there|it|nobody|someone|anybody|not|sure|taking|going|trying|doing|just|really|actually|sorry|afraid|fine|okay|ok|still|already|done|set|all|pretty|very|about|only|never|always|maybe|probably|definitely|standard|normal|regular|wanting|getting|having|funny|crazy|cool|awesome|great|wild|nuts|ridiculous|weird|nice|terrible|bad|horrible|hilarious|leaking|dripping|damaged|broken|raining|snowing|calling|looking|interested|wondering|reaching|with|a|the|here|good|ready|honey|rhive|roof|roofing|commercial|residential|emergency|quote|estimate|bid|inspection|contractor|rep|yes|yeah|no)$/i;
+            const looksLikePhrase = /\b(sure|taking|not|going|trying|doing|looking|calling|here|time)\b/i.test(candidate);
+            if (isProperCaseStart && candidate.length >= 2 && !invalidAdjectivesOrWords.test(candidate) && !invalidAdjectivesOrWords.test(firstWord) && !looksLikePhrase && !this.sessionData.callerNameLockedByTool) {
               this.sessionData.callerName = candidate;
               this.sessionData.customerName = candidate;
               this.sessionData.callerNameSource = 'regex';
@@ -6536,6 +6560,28 @@ class CallSession {
                   }
                 }
                 this.honeyAudioChunksSent++;
+                if (this.pendingTransferOptions && !this.pendingTransferExecuted && !this.pendingTransferAlreadyAnnounced && !this.pendingTransferMarkSent && (this.honeyAudioChunksSent > (this.pendingTransferAudioBaseline || 0))) {
+                  if (this.pendingTransferTrailTimer) clearTimeout(this.pendingTransferTrailTimer);
+                  this.pendingTransferTrailTimer = setTimeout(() => {
+                    this.pendingTransferTrailTimer = null;
+                    if (this.pendingTransferOptions && !this.pendingTransferExecuted && !this.pendingTransferMarkSent) {
+                      this.pendingTransferMarkSent = true;
+                      if (this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
+                        try {
+                          this.twilioWs.send(JSON.stringify({
+                            event: 'mark',
+                            streamSid: this.streamSid,
+                            mark: { name: 'transfer_handoff_complete' }
+                          }));
+                        } catch (_) {}
+                      }
+                      if (this.pendingTransferTimer) clearTimeout(this.pendingTransferTimer);
+                      this.pendingTransferTimer = setTimeout(() => {
+                        this.dispatchPendingTransfer(0, 'audio_trail_timer');
+                      }, 450);
+                    }
+                  }, 650);
+                }
                 if (this.zeroTaxRecorder) {
                   this.zeroTaxRecorder.appendOutboundMuLaw(frame);
                 }
@@ -6649,8 +6695,8 @@ class CallSession {
         console.log('[Address Tool Success] Verified address: ' + prop.formattedAddress + ' -> Property Name: ' + prop.propertyName + ' (Year Built: ' + (prop.yearBuilt || 'N/A') + ', Pre-1972 Slat Risk: ' + prop.isPre1972 + ', Impending Storm: ' + prop.hasImpendingStorm + ')');
         const digitSpelledAddress = prop.formattedAddress.replace(/\b\d+\b/g, m => m.split('').join(', '));
         const propTypeInstruction = prop.isCommercial 
-          ? `ENRICHMENT NOTICE: Satellite & property mapping identifies this as ${prop.propertyTypeLabel}. Read back using individual digits (~15% slower): "I have ${digitSpelledAddress}—looking at our property map, it shows as ${prop.propertyTypeLabel}, does that match your property?" Upon caller confirmation, DO NOT ask if this is residential or commercial; automatically route directly to our Commercial Property Inspection flow!`
-          : `Read back the formatted address "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (e.g. "I have ${digitSpelledAddress}-does that match your property?"). Deliver this address readback approximately 15% slower with calm clarity. As soon as confirmed, return immediately to your normal fast, lively 1.1x conversational speed!`;
+          ? `ENRICHMENT NOTICE: Satellite & property mapping identifies this as ${prop.propertyTypeLabel}. Read back using individual digits (~15% slower): "I have ${digitSpelledAddress}—looking at our property map, it shows as ${prop.propertyTypeLabel}, does that match your property?" STOP speaking completely and WAIT silently for their confirmation before asking ANY roof question; once confirmed, route directly to Commercial Property Inspection!`
+          : `Read back "${prop.formattedAddress}" verbatim with all directional coordinates and individual digits (~15% slower): "I have ${digitSpelledAddress}—does that match your property?" STOP speaking completely right after asking and WAIT silently for their "Yes" before asking ANY roof or triage question! Once confirmed, snap back to lively 1.1x warmth.`;
 
         return {
           verified: prop.verified,
@@ -6701,6 +6747,8 @@ class CallSession {
         if (passedName && passedName !== 'Homeowner' && passedName !== 'there' && passedName !== 'Unknown Caller') {
           this.sessionData.callerName = passedName;
           this.sessionData.customerName = passedName;
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
         }
 
         const effectiveCallerName = this.sessionData.callerName || this.sessionData.customerName || (passedName && passedName !== 'Unknown Caller' ? passedName : 'Homeowner');
@@ -6824,9 +6872,11 @@ class CallSession {
         const passedName = args?.callerName;
         if (passedName && typeof passedName === 'string') {
           const trimmed = passedName.trim();
-          if (trimmed && !/^(test name|customer|homeowner|caller|unknown|unknown caller|there)$/i.test(trimmed)) {
+          if (trimmed && !/^(test name|customer|homeowner|caller|unknown|unknown caller|there|not sure|not taking)$/i.test(trimmed)) {
             this.sessionData.callerName = trimmed;
             this.sessionData.customerName = trimmed;
+            this.sessionData.callerNameSource = 'tool';
+            this.sessionData.callerNameLockedByTool = true;
           }
         }
         const cleanCallerName = this.resolveCallerNameForDispatch();
@@ -7289,6 +7339,11 @@ class CallSession {
         this.sessionData.departmentLabel = departmentLabel;
         this.sessionData.askedForPerson = askedForPerson;
         this.sessionData.callerName = callerName;
+        this.sessionData.customerName = callerName;
+        if (callerName && !/^(caller|customer|guest|unknown|there|not sure|not taking)$/i.test(callerName)) {
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
+        }
         this.sessionData.companyName = companyName;
         this.sessionData.invoiceNumber = invoiceNumber;
         this.sessionData.transferReason = sanitizeCustomerFacingTopic(reason);
@@ -7466,6 +7521,12 @@ class CallSession {
 
       if (name === 'schedule_callback') {
         const callerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
+        if (callerName && !/^(caller|customer|guest|unknown|there|not sure|not taking)$/i.test(callerName)) {
+          this.sessionData.callerName = callerName;
+          this.sessionData.customerName = callerName;
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
+        }
         const customerPhone = args?.customerPhone || this.callerPhone;
         const customerEmail = args?.customerEmail || this.sessionData.customerEmail || null;
         if (args?.customerEmail) this.sessionData.customerEmail = args.customerEmail;
@@ -7595,6 +7656,12 @@ class CallSession {
         const isKara = args?.targetSpecialist === 'kara' || (!args?.targetSpecialist && (this.sessionData.targetSpecialist?.toLowerCase().includes('kara') || this.selection === 'transfer_fallback_kara'));
         const targetSpecialist = isKara ? 'Kara Robinson' : 'Michael Robinson';
         const callerName = args?.callerName || this.sessionData.callerName || this.sessionData.customerName || 'Customer';
+        if (callerName && !/^(caller|customer|guest|unknown|there|not sure|not taking)$/i.test(callerName)) {
+          this.sessionData.callerName = callerName;
+          this.sessionData.customerName = callerName;
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
+        }
         const customerPhone = args?.customerPhone || this.callerPhone;
         const companyName = args?.companyName || this.sessionData.companyName || '';
         const invoiceNumber = sanitizeInvoiceNumber(args?.invoiceNumber || this.sessionData.invoiceNumber || '');
@@ -7705,6 +7772,8 @@ class CallSession {
         if (!isGenericCaller) {
           this.sessionData.callerName = callerName;
           this.sessionData.customerName = callerName;
+          this.sessionData.callerNameSource = 'tool';
+          this.sessionData.callerNameLockedByTool = true;
         }
         this.sessionData.customerPhone = callerPhone;
         if (realProject) {
@@ -8120,6 +8189,10 @@ class CallSession {
     if (this.pendingTransferTimer) {
       clearTimeout(this.pendingTransferTimer);
       this.pendingTransferTimer = null;
+    }
+    if (this.pendingTransferTrailTimer) {
+      clearTimeout(this.pendingTransferTrailTimer);
+      this.pendingTransferTrailTimer = null;
     }
 
     const durationSec = Math.max(1, Math.round((Date.now() - this.sessionStartedAt) / 1000));
@@ -8632,7 +8705,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
               startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
               endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
               prefixPaddingMs: 120,
-              silenceDurationMs: 950
+              silenceDurationMs: 1150
             }
           },
           speechConfig: {
@@ -9915,7 +9988,7 @@ app.get('/api/telephony/calls/:callSid/transcript', async (req, res) => {
 
     const b64 = Buffer.from(audioRes.data).toString('base64');
     const geminiRes = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.8-flash',
       contents: [
         { inlineData: { mimeType: 'audio/mp3', data: b64 } },
         { text: 'Analyze and transcribe this roofing phone call accurately. Return ONLY valid JSON with keys: "firstName" (homeowner first name or "there"), "propertyAddress" (street address mentioned or "your property"), "appointmentDateTime" (scheduled day/time mentioned or "our scheduled inspection window"), "summary" (1-2 sentence call summary), "suggestedSms" (a friendly confirmation text starting with "Hi <firstName>, we are messaging to confirm..." that includes the inspection date/time, address, and brief call summary, signed "- Michael, RHIVE Roofing"), and "transcript" (turn-by-turn dialogue with [MM:SS] timestamps).' }

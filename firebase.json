@@ -206,6 +206,13 @@
         }
       },
       {
+        "source": "/v/**",
+        "run": {
+          "serviceId": "rhive-voice-live-bridge",
+          "region": "us-central1"
+        }
+      },
+      {
         "source": "/verify",
         "destination": "/verify.html"
       },

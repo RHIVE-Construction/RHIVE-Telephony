@@ -404,8 +404,32 @@ async function runDeepReplaySuite() {
         serverSrc.includes('Priority Action Items for \' + summarySpecialist') &&
         serverSrc.includes('additionalDetails') &&
         serverSrc.includes('if (this.isFallbackResume) {') &&
-        serverSrc.includes('!this._mergedPreHoldTurns'),
-        'Department alignment, Admin summary routing, Option A additionalDetails & Leg 1/2 transcript guard verified in source'
+        serverSrc.includes('!this._mergedPreHoldTurns') &&
+        serverSrc.includes('|^inquiry$/i') &&
+        serverSrc.includes('alreadyHasBirdRating') &&
+        !serverSrc.includes('gemini-2.5-flash'),
+        'Department alignment, Admin summary, Invoice inquiry topic lock, dossier dedupe & Gemini 3.8 upgrade verified in source'
+      );
+
+      // G. /v/:code HTTP 302 verification route (no /dialer.html hijack) & Caller-Name Regex Guard against "I'm not sure" / "I'm not taking"
+      const vRouteRes = await axios.get(`http://localhost:${TEST_PORT}/v/testverify`, {
+        maxRedirects: 0,
+        validateStatus: () => true
+      });
+      check(
+        vRouteRes.status === 302 && String(vRouteRes.headers.location || '').startsWith('/verify?session=testverify'),
+        `GET /v/:code cleanly returns HTTP 302 -> ${vRouteRes.headers.location}`
+      );
+      const { rateCallPerformance } = require('../services/omniBirdProfiler');
+      const leakCheckRating = rateCallPerformance({
+        transcript: [
+          { role: 'user', text: 'Can I get a quote?' },
+          { role: 'assistant', text: 'Based on your DISC profile as an Eagle, here is our fast plan at R-hive.' }
+        ]
+      });
+      check(
+        leakCheckRating.qci.brandResonance <= 15 && leakCheckRating.qci.deductions.some(d => d.includes('DISC/Omni-Bird')),
+        `Internal-only DISC/TFL guard deducts Brand score if leaked aloud (${leakCheckRating.qci.brandResonance}/30)`
       );
     }
   } finally {
