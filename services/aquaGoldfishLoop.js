@@ -119,7 +119,7 @@ const AQUA_MUST_INVARIANTS = [
     id: 'I-14',
     name: '2.5s Greeting Shield, 240ms Sustained Barge-In & 1.5s False-Interruption Recovery',
     anchor: 'server.js#CallSession.handleInboundAudio',
-    mustRule: 'Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), and auto-resume warmly within 1.5s if a transient static spike causes a false barge-in.'
+    mustRule: 'Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), auto-resume warmly within 1.5s if a transient static spike causes a false barge-in, and never leave dead-air unresponsive stalls after tool calls or caller turns (silentToolStallCount === 0, zero mid-call "can you hear me"/"are you there", zero back-to-back repeated caller phrases).'
   },
   {
     id: 'I-15',
@@ -155,7 +155,7 @@ const AQUA_MUST_INVARIANTS = [
     id: 'I-20',
     name: 'Complete MeasureCall Slot Coverage, Zero Duplicate Triage & Varied Acknowledgments',
     anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js',
-    mustRule: 'Honey must never ask the same triage or qualification question twice, must cover every mandatory MeasureCall slot on completed residential replacement quote calls (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, and email without skipping ice dams or email), and must vary acknowledgments rather than repeating "Got it" 3 or more times.'
+    mustRule: 'Honey must never ask the same triage or qualification question twice, must cover every mandatory MeasureCall slot on completed residential replacement quote calls (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, and email without skipping ice dams or email), must skip roof-only questions (solar, skylights, swamp coolers, shingle layers, soffit vents) and gutter guards on standalone gutters-only calls while covering gutter scope, heat cable / ice dams, and priority, and must vary acknowledgments rather than repeating "Got it" 3 or more times.'
   },
   {
     id: 'I-21',
@@ -179,7 +179,7 @@ const AQUA_MUST_INVARIANTS = [
     id: 'I-24',
     name: 'Mandatory Voice Email Capture Gate on Residential Quotes',
     anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js',
-    mustRule: 'On every completed residential quote call (duration >=45s or >=5 caller turns, excluding transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller\'s email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing.'
+    mustRule: 'On every completed residential quote call (duration >=45s or >=5 caller turns, excluding transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller\'s email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing, and whenever the caller corrects any letter or part of their email mid-call, Honey must phonetically re-confirm the corrected email and wait for explicit confirmation before calling update_caller_profile or closing.'
   },
   {
     id: 'I-25',
@@ -253,8 +253,11 @@ async function evaluateTrajectoryAgainst13Invariants({
   caller_email,
   suggestedSms,
   suggested_sms,
-  flagAndSkipSmsTriggered = false
+  flagAndSkipSmsTriggered = false,
+  silentToolStallCount = 0,
+  maxResponseLatencyMs = 0
 }) {
+  const effectiveSilentToolStalls = Number(silentToolStallCount || sessionData?.silentToolStallCount || callSummary?.silentToolStallCount || 0);
   const initialSignals = analyzeCallQualitySignals({
     turns,
     durationSec,
@@ -274,7 +277,8 @@ async function evaluateTrajectoryAgainst13Invariants({
     caller_email,
     suggestedSms,
     suggested_sms,
-    flagAndSkipSmsTriggered
+    flagAndSkipSmsTriggered,
+    silentToolStallCount: effectiveSilentToolStalls
   });
   const normalizedTurns = initialSignals.normalized.turns.map(t => ({
     role: t.speaker === 'agent' ? 'assistant' : 'user',
@@ -306,7 +310,8 @@ async function evaluateTrajectoryAgainst13Invariants({
         caller_email,
         suggestedSms,
         suggested_sms,
-        flagAndSkipSmsTriggered
+        flagAndSkipSmsTriggered,
+        silentToolStallCount: effectiveSilentToolStalls
       })
     : initialSignals;
   const violations = [];
@@ -424,8 +429,17 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm
-  if (
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall
+  if (qualitySignals.deadAirStallDetected) {
+    violations.push({
+      invariantId: 'I-14',
+      cluster: 'DEAD_AIR_NO_RESPONSE_STALL',
+      severity: 'CRITICAL',
+      anchor: 'server.js#CallSession.handleGeminiMessage',
+      evidence: qualitySignals.deadAirStallReasons.join('; '),
+      goldfishVerified: true
+    });
+  } else if (
     (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) ||
     falseBargeInRecoveredCount >= 2 ||
     (bargeInCount >= 3 && /\b(cut me off|cutting me off|stop interrupting|let me finish)\b/i.test(fullCallerText))
@@ -460,7 +474,8 @@ async function evaluateTrajectoryAgainst13Invariants({
       cluster: 'BANNED_VOCAB_OR_VIP_PRIVACY_LEAK',
       severity: 'HIGH',
       anchor: 'server.js#AGENT_PROFILES.intake & sanitizeCustomerFacingTopic',
-      evidence: bannedVocabOrVip[0]
+      evidence: bannedVocabOrVip[0],
+      goldfishVerified: true
     });
   }
 
@@ -492,14 +507,29 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-20: Complete MeasureCall Slot Coverage, Duplicate Triage & Repetitive "Got it" Guard
+  // I-20: Complete MeasureCall Slot Coverage, Gutter-Only Scope Discipline, Duplicate Triage & Repetitive "Got it" Guard
   const duplicateTriagePrompts = assistantTurns.filter(t => /\b(storm|insurance damage).{0,45}(active leak|leak inside)\b|\bis this for storm or insurance\b/i.test(String(t.text || '')));
   const i20Issues = [];
+  let i20Cluster = 'DUPLICATE_TRIAGE_OR_FORGOTTEN_CALLER_CONTEXT';
   if (duplicateTriagePrompts.length >= 2) {
     i20Issues.push(`Storm/active-leak triage question repeated ${duplicateTriagePrompts.length} times`);
   }
-  if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
-    i20Issues.push(`Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+  if (qualitySignals.isGutterOnlyCall) {
+    if (qualitySignals.gutterOnlyRoofBloatQuestions.length > 0) {
+      i20Cluster = 'GUTTER_ONLY_ROOF_BLOAT';
+      i20Issues.push(`Asked forbidden roof-only / gutter-guard question(s) on standalone gutters-only call: ${qualitySignals.gutterOnlyRoofBloatQuestions.join(', ')}`);
+    }
+    if (qualitySignals.isCompletedGutterOnlyQuote && qualitySignals.missingGutterOnlySlots.length > 0) {
+      i20Issues.push(`Skipped mandatory gutter-only slot(s): ${qualitySignals.missingGutterOnlySlots.join(', ')}`);
+    }
+  } else {
+    if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
+      i20Issues.push(`Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+    }
+    if (qualitySignals.gutterGuardsAsked) {
+      i20Cluster = 'GUTTER_ONLY_ROOF_BLOAT';
+      i20Issues.push('Asked about gutter guards (RHIVE does not quote gutter guards)');
+    }
   }
   if (qualitySignals.gotItCount >= 3 && i20Issues.length > 0) {
     i20Issues.push(`Repetitive "Got it" filler used ${qualitySignals.gotItCount} times`);
@@ -507,7 +537,7 @@ async function evaluateTrajectoryAgainst13Invariants({
   if (i20Issues.length > 0) {
     violations.push({
       invariantId: 'I-20',
-      cluster: 'DUPLICATE_TRIAGE_OR_FORGOTTEN_CALLER_CONTEXT',
+      cluster: i20Cluster,
       severity: 'HIGH',
       anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js',
       evidence: `${i20Issues.join('; ')}.`,
@@ -529,10 +559,10 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-22: Frustration / Caller-Coaching Pacing Correction / Surprise Callback / Name Glitch Guard
+  // I-22: Frustration / Caller-Coaching Pacing Correction / Dead-Air Stall / Surprise Callback / Name Glitch Guard
   const frustration = detectCallerFrustration({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, silentToolStallCount: effectiveSilentToolStalls }
   });
   if (frustration.frustrated || /\b(didn'?t ask for a callback|never asked|don'?t want a phone call)\b/i.test(fullCallerText)) {
     violations.push({
@@ -545,7 +575,7 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-24: Mandatory Voice Email Capture Gate on Completed Residential Quotes
+  // I-24: Mandatory Voice Email Capture & Corrected-Email Phonetic Re-Confirmation Gate
   if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
     violations.push({
       invariantId: 'I-24',
@@ -553,6 +583,15 @@ async function evaluateTrajectoryAgainst13Invariants({
       severity: 'HIGH',
       anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js',
       evidence: 'Completed residential quote call closed without asking for caller email address (or triggering Flag & Skip verification SMS).',
+      goldfishVerified: true
+    });
+  } else if (qualitySignals.unconfirmedEmailCorrection) {
+    violations.push({
+      invariantId: 'I-24',
+      cluster: 'UNCONFIRMED_CORRECTED_EMAIL',
+      severity: 'HIGH',
+      anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js',
+      evidence: `Caller corrected their email mid-call ("${String(qualitySignals.emailCorrectionTurnText || '').slice(0, 100)}") and Honey proceeded without phonetically re-confirming the corrected spelling.`,
       goldfishVerified: true
     });
   }
@@ -625,12 +664,12 @@ async function evaluateTrajectoryAgainst13Invariants({
 
   const omniBirdProfile = analyzeOmniBirdCallProfile({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer, silentToolStallCount: effectiveSilentToolStalls, maxResponseLatencyMs },
     callSummary: mergedCallSummary
   });
   const callRating = rateCallPerformance({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer, silentToolStallCount: effectiveSilentToolStalls, maxResponseLatencyMs },
     aquaAudit: { anomalies: verifiedViolations },
     callSummary: mergedCallSummary,
     birdProfile: omniBirdProfile
@@ -651,6 +690,9 @@ async function evaluateTrajectoryAgainst13Invariants({
     firstAudioLatencyMs,
     bargeInCount,
     falseBargeInRecoveredCount,
+    silentToolStallCount: effectiveSilentToolStalls,
+    maxResponseLatencyMs: Number(maxResponseLatencyMs || sessionData?.maxResponseLatencyMs || 0),
+    serviceScope: qualitySignals.serviceScope,
     turnsCount: normalizedTurns.length,
     rawFlaggedCount: violations.length,
     goldfishRejectedFalsePositives: Math.max(0, violations.length - verifiedViolations.length),
@@ -677,7 +719,7 @@ async function runHolisticGoldfishReview({ aiClient, turns = [] } = {}) {
       .join('\n');
     const prompt = `You are THE GOLDFISH, a cold-context telephony QA judge auditing a complete RHIVE Construction phone call.
 Even though deterministic checks saw 0 matches, inspect the full transcript for real UX failures across I-19..I-25 or general breakdown:
-- Repeated triage questions, skipped MeasureCall slots (especially ice dams or email capture), stacked multi-question turns, interruptions, caller coaching/frustration, cold robotic interrogation without explaining the remote aerial quote process, wrong address guesses, or booking a phone callback without clearly explaining it.
+- Repeated triage questions, skipped MeasureCall slots (note: standalone gutters-only calls MUST skip roof-only questions like solar/skylights/layers/soffit and NEVER ask gutter guards!), unconfirmed corrected emails, dead-air stalls ("can you hear me"), stacked multi-question turns, interruptions, caller coaching/frustration, cold robotic interrogation without explaining the remote aerial quote process, wrong address guesses, or booking a phone callback without clearly explaining it.
 
 TRANSCRIPT:
 ${compactTranscript}

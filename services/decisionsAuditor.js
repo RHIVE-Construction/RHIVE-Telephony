@@ -211,8 +211,11 @@ async function runMultimodalDecisionsAudit({
   caller_email,
   suggestedSms,
   suggested_sms,
-  flagAndSkipSmsTriggered = false
+  flagAndSkipSmsTriggered = false,
+  silentToolStallCount = 0,
+  maxResponseLatencyMs = 0
 }) {
+  const effectiveSilentToolStalls = Number(silentToolStallCount || sessionData?.silentToolStallCount || callSummary?.silentToolStallCount || 0);
   const initialSignals = analyzeCallQualitySignals({
     turns,
     durationSec,
@@ -232,7 +235,8 @@ async function runMultimodalDecisionsAudit({
     caller_email,
     suggestedSms,
     suggested_sms,
-    flagAndSkipSmsTriggered
+    flagAndSkipSmsTriggered,
+    silentToolStallCount: effectiveSilentToolStalls
   });
   const assistantTurns = initialSignals.normalized.agentTurns.map(text => ({ role: 'assistant', text }));
   const userTurns = initialSignals.normalized.callerTurns.map(text => ({ role: 'user', text }));
@@ -260,7 +264,8 @@ async function runMultimodalDecisionsAudit({
         caller_email,
         suggestedSms,
         suggested_sms,
-        flagAndSkipSmsTriggered
+        flagAndSkipSmsTriggered,
+        silentToolStallCount: effectiveSilentToolStalls
       })
     : initialSignals;
 
@@ -291,8 +296,16 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm
-  if (
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall
+  if (qualitySignals.deadAirStallDetected) {
+    deterministicViolations.push({
+      id: 'I-14',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: qualitySignals.deadAirStallReasons.join('; '),
+      anchor: 'server.js#CallSession.handleGeminiMessage'
+    });
+  } else if (
     (bargeInCount > 0 && userTurns.length === 0 && falseBargeInRecoveredCount === 0 && durationSec >= 6) ||
     (honeyAudioChunksSent === 0 && durationSec >= 2) ||
     falseBargeInRecoveredCount >= 2 ||
@@ -371,14 +384,26 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-20: Complete MeasureCall Slot Coverage, Zero Duplicate Triage & Repetitive "Got it" Guard
+  // I-20: Complete MeasureCall Slot Coverage, Gutter-Only Scope Discipline, Zero Duplicate Triage & Repetitive "Got it" Guard
   const stormLeakPrompts = assistantTurns.filter(t => /\b(storm|insurance damage).{0,45}(active leak|leak inside)\b|\bis this for storm or insurance\b/i.test(String(t.text || '')));
   const i20Issues = [];
   if (stormLeakPrompts.length >= 2) {
     i20Issues.push(`Duplicate storm/active-leak triage question asked ${stormLeakPrompts.length} times`);
   }
-  if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
-    i20Issues.push(`Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+  if (qualitySignals.isGutterOnlyCall) {
+    if (qualitySignals.gutterOnlyRoofBloatQuestions.length > 0) {
+      i20Issues.push(`Asked forbidden roof-only / gutter-guard question(s) on standalone gutters-only call: ${qualitySignals.gutterOnlyRoofBloatQuestions.join(', ')}`);
+    }
+    if (qualitySignals.isCompletedGutterOnlyQuote && qualitySignals.missingGutterOnlySlots.length > 0) {
+      i20Issues.push(`Skipped mandatory gutter-only slot(s): ${qualitySignals.missingGutterOnlySlots.join(', ')}`);
+    }
+  } else {
+    if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
+      i20Issues.push(`Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+    }
+    if (qualitySignals.gutterGuardsAsked) {
+      i20Issues.push('Asked about gutter guards (RHIVE does not quote gutter guards)');
+    }
   }
   if (qualitySignals.gotItCount >= 3 && i20Issues.length > 0) {
     i20Issues.push(`Repetitive "Got it" filler used ${qualitySignals.gotItCount} times`);
@@ -407,10 +432,10 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-22: Caller Frustration / Caller-Coaching Pacing Correction / Surprise Callback / Filler Name Capture
+  // I-22: Caller Frustration / Caller-Coaching Pacing Correction / Dead-Air Stall / Surprise Callback / Filler Name Capture
   const frustration = detectCallerFrustration({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, silentToolStallCount: effectiveSilentToolStalls }
   });
   if (frustration.frustrated || /\b(didn'?t ask for a callback|never asked|don'?t want a phone call)\b/i.test(fullCallerText)) {
     deterministicViolations.push({
@@ -422,13 +447,21 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-24: Mandatory Voice Email Capture Gate on Completed Residential Quotes
+  // I-24: Mandatory Voice Email Capture & Corrected-Email Phonetic Re-Confirmation Gate
   if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
     deterministicViolations.push({
       id: 'I-24',
       status: 'FAIL',
       confidence: 0.98,
       audioEvidence: 'Completed residential quote call closed without asking for caller email address (or triggering Flag & Skip verification SMS).',
+      anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js'
+    });
+  } else if (qualitySignals.unconfirmedEmailCorrection) {
+    deterministicViolations.push({
+      id: 'I-24',
+      status: 'FAIL',
+      confidence: 0.98,
+      audioEvidence: `Caller corrected their email mid-call ("${String(qualitySignals.emailCorrectionTurnText || '').slice(0, 100)}") and Honey proceeded without phonetically re-confirming the corrected spelling.`,
       anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js'
     });
   }
@@ -461,12 +494,12 @@ async function runMultimodalDecisionsAudit({
 
   const omniBirdProfile = analyzeOmniBirdCallProfile({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer, silentToolStallCount: effectiveSilentToolStalls, maxResponseLatencyMs },
     callSummary: mergedCallSummary
   });
   const callRating = rateCallPerformance({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer, silentToolStallCount: effectiveSilentToolStalls, maxResponseLatencyMs },
     aquaAudit: { violations: deterministicViolations },
     callSummary: mergedCallSummary,
     birdProfile: omniBirdProfile
@@ -573,6 +606,9 @@ Return ONLY valid JSON:
     audioTranscriptRecovered,
     omniBirdProfile,
     callRating,
+    serviceScope: qualitySignals.serviceScope,
+    silentToolStallCount: effectiveSilentToolStalls,
+    maxResponseLatencyMs: Number(maxResponseLatencyMs || sessionData?.maxResponseLatencyMs || 0),
     frustrationDetected: frustration.frustrated,
     uxDriftFlagged: Boolean(callRating?.uxDriftFlagged || failedViolations.length > 0),
     slotCoverage: qualitySignals.slotCoverage,

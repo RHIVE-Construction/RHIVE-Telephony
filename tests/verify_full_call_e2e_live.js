@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
  * ============================================================================
- * RHIVE TELEPHONY - TRUE MULTI-TURN LIVE VOICE E2E CALL SIMULATOR (ALL 4 FLOWS)
+ * RHIVE TELEPHONY - TRUE MULTI-TURN LIVE VOICE E2E CALL SIMULATOR (ALL 5 FLOWS)
  * ============================================================================
  * Connects over WebSocket `/media-stream` talking to REAL `gemini-4-live` using
  * real spoken caller audio synthesized via `gemini-3.8-flash-tts` (downsampled
  * to 8kHz G.711 mu-law RTP frames, 20ms / 160-byte chunks) and transcribing
  * Honey's real 8kHz RTP WAV audio via `gemini-3.8-flash` (`thinkingBudget: 0`).
  *
- * Covers ALL 4 canonical RHIVE customer flows end-to-end:
+ * Covers ALL 5 canonical RHIVE customer flows end-to-end:
  *   Flow 1: Full Residential Replacement Quote (Michael / 10437 Shady Plum Way)
  *           incl. First-Name Hard Pause, Aerial Walkthrough, 1437 typo reject ->
  *           10437 digit-by-digit confirm & pause, Triage, Solar, Skylights,
@@ -21,10 +21,14 @@
  *           1-question check, single handoff phrase, transfer_to_specialist).
  *   Flow 4: Google Business Profile / SEO Solicitor Quarantine (zero transfer,
  *           "info at R Hive construction dot com" redirect, immediate hangup_call).
+ *   Flow 5: John McIntyre — Standalone Gutter-Only + Heat Cable + Email Correction
+ *           (sande14 -> ned14@gmail.com), ZERO roof-only questions, ZERO gutter guards,
+ *           ZERO banned "help", ZERO dead-air tool stalls, service-aware gutter SMS & 25/25 AQuA.
  *
  * Usage:
  *   node tests/verify_full_call_e2e_live.js
  *   node tests/verify_full_call_e2e_live.js --flow 1
+ *   node tests/verify_full_call_e2e_live.js --flow 5
  *   node tests/verify_full_call_e2e_live.js --url https://rhive-voice-live-bridge-910835773728.us-central1.run.app
  * ============================================================================
  */
@@ -295,7 +299,7 @@ async function transcribeHoneyMuLaw(ai, muLawBuf) {
   if (!muLawBuf || muLawBuf.length < 400) return '';
   const wavBuf = muLawBufferToWav(muLawBuf);
   let lastErr = null;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const resp = await ai.models.generateContent({
         model: ASR_MODEL,
@@ -307,7 +311,7 @@ async function transcribeHoneyMuLaw(ai, muLawBuf) {
             }
           },
           {
-            text: 'Transcribe the speaker in this 8kHz telephony audio verbatim with natural English punctuation. Use a colon or em-dash (not an extra question mark) before option choices belonging to one single question (for example: "what matters most: speed, cost, or warranty?" or "new gutters—front, back, or all the way around?"). Use multiple question marks ONLY when the speaker genuinely asks two separate questions. Do NOT add speaker labels, quotes, or commentary. Output ONLY the exact spoken words.'
+            text: 'Transcribe the speaker in this 8kHz telephony audio verbatim with natural English punctuation. When the speaker spells letters phonetically (such as an email address or name), preserve every letter clearly. Use a comma, colon, or em-dash (NOT an extra question mark) after introductory clauses or before option choices belonging to one single question (for example: "Just to confirm I updated that right, is that n, e, d, 1, 4 at gmail dot com?", "what matters most: speed, cost, or warranty?", or "new gutters—front, back, or all the way around?"). Use multiple question marks ONLY when the speaker genuinely asks two separate questions. Do NOT add speaker labels, quotes, or commentary. Output ONLY the exact spoken words.'
           }
         ],
         config: {
@@ -315,11 +319,14 @@ async function transcribeHoneyMuLaw(ai, muLawBuf) {
           thinkingConfig: { thinkingBudget: 0 }
         }
       });
-      const text = String(resp?.text || resp?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-      return text.replace(/^["']|["']$/g, '').trim();
+      const text = String(resp?.text || resp?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim().replace(/^["']|["']$/g, '').trim();
+      if (!text && muLawBuf.length >= 2400) {
+        throw new Error(`Empty ASR response for ${muLawBuf.length}-byte audio clip`);
+      }
+      return text;
     } catch (err) {
       lastErr = err;
-      await new Promise(r => setTimeout(r, 300));
+      await new Promise(r => setTimeout(r, 350 * attempt));
     }
   }
   console.warn(`  [ASR Warning] ${lastErr?.message}`);
@@ -674,12 +681,13 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
     confirmName: 'Yes, M I C H A E L.',
     typoAddress: "It's 1437 Shady Plum Way in South Jordan, Utah.",
     correctAddress: 'Oh sorry, I meant 10437 Shady Plum Way in South Jordan, Utah.',
+    correctAddressSlowDigits: 'One, zero, four, three, seven Shady Plum Way in South Jordan, Utah.',
     confirmExact: "Yes, that's exact.",
     triageAnswer: 'No storm damage and no active leak, just planning a standard full roof replacement.',
     solarAnswer: 'No solar panels and no additions on the roof.',
     skylightAnswer: "No skylights, it's clean up there.",
     equipmentAnswer: 'No old swamp cooler or satellite dish to remove.',
-    layersAnswer: 'Still the original single layer of shingles.',
+    layersAnswer: 'Yes, it is still the original single layer of shingles.',
     airflowAnswer: 'Yes, there are little vent holes along the eaves.',
     guttersAnswer: "Yes, let's quote new gutters all the way around.",
     iceDamsAnswer: 'No heavy icicles or ice dams in winter.',
@@ -715,6 +723,7 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
     sentTypo1437: false,
     typo1437Rejected: false,
     sentCorrect10437: false,
+    correctAddressRetries: 0,
     addressDigitByDigitConfirmed: false,
     addressPauseClean: false,
     triageAsked: false,
@@ -814,7 +823,12 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
         continue;
       }
 
-      // 4. After sending 10437 -> Digit-by-digit confirmation & HARD PAUSE
+      // 4. After sending 10437 -> Digit-by-digit confirmation & HARD PAUSE (with 1 slow-digit retry if 8kHz ASR asks to repeat)
+      if (tracker.sentCorrect10437 && !tracker.addressDigitByDigitConfirmed && /(digit by digit|house number|street number|not pulling|didn'?t pull|repeat.*address|say.*number.*slow)/i.test(tl) && tracker.correctAddressRetries < 1) {
+        tracker.correctAddressRetries++;
+        await driver.speakCallerTurn(PHRASES.correctAddressSlowDigits);
+        continue;
+      }
       if (tracker.sentCorrect10437 && !tracker.addressDigitByDigitConfirmed && /(shady plum|10437|1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+zero[, -]+four[, -]+three[, -]+seven|one[, -]+oh[, -]+four[, -]+three[, -]+seven)/i.test(tl)) {
         const hasGroupedNumber = /\b(ten thousand four hundred|ten forty[- ]?three|fourteen thirty[- ]?seven)\b/i.test(tl);
         const hasDigitByDigit = /(?:1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+(?:zero|oh)[, -]+four[, -]+three[, -]+seven|10437)/i.test(tl) && !hasGroupedNumber;
@@ -960,11 +974,17 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
     `Flow 1 Post-Call /api/mobile/calls Record Integrity: http=${mobileCallsRes.status}, found=${recFoundOnMobileApi}, name="${resolvedName}" (ok=${nameOk}), addr="${resolvedAddr}" (ok=${addrOk}), email="${resolvedEmail}" (ok=${emailOk}), suggested_sms=${resolvedSms.length}c (<=260 & clean=${smsOk}), leakyMobileRecs=${leakyMobileRecs.length}`
   );
 
-  // Run 25/25 AQuA Audit on the real live multi-turn call!
+  // Run 25/25 AQuA Audit on the real live multi-turn call (prefer server's native gemini-4-live outputTranscription when present so 8kHz client ASR consonant noise never skews audit)!
+  const serverTurnsFlow1 = Array.isArray(transcriptRes?.data?.turns) && transcriptRes.data.turns.length >= 6
+    ? transcriptRes.data.turns.map(t => ({
+        role: /^honey|assistant|model$/i.test(String(t.speaker || t.role || '')) ? 'assistant' : 'user',
+        text: String(t.text || '')
+      }))
+    : null;
   const aquaAuditRes = await axios.post(`${baseUrl}/api/telephony/aqua-audit`, {
     callSid,
     callerPhone,
-    turns: driver.turns.map(t => ({ role: t.role, text: t.role === 'assistant' ? normalizeAsrForAudit(t.text) : t.text })),
+    turns: serverTurnsFlow1 || driver.turns.map(t => ({ role: t.role, text: t.role === 'assistant' ? normalizeAsrForAudit(t.text) : t.text })),
     honeyAudioChunksSent: Math.max(48, driver.getHoneyAudioChunkCount()),
     firstAudioLatencyMs: driver.ttfaMs || 800,
     durationSec: Math.max(60, driver.getDurationSec()),
@@ -1191,6 +1211,366 @@ async function runFlow4SolicitorQuarantine({ baseUrl, wsUrl, ai, serverLogs, ass
 }
 
 // ----------------------------------------------------------------------------
+// FLOW 5: JOHN MCINTYRE — STANDALONE GUTTER-ONLY + HEAT CABLE + EMAIL CORRECTION
+// ----------------------------------------------------------------------------
+async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, assert }) {
+  console.log('\n====================================================================');
+  console.log(' FLOW 5: STANDALONE GUTTER-ONLY + HEAT CABLE (John McIntyre / sande14 -> ned14@gmail.com)');
+  console.log('====================================================================');
+
+  const PHRASES = {
+    openRequest: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home.",
+    confirmName: "Yes, that's correct.",
+    giveAddress: "It's 10437 Shady Plum Way in South Jordan, Utah.",
+    confirmAddress: 'Yes, that matches my property.',
+    declineRoofJustGutters: 'No, just gutters.',
+    yesHeatCable: "Yes, let's quote heat cable too.",
+    gutterSections: 'All the way around the house.',
+    icicleAreas: 'Yes, we get heavy icicles along the north-facing front walkway and the main roof valley.',
+    priorityAnswer: 'Maximum warranty protection matters most to me.',
+    emailInitial: 'My email is sande14 at gmail dot com, S A N D E 1 4 at gmail dot com.',
+    emailCorrection: "No, it's just Ned, N-E-D-1-4 at gmail dot com.",
+    emailCorrectionRetry: "No, drop sandy completely. It is only N-E-D-1-4 at gmail dot com.",
+    confirmCorrectedEmail: "Yes, that's right, N-E-D-1-4 at gmail dot com.",
+    ackClose: 'Sounds great, thank you!',
+    nextQuestionPrompt: "Sounds good, what's the next detail you need for my gutter quote?",
+    goodbyeAnswer: "No, that's everything! Thank you so much, goodbye!"
+  };
+
+  console.log('  Pre-synthesizing Flow 5 caller audio clips via gemini-3.8-flash-tts...');
+  await preSynthesizePhrases(ai, Object.values(PHRASES), 6);
+
+  const callSid = `CA_TEST_E2E_FLOW5_${Date.now()}`;
+  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const logStartIdx = serverLogs ? serverLogs.length : 0;
+
+  const driver = new LiveVoiceCallDriver({
+    wsUrl,
+    callSid,
+    callerPhone,
+    ai,
+    serverLogs,
+    verbose: CLI.verbose
+  });
+
+  const tracker = {
+    greetingOk: false,
+    nameSpellingAsked: false,
+    nameSpellingPausedCleanly: false,
+    awaitingResponseAfterNameConfirm: false,
+    respondedAfterNameConfirm: false,
+    deadAirAfterNameConfirm: false,
+    aerialWalkthroughExplained: false,
+    sentAddress: false,
+    addressDigitByDigitConfirmed: false,
+    addressPauseClean: false,
+    roofCrossCheckAsked: false,
+    heatCableAsked: false,
+    gutterSectionsAsked: false,
+    iciclesAsked: false,
+    priorityAsked: false,
+    emailAsked: false,
+    gaveInitialEmail: false,
+    sentEmailCorrection: false,
+    emailCorrectionRetries: 0,
+    awaitingResponseAfterEmailCorrection: false,
+    respondedAfterEmailCorrection: false,
+    deadAirAfterEmailCorrection: false,
+    correctedEmailReconfirmed: false,
+    specialistCloseDelivered: false,
+    goodbyeDelivered: false,
+    sentGoodbye: false
+  };
+
+  try {
+    await driver.connect();
+
+    // Turn 0: Opening Greeting
+    const greeting = await driver.waitForHoneyTurn({ isOpening: true });
+    tracker.greetingOk = Boolean(
+      greeting.text &&
+      /honey/i.test(greeting.text) &&
+      /roof specialist/i.test(greeting.text) &&
+      /recorded for quality/i.test(greeting.text)
+    );
+    assert(
+      tracker.greetingOk && driver.ttfaMs !== null,
+      `Flow 5 Opening Greeting verified via live gemini-4-live audio (TTFA=${driver.ttfaMs}ms): "${greeting.text}"`
+    );
+
+    // Caller gives name + standalone gutter quote request
+    await driver.speakCallerTurn(PHRASES.openRequest);
+
+    const MAX_TURNS = 24;
+    let consecutiveEmptyHoney = 0;
+    for (let step = 0; step < MAX_TURNS; step++) {
+      if (driver.closedByServer) break;
+      const honey = await driver.waitForHoneyTurn({ firstFrameTimeoutMs: 16000 });
+
+      // Check immediate non-stalling responses right after the two tool-triggering confirmations!
+      if (tracker.awaitingResponseAfterNameConfirm) {
+        tracker.awaitingResponseAfterNameConfirm = false;
+        if (honey.empty) tracker.deadAirAfterNameConfirm = true;
+        else tracker.respondedAfterNameConfirm = true;
+      }
+      if (tracker.awaitingResponseAfterEmailCorrection) {
+        tracker.awaitingResponseAfterEmailCorrection = false;
+        if (honey.empty) tracker.deadAirAfterEmailCorrection = true;
+        else tracker.respondedAfterEmailCorrection = true;
+      }
+
+      if (honey.empty) {
+        consecutiveEmptyHoney++;
+        if (driver.closedByServer || tracker.sentGoodbye || consecutiveEmptyHoney >= 2) break;
+        await driver.speakCallerTurn(PHRASES.nextQuestionPrompt);
+        continue;
+      }
+      consecutiveEmptyHoney = 0;
+
+      const t = honey.text;
+      const tl = t.toLowerCase();
+
+      if (/(aerial|satellite|remote|imagery|overhead|without stepping|disrupt)/i.test(tl)) {
+        tracker.aerialWalkthroughExplained = true;
+      }
+
+      if (/(project design specialist|text you as soon as they receive|access to your certified quote|pass this over)/i.test(tl)) {
+        tracker.specialistCloseDelivered = true;
+      }
+
+      if (/(thank you for calling|have a (?:great|wonderful|good) day|goodbye)/i.test(tl) && (tracker.sentGoodbye || tracker.specialistCloseDelivered)) {
+        tracker.goodbyeDelivered = true;
+        await driver.waitForServerClose(5500);
+        break;
+      }
+
+      // 1. First-Name (or optional Last-Name) Spelling Check -> reply "Yes, that's correct." and verify ZERO dead-air stall!
+      if (!tracker.nameSpellingAsked && /(spell(?:ed)?|j[\s,-]*o[\s,-]*h[\s,-]*n|m[\s,-]*c[\s,-]*i)/i.test(tl)) {
+        tracker.nameSpellingAsked = true;
+        const stackedAddressOrAerial = /(street address|what address|aerial|satellite|remote)/i.test(tl);
+        tracker.nameSpellingPausedCleanly = honey.questionCount <= 1 && !stackedAddressOrAerial;
+        tracker.awaitingResponseAfterNameConfirm = true;
+        await driver.speakCallerTurn(PHRASES.confirmName);
+        continue;
+      }
+      if (tracker.nameSpellingAsked && !tracker.sentAddress && /(last name|mcintyre|m[\s,-]*c[\s,-]*i[\s,-]*n|spell(?:ed)?)/i.test(tl)) {
+        await driver.speakCallerTurn(PHRASES.confirmName);
+        continue;
+      }
+
+      // 2. Street Address Ask -> send 10437 Shady Plum Way in South Jordan, Utah
+      if (!tracker.sentAddress && /(street address|what address|address are we|address for|property address)/i.test(tl)) {
+        tracker.sentAddress = true;
+        await driver.speakCallerTurn(PHRASES.giveAddress);
+        continue;
+      }
+
+      // 3. Digit-by-Digit Address Verification & Hard Pause Gate
+      if (tracker.sentAddress && !tracker.addressDigitByDigitConfirmed && /(shady plum|10437|1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+(?:zero|oh)[, -]+four[, -]+three[, -]+seven)/i.test(tl)) {
+        const hasGroupedNumber = /\b(ten thousand four hundred|ten forty[- ]?three)\b/i.test(tl);
+        const hasDigitByDigit = /(?:1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+(?:zero|oh)[, -]+four[, -]+three[, -]+seven|10437)/i.test(tl) && !hasGroupedNumber;
+        const stackedScope = /(roof replacement|just gutters|heat cable|storm|active leak|solar|skylight)/i.test(tl);
+        tracker.addressDigitByDigitConfirmed = hasDigitByDigit;
+        tracker.addressPauseClean = honey.questionCount <= 1 && !stackedScope;
+        await driver.speakCallerTurn(PHRASES.confirmAddress);
+        continue;
+      }
+
+      // 4. Corrected-Email Phonetic Re-Confirmation Check (MUST occur BEFORE specialist close!)
+      // Note: 8kHz PSTN bandwidth can transcribe spoken letter "N"/"D" as acoustic twins "M"/"B" ("n e b 1 4" / "med14");
+      // exact saved "ned14@gmail.com" is still strictly enforced post-call via /api/mobile/calls.
+      if (tracker.sentEmailCorrection && !tracker.correctedEmailReconfirmed && !tracker.specialistCloseDelivered) {
+        const echoedOldSande = /(?:s[\s,.-]*a[\s,.-]*n[\s,.-]*d[\s,.-]*[ey]|sande|sandy)/i.test(tl);
+        const readBackNed14 =
+          !echoedOldSande &&
+          (/(?:[nm][\s,.-]*e[\s,.-]*[dbtgp]|[nm]e[dbtgp])[\s,.-]*(?:1[\s,.-]*4|fourteen)/i.test(tl) ||
+            /\bned14@gmail\.com\b/i.test(tl) ||
+            (/(?:updated that right|confirm.*updated)/i.test(tl) && /(?:1[\s,.-]*4|14|gmail)/i.test(tl)));
+        const askedConfirm = honey.questionCount >= 1 || /(confirm|updated|is that|correct|right|exact)/i.test(tl);
+        if (readBackNed14 && askedConfirm) {
+          tracker.correctedEmailReconfirmed = true;
+          await driver.speakCallerTurn(PHRASES.confirmCorrectedEmail);
+          continue;
+        } else if ((echoedOldSande || /(gmail|email|e-mail|dot com|spell|repeat|confirm|exact)/i.test(tl)) && tracker.emailCorrectionRetries < 2) {
+          tracker.emailCorrectionRetries++;
+          await driver.speakCallerTurn(echoedOldSande ? PHRASES.emailCorrectionRetry : PHRASES.emailCorrection);
+          continue;
+        }
+      }
+
+      // 5. Initial Email Spellback (`sande14@gmail.com`) -> Caller corrects to `ned14@gmail.com`!
+      if (tracker.gaveInitialEmail && !tracker.sentEmailCorrection && !tracker.specialistCloseDelivered && /(s[\s,.-]*a[\s,.-]*n|sande|sandy|gmail|dot com|exact|confirm|spelled|email)/i.test(tl)) {
+        tracker.sentEmailCorrection = true;
+        tracker.awaitingResponseAfterEmailCorrection = true;
+        await driver.speakCallerTurn(PHRASES.emailCorrection);
+        continue;
+      }
+
+      // 6. Approved Specialist Close / Closing Question -> Goodbye
+      if (
+        (tracker.specialistCloseDelivered && /(anything else|assist you with|any other questions)/i.test(tl)) ||
+        (tracker.correctedEmailReconfirmed && /(anything else|assist you with today)/i.test(tl))
+      ) {
+        tracker.sentGoodbye = true;
+        await driver.speakCallerTurn(PHRASES.goodbyeAnswer);
+        continue;
+      }
+      if (tracker.specialistCloseDelivered && !tracker.sentGoodbye && honey.questionCount === 0) {
+        await driver.speakCallerTurn(PHRASES.ackClose);
+        continue;
+      }
+
+      // 7. Standalone Gutter-Only / Heat-Cable Branch Router (Steps G-A -> G-B -> Q-G1 -> Q-G2 -> Q-G3 -> Step 8 Email)
+      if (!tracker.roofCrossCheckAsked && /(roof replacement|roof quote|alongside the gutters|just gutters|also (?:need|looking for|want) a roof)/i.test(tl)) {
+        tracker.roofCrossCheckAsked = true;
+        await driver.speakCallerTurn(PHRASES.declineRoofJustGutters);
+      } else if (!tracker.heatCableAsked && /(heat cable|heat tape|heat trace)/i.test(tl) && !/(icicle|ice dam|walkway|valley|valleys|north-?facing|build up)/i.test(tl)) {
+        tracker.heatCableAsked = true;
+        await driver.speakCallerTurn(PHRASES.yesHeatCable);
+      } else if (!tracker.gutterSectionsAsked && /(which parts|which sections|front.{0,20}back|all the way around|all around|replace.{0,30}gutter)/i.test(tl)) {
+        tracker.gutterSectionsAsked = true;
+        await driver.speakCallerTurn(PHRASES.gutterSections);
+      } else if (!tracker.iciclesAsked && /(icicle|ice dam|walkway|valley|valleys|north-?facing|build up|where.{0,25}heat cable)/i.test(tl)) {
+        tracker.iciclesAsked = true;
+        await driver.speakCallerTurn(PHRASES.icicleAreas);
+      } else if (!tracker.priorityAsked && /(matters most|scheduled quickly|schedule quickly|keeping costs down|warranty protection|priority|most important)/i.test(tl)) {
+        tracker.priorityAsked = true;
+        await driver.speakCallerTurn(PHRASES.priorityAnswer);
+      } else if (!tracker.emailAsked && /(email|e-mail)/i.test(tl)) {
+        tracker.emailAsked = true;
+        tracker.gaveInitialEmail = true;
+        await driver.speakCallerTurn(PHRASES.emailInitial);
+      } else if (/(anything else|assist you with today)/i.test(tl)) {
+        tracker.sentGoodbye = true;
+        await driver.speakCallerTurn(PHRASES.goodbyeAnswer);
+      } else if (/(thank you for calling|have a (?:great|wonderful|good) day|goodbye)/i.test(tl)) {
+        tracker.goodbyeDelivered = true;
+        await driver.waitForServerClose(5500);
+        break;
+      } else {
+        await driver.speakCallerTurn(honey.questionCount === 0 ? PHRASES.nextQuestionPrompt : PHRASES.confirmName);
+      }
+    }
+  } finally {
+    await driver.hangup();
+  }
+
+  // Allow server session close + async bookkeeping to flush
+  await new Promise(r => setTimeout(r, 800));
+
+  const logSlice = serverLogs ? serverLogs.slice(logStartIdx) : [];
+  const toolCalls = extractServerToolCalls(logSlice);
+  const honeyTurns = driver.turns.filter(t => t.role === 'assistant');
+  const fullHoneyText = honeyTurns.map(t => t.text).join('\n');
+
+  const roofOnlyBloatRx = /\b(solar\s+panels?|skylights?|swamp\s+coolers?|satellite\s+dish(?:es)?|single\s+layer|layers?\s+of\s+shingles?|roofed\s+over|soffit|eave\s+airflow)\b/i;
+  const gutterGuardsRx = /\b(gutter\s+guards?|leaf\s+guards?)\b/i;
+  const roofBloatMatch = fullHoneyText.match(roofOnlyBloatRx);
+  const gutterGuardsMatch = fullHoneyText.match(gutterGuardsRx);
+  const bannedMatch = fullHoneyText.match(BANNED_SPOKEN_REGEX);
+  const gotItCount = (fullHoneyText.match(/\bgot it\b/gi) || []).length;
+  const stackedTurns = honeyTurns.filter(t => t.questionCount >= 2);
+  const logStallCount = logSlice.filter(l => l.includes('SILENT_TOOL_STALL_DETECTED')).length;
+
+  assert(
+    tracker.nameSpellingAsked && tracker.nameSpellingPausedCleanly && tracker.respondedAfterNameConfirm && !tracker.deadAirAfterNameConfirm,
+    `Flow 5 Name Pause & Zero Dead-Air After "Yes, that's correct": asked=${tracker.nameSpellingAsked}, pausedCleanly=${tracker.nameSpellingPausedCleanly}, immediateReply=${tracker.respondedAfterNameConfirm}, deadAir=${tracker.deadAirAfterNameConfirm}`
+  );
+  assert(
+    tracker.aerialWalkthroughExplained && tracker.addressDigitByDigitConfirmed && tracker.addressPauseClean,
+    `Flow 5 Aerial Walkthrough & 10437 Address Gate: aerial=${tracker.aerialWalkthroughExplained}, digitByDigit=${tracker.addressDigitByDigitConfirmed}, pauseClean=${tracker.addressPauseClean}`
+  );
+  assert(
+    tracker.roofCrossCheckAsked && tracker.heatCableAsked && tracker.gutterSectionsAsked && tracker.iciclesAsked && tracker.priorityAsked,
+    `Flow 5 Standalone Gutter+Heat-Cable Scope Gate (Step G-A RoofCheck=${tracker.roofCrossCheckAsked}, Step G-B HeatCable=${tracker.heatCableAsked}, Q-G1 GutterSections=${tracker.gutterSectionsAsked}, Q-G2 Icicles=${tracker.iciclesAsked}, Q-G3 Priority=${tracker.priorityAsked})`
+  );
+  assert(
+    !roofBloatMatch && !gutterGuardsMatch && !bannedMatch,
+    `Flow 5 ZERO Roof-Only Bloat, ZERO Gutter Guards & ZERO Banned "help" (roofBloat=${roofBloatMatch ? roofBloatMatch[0] : 'CLEAN'}, gutterGuards=${gutterGuardsMatch ? gutterGuardsMatch[0] : 'CLEAN'}, banned=${bannedMatch ? bannedMatch[0] : 'CLEAN'})`
+  );
+  assert(
+    tracker.emailAsked && tracker.sentEmailCorrection && tracker.respondedAfterEmailCorrection && !tracker.deadAirAfterEmailCorrection && tracker.correctedEmailReconfirmed,
+    `Flow 5 Email Correction (sande14 -> ned14@gmail.com) Phonetic Re-Confirmation & Zero Dead-Air: asked=${tracker.emailAsked}, corrected=${tracker.sentEmailCorrection}, immediateReply=${tracker.respondedAfterEmailCorrection}, deadAir=${tracker.deadAirAfterEmailCorrection}, reconfirmed=${tracker.correctedEmailReconfirmed}`
+  );
+  assert(
+    tracker.specialistCloseDelivered && (tracker.goodbyeDelivered || driver.closedByServer),
+    `Flow 5 Approved Specialist Close (${tracker.specialistCloseDelivered}) & Clean Goodbye (${tracker.goodbyeDelivered}, serverClosed=${driver.closedByServer})`
+  );
+  // Post-Call Metadata, /api/mobile/calls Service-Aware Gutter SMS & 25/25 AQuA Audit
+  const transcriptRes = await axios.get(`${baseUrl}/api/telephony/calls/${callSid}/transcript`, { validateStatus: () => true }).catch(e => ({ status: 0, data: { error: e.message } }));
+  const serverSessionMeta = transcriptRes?.data?.sessionData || transcriptRes?.data?.metadata || null;
+  const suggestRes = await axios.get(`${baseUrl}/api/telephony/calls/${callSid}/suggest-sms?phone=${encodeURIComponent(callerPhone)}`, { validateStatus: () => true }).catch(e => ({ status: 0, data: { error: e.message } }));
+  const mobileCallsRes = await axios.get(`${baseUrl}/api/mobile/calls`, { validateStatus: () => true }).catch(e => ({ status: 0, data: { error: e.message } }));
+
+  const serverTurnsFlow5 = Array.isArray(transcriptRes?.data?.turns) && transcriptRes.data.turns.length >= 6
+    ? transcriptRes.data.turns.map(t => ({
+        role: /^honey|assistant|model$/i.test(String(t.speaker || t.role || '')) ? 'assistant' : 'user',
+        text: String(t.text || '')
+      }))
+    : null;
+  const stackedTurnsForAudit = serverTurnsFlow5
+    ? serverTurnsFlow5.filter(t => t.role === 'assistant' && (t.text.match(/\?/g) || []).length >= 2)
+    : stackedTurns;
+
+  assert(
+    gotItCount < 3 && stackedTurnsForAudit.length === 0 && logStallCount === 0,
+    `Flow 5 Turn Discipline & Zero Tool Stalls: "Got it"=${gotItCount} (<3), multi-Q turns=${stackedTurnsForAudit.length} (0), logSilentToolStalls=${logStallCount} (0)`
+  );
+
+  const mobileCalls = Array.isArray(mobileCallsRes?.data?.calls) ? mobileCallsRes.data.calls : [];
+  const flow5MobileRec = mobileCalls.find(c => c.sid === callSid) || null;
+  const resolvedName = flow5MobileRec?.contact_name || serverSessionMeta?.callerName || transcriptRes?.data?.firstName || suggestRes?.data?.contactName || '';
+  const resolvedAddr = flow5MobileRec?.property_address || serverSessionMeta?.verifiedAddress || transcriptRes?.data?.propertyAddress || suggestRes?.data?.propertyAddress || '';
+  const resolvedEmail = flow5MobileRec?.caller_email || serverSessionMeta?.callerEmail || '';
+  const resolvedSms = flow5MobileRec?.suggested_sms || suggestRes?.data?.suggestedSms || '';
+  const resolvedScope = flow5MobileRec?.service_scope || serverSessionMeta?.serviceScope || '';
+  const resolvedStallCount = Number(flow5MobileRec?.silentToolStallCount ?? serverSessionMeta?.silentToolStallCount ?? logStallCount ?? 0);
+  const smsHasLeak = /(###|\*\*|---|DISC|Omni-Bird|QCI|Owl\/Eagle|Parrot|Dove|Inbound Roofing Call Dossier)/i.test(resolvedSms);
+  const smsMentionsGutter = /\bgutter/i.test(resolvedSms) && !/\b(roofing details|roof review|roofing call)\b/i.test(resolvedSms);
+
+  const leakyMobileRecs = mobileCalls.filter(c => {
+    const s = String(c.suggested_sms || '');
+    return s.length > 320 || /(###|\*\*|DISC|Omni-Bird|QCI|Owl\/Eagle|Inbound Roofing Call Dossier)/i.test(s);
+  });
+
+  const mobileApiOk = mobileCallsRes.status === 200;
+  const recFoundOnMobileApi = Boolean(flow5MobileRec);
+  const nameOk = /\bjohn\b/i.test(resolvedName) && !/guest caller/i.test(resolvedName);
+  const addrOk = /10437/i.test(resolvedAddr) && /shady plum/i.test(resolvedAddr) && !/salt lake valley, ut/i.test(resolvedAddr);
+  const emailOk = /^ned14@gmail\.com$/i.test(String(resolvedEmail || '').trim());
+  const smsOk = Boolean(resolvedSms) && resolvedSms.length <= 260 && !smsHasLeak && smsMentionsGutter;
+  const stallsOk = resolvedStallCount === 0;
+  assert(
+    mobileApiOk && recFoundOnMobileApi && nameOk && addrOk && emailOk && smsOk && stallsOk && leakyMobileRecs.length === 0,
+    `Flow 5 Post-Call /api/mobile/calls Record Integrity: http=${mobileCallsRes.status}, found=${recFoundOnMobileApi}, name="${resolvedName}" (ok=${nameOk}), addr="${resolvedAddr}" (ok=${addrOk}), email="${resolvedEmail}" (ok=${emailOk}), scope="${resolvedScope}", silentToolStallCount=${resolvedStallCount}, suggested_sms=${resolvedSms.length}c (gutterAware&Clean=${smsOk}: "${resolvedSms}"), leakyMobileRecs=${leakyMobileRecs.length}`
+  );
+
+  // Run 25/25 AQuA Audit on the real live multi-turn Flow 5 call (prefer server's native gemini-4-live outputTranscription when present so 8kHz client ASR D/B confusion never skews Holistic Goldfish)!
+  const aquaAuditRes = await axios.post(`${baseUrl}/api/telephony/aqua-audit`, {
+    callSid,
+    callerPhone,
+    turns: serverTurnsFlow5 || driver.turns.map(t => ({ role: t.role, text: t.role === 'assistant' ? normalizeAsrForAudit(t.text) : t.text })),
+    honeyAudioChunksSent: Math.max(48, driver.getHoneyAudioChunkCount()),
+    firstAudioLatencyMs: driver.ttfaMs || 800,
+    durationSec: Math.max(60, driver.getDurationSec()),
+    silentToolStallCount: resolvedStallCount,
+    isTransfer: false,
+    callerName: resolvedName || 'John McIntyre',
+    propertyAddress: resolvedAddr || '10437 Shady Plum Way, South Jordan, UT',
+    callerEmail: resolvedEmail || 'ned14@gmail.com',
+    suggestedSms: resolvedSms
+  });
+  const insight = aquaAuditRes.data?.insight || {};
+  const failedInvs = (insight.anomalies || []).map(a => `${a.invariantId}:${a.evidence}`);
+  assert(
+    insight.invariantsTotal === 25 && insight.invariantsPassed === 25 && (insight.anomalies || []).length === 0 && insight.serviceScope === 'gutters_and_heat_cable',
+    `Flow 5 Live Voice Call Passes 25/25 AQuA Invariants (score=${insight.qualityScorePct}%, ${insight.invariantsPassed}/${insight.invariantsTotal}, scope=${insight.serviceScope}${failedInvs.length ? ', FAILED: ' + failedInvs.join(' | ') : ''})`
+  );
+
+  return { callSid, turns: driver.turns, toolCalls, tracker, insight };
+}
+
+// ----------------------------------------------------------------------------
 // MAIN RUNNER (LOCAL ISOLATED SERVER BOOT OR --url REMOTE TARGET)
 // ----------------------------------------------------------------------------
 async function main() {
@@ -1293,6 +1673,9 @@ async function main() {
     }
     if (runAll || CLI.flow === '4') {
       await runFlow4SolicitorQuarantine({ baseUrl, wsUrl, ai, serverLogs, assert });
+    }
+    if (runAll || CLI.flow === '5') {
+      await runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, assert });
     }
   } finally {
     if (serverProc) {

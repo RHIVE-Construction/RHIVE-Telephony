@@ -354,6 +354,23 @@ function detectCallerFrustration({ callerLines = [], transcript = [], conversati
     signals.push({ label: 'false_barge_in_recovery_storm', count: falseRecoveries });
   }
 
+  // Dead-air / unresponsive agent stall detection (mid-call "can you hear me"/"are you there",
+  // back-to-back repeated phrase inside an unreturned caller turn, or silentToolStallCount > 0)
+  const deadAirStall = detectDeadAirStall({
+    callerLines,
+    transcript,
+    conversationTranscript,
+    telemetry
+  });
+  if (deadAirStall.detected) {
+    score += 30;
+    signals.push({
+      label: 'dead_air_no_response_stall',
+      count: Math.max(1, deadAirStall.reasons.length),
+      sample: deadAirStall.samples[0] || deadAirStall.reasons[0]
+    });
+  }
+
   // Duplicate consecutive/near-identical agent questions inflate caller friction
   const normalizedAgentQuestions = agentTurns
     .map((t) => t.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim())
@@ -398,10 +415,169 @@ const MEASURECALL_REPLACEMENT_SLOTS = Object.freeze([
   'ice dams',
   'priority'
 ]);
+const MEASURECALL_GUTTER_ONLY_SLOTS = Object.freeze([
+  'gutter scope',
+  'heat cable / ice dams',
+  'priority'
+]);
+
+/**
+ * Detect whether a call is a standalone gutter-only / gutters + heat cable quote vs roofing.
+ */
+function detectCallServiceScope({
+  callerLines = [],
+  transcript = [],
+  conversationTranscript = [],
+  turns = [],
+  sessionData = {},
+  callSummary = {}
+} = {}) {
+  const effectiveTranscript = (Array.isArray(turns) && turns.length > 0) || (typeof turns === 'string' && turns.trim())
+    ? turns
+    : transcript;
+  const normalized = normalizeConversationInput({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript
+  });
+
+  const callerText = normalized.callerText || '';
+  const rawScope = String(sessionData?.serviceScope || sessionData?.service_scope || callSummary?.serviceScope || callSummary?.service_scope || '').toLowerCase().trim();
+  const explicitGutterHeat = rawScope === 'gutters_and_heat_cable' || rawScope === 'gutter_and_heat_cable';
+  const explicitGutterOnly = explicitGutterHeat || rawScope === 'gutters_only' || rawScope === 'gutter_only';
+
+  // Strip explicitly negated roof mentions before checking if caller requested a roof quote/replacement
+  const callerTextWithoutNegatedRoof = callerText.replace(
+    /\b(?:no|not|don'?t\s+need|do\s+not\s+need|without|just\s+gutters(?:\s+not)?)\s+(?:a\s+|the\s+|any\s+)?(?:new\s+)?roof(?:\s+(?:replacement|quote|estimate|repair))?\b/gi,
+    ' '
+  );
+  const callerExplicitlyDeclinedRoof =
+    /\b(just\s+(?:the\s+)?gutters?|only\s+(?:the\s+)?gutters?|gutters?\s+only|no[,\s]+(?:just\s+|only\s+)?(?:the\s+)?gutters?|not\s+(?:a\s+|the\s+)?roof(?:\s+replacement)?|don'?t\s+need\s+a\s+(?:new\s+)?roof|roof\s+is\s+(?:fine|good|new|okay))\b/i.test(callerText);
+  const callerRequestedRoof =
+    /\b(new\s+roof|roof\s+replacement|replace\s+(?:my|our|the)\s+roof|roof\s+(?:quote|estimate|inspection|repair)|shingle\s+(?:replacement|quote)|storm\s+damage|hail\s+damage|wind\s+damage|active\s+leak|leaking\s+(?:roof|inside|ceiling))\b/i.test(callerTextWithoutNegatedRoof);
+  const callerDeclinedGutters =
+    /\b(?:no|not|don'?t\s+need|do\s+not\s+need|skip|without|neither)\s+(?:new\s+|any\s+|the\s+)?gutters?\b/i.test(callerText);
+  const callerRequestedGutters =
+    callerExplicitlyDeclinedRoof ||
+    (/\b(gutter|gutters)\b/i.test(callerText) && !callerDeclinedGutters);
+
+  const isGutterOnlyCall = Boolean(
+    explicitGutterOnly ||
+    (callerRequestedGutters && (callerExplicitlyDeclinedRoof || !callerRequestedRoof))
+  );
+
+  // Detect heat cable interest (explicit sessionData, caller text, or affirmative reply to heat-cable question)
+  let wantsHeatCable = Boolean(explicitGutterHeat || sessionData?.heatCableRequested || callSummary?.heatCableRequested);
+  if (!wantsHeatCable) {
+    const callerMentionedHeatCable =
+      /\b(heat\s*cable|heat\s*tape|heat\s*trace)\b/i.test(callerText) &&
+      !/\b(no|not|don'?t\s+need|skip|without)\b[^.!?\n]{0,20}\b(heat\s*cable|heat\s*tape|heat\s*trace)\b/i.test(callerText);
+    if (callerMentionedHeatCable) {
+      wantsHeatCable = true;
+    } else {
+      for (let i = 0; i < normalized.turns.length - 1; i++) {
+        const cur = normalized.turns[i];
+        const next = normalized.turns[i + 1];
+        if (cur.speaker === 'agent' && /\b(heat\s*cable|heat\s*tape|heat\s*trace)\b/i.test(cur.text || '') && next.speaker === 'caller') {
+          const reply = String(next.text || '');
+          if (/\b(yes|yeah|yep|sure|please|definitely|let'?s|quote|add|include|sounds good|both)\b/i.test(reply) && !/\b(no\b|nope\b|nah\b|just gutters|skip\b|don'?t\b)/i.test(reply)) {
+            wantsHeatCable = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const serviceScope = isGutterOnlyCall
+    ? (wantsHeatCable ? 'gutters_and_heat_cable' : 'gutters_only')
+    : 'roofing';
+  const smsDetailPhrase = isGutterOnlyCall
+    ? (wantsHeatCable ? 'your gutter and heat cable details' : 'your gutter details')
+    : 'your roofing details';
+
+  return {
+    isGutterOnlyCall,
+    wantsHeatCable,
+    serviceScope,
+    smsDetailPhrase
+  };
+}
+
+/**
+ * Detect Dead-Air / Unresponsive Agent Stall (I-14 / I-22):
+ * (a) Mid-call caller says "can you hear me" / "hello, can you hear me" / "are you (still) there" (turnIdx >= 2)
+ * (b) Caller repeats the exact same phrase back-to-back inside an unreturned caller turn
+ * (c) telemetry/session silentToolStallCount > 0
+ */
+function detectDeadAirStall({
+  callerLines = [],
+  transcript = [],
+  conversationTranscript = [],
+  turns = [],
+  telemetry = {},
+  sessionData = {},
+  callSummary = {}
+} = {}) {
+  const effectiveTranscript = (Array.isArray(turns) && turns.length > 0) || (typeof turns === 'string' && turns.trim())
+    ? turns
+    : transcript;
+  const normalized = normalizeConversationInput({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript
+  });
+
+  const reasons = [];
+  const samples = [];
+  const silentToolStallCount = Number(
+    telemetry.silentToolStallCount ??
+    telemetry.silent_tool_stall_count ??
+    sessionData?.silentToolStallCount ??
+    callSummary?.silentToolStallCount ??
+    0
+  );
+
+  if (silentToolStallCount > 0) {
+    reasons.push(`Silent tool-response dead-air stall triggered ${silentToolStallCount}x`);
+    samples.push(`silentToolStallCount=${silentToolStallCount}`);
+  }
+
+  const HEAR_ME_RX = /\b(hello[,\s]+can you hear me|can you hear me|are you still there|are you there)\b/i;
+  const REPEAT_PHRASE_RX = /\b([a-z][a-z',\s]{5,35}?)[.!?,;\s]+\1\b/i;
+
+  for (let i = 0; i < normalized.turns.length; i++) {
+    const t = normalized.turns[i];
+    if (t.speaker !== 'caller') continue;
+    const text = String(t.text || '').trim();
+    if (!text) continue;
+
+    if (i >= 2) {
+      const hearMatch = text.match(HEAR_ME_RX);
+      if (hearMatch) {
+        reasons.push(`Mid-call caller dead-air check at turn ${i + 1}: "${hearMatch[0]}"`);
+        samples.push(hearMatch[0]);
+      }
+    }
+
+    const repMatch = text.match(REPEAT_PHRASE_RX);
+    if (repMatch && repMatch[1] && repMatch[1].replace(/[^a-z]/gi, '').length >= 6) {
+      reasons.push(`Caller repeated unreturned phrase back-to-back at turn ${i + 1}: "${repMatch[0]}"`);
+      samples.push(repMatch[0]);
+    }
+  }
+
+  return {
+    detected: reasons.length > 0,
+    reasons,
+    samples,
+    silentToolStallCount
+  };
+}
 
 /**
  * Canonical deterministic call-quality signal extractor shared across
- * omniBirdProfiler, aquaGoldfishLoop, and decisionsAuditor (I-01, I-12, I-20, I-24, I-25).
+ * omniBirdProfiler, aquaGoldfishLoop, and decisionsAuditor (I-01, I-12, I-14, I-20, I-24, I-25).
  */
 function analyzeCallQualitySignals({
   callerLines = [],
@@ -427,7 +603,8 @@ function analyzeCallQualitySignals({
   caller_email,
   suggestedSms,
   suggested_sms,
-  flagAndSkipSmsTriggered = false
+  flagAndSkipSmsTriggered = false,
+  silentToolStallCount = 0
 } = {}) {
   const effectiveTranscript = (Array.isArray(turns) && turns.length > 0) || (typeof turns === 'string' && turns.trim())
     ? turns
@@ -445,6 +622,23 @@ function analyzeCallQualitySignals({
   const combinedText = `${agentText} ${callerText}`.trim();
   const effectiveDurationSec = Number(durationSec || telemetry.durationSec || 0);
 
+  // Service-scope & dead-air stall classification
+  const scopeInfo = detectCallServiceScope({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript,
+    sessionData,
+    callSummary
+  });
+  const deadAirStall = detectDeadAirStall({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript,
+    telemetry: { ...telemetry, silentToolStallCount: silentToolStallCount || telemetry.silentToolStallCount || 0 },
+    sessionData,
+    callSummary
+  });
+
   // I-01 / I-12: Same-turn multi-question & name-spelling + aerial/address stacking
   const stackedNameTurn = agentTurns.find((t) => NAME_SPELLING_TURN_RX.test(t) && STACKED_ADDRESS_OR_AERIAL_RX.test(t)) || null;
   const multiQuestionTurn = agentTurns.find((t) => (String(t || '').match(/\?/g) || []).length >= 2) || null;
@@ -453,7 +647,7 @@ function analyzeCallQualitySignals({
   // I-20: Repetitive "Got it" filler count
   const gotItCount = (agentText.match(/\bgot it\b/gi) || []).length;
 
-  // MeasureCall 9-slot coverage (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, email)
+  // MeasureCall slot coverage (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, email)
   const nonSolicitorAgentText = agentText.replace(/info\s*(?:@|at)\s*(?:r[\s-]?hive|arr[\s-]?hive)\s*construction(?:\.|\s+dot\s+)com/gi, '');
   const resolvedEmail = callerEmail ?? caller_email ?? sessionData?.callerEmail ?? sessionData?.customerEmail ?? callSummary?.callerEmail ?? callSummary?.caller_email ?? callRecord?.caller_email ?? callRecord?.callerEmail ?? '';
   const askedForEmail =
@@ -467,6 +661,94 @@ function analyzeCallQualitySignals({
     Boolean(String(resolvedEmail || '').includes('@'));
   const emailCaptured = Boolean(askedForEmail || triggeredFlagAndSkipSms || callerProvidedEmail);
 
+  // I-24: Unconfirmed mid-call email correction detection (e.g. "No, it's Ned, N-E-D-1-4..." -> Honey skips phonetic re-confirm)
+  const EMAIL_DOMAIN_OR_AT_RX = /@|\bat\b.{1,30}\bdot\b|\b(?:gmail|yahoo|outlook|hotmail|icloud)\b/i;
+  const PHONETIC_SPELLBACK_RX = /\b[a-z](?:,\s*|\s*-\s*)[a-z](?:,\s*|\s*-\s*)[a-z]/i;
+  const EMAIL_CORRECTION_CUE_RX = /\b(no\b|nope\b|not\s+[a-z0-9]|actually\b|wrong\b|correction\b|change\s+that|instead\b|spelled\b|missed\s+a\s+letter)\b/i;
+  const CLOSING_JUMP_RX = /\b(i have all the information|complete your certified quote|pass this over to your project design specialist|thank you for calling|have a great day|goodbye)\b/i;
+  const extractSimpleEmails = (txt) => {
+    const out = [];
+    const s = String(txt || '').toLowerCase();
+    const direct = s.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) || [];
+    for (const e of direct) {
+      if (!e.endsWith('@rhiveconstruction.com')) out.push(e);
+    }
+    const spoken = s.match(/\b[a-z0-9._%+-]+(?:\s+(?:dot|dash|hyphen|underscore)\s+[a-z0-9._%+-]+)*\s+at\s+[a-z0-9-]+(?:\s+dot\s+[a-z]{2,})+/g) || [];
+    for (const sp of spoken) {
+      const norm = sp.replace(/\s+at\s+/g, '@').replace(/\s+dot\s+/g, '.').replace(/\s+(?:dash|hyphen)\s+/g, '-').replace(/\s+underscore\s+/g, '_').replace(/\s+/g, '');
+      if (!norm.endsWith('@rhiveconstruction.com')) out.push(norm);
+    }
+    return out;
+  };
+  let seenEmailContext = false;
+  const seenEmails = new Set();
+  let lastEmailCorrectionIdx = -1;
+  let emailCorrectionTurnText = '';
+  for (let i = 0; i < normalized.turns.length; i++) {
+    const cur = normalized.turns[i];
+    const txt = String(cur.text || '');
+    const strippedTxt = cur.speaker === 'agent'
+      ? txt.replace(/info\s*(?:@|at)\s*(?:r[\s-]?hive|arr[\s-]?hive)\s*construction(?:\.|\s+dot\s+)com/gi, '')
+      : txt;
+    const foundInTurn = extractSimpleEmails(strippedTxt);
+
+    if (cur.speaker === 'agent') {
+      if (/\b(email|e-mail)\b/i.test(strippedTxt) || EMAIL_DOMAIN_OR_AT_RX.test(strippedTxt)) {
+        seenEmailContext = true;
+      }
+      for (const e of foundInTurn) seenEmails.add(e);
+      continue;
+    }
+
+    // Caller turn
+    const prevTurn = i > 0 ? normalized.turns[i - 1] : null;
+    const prevWasEmailConfirm = Boolean(
+      prevTurn &&
+      prevTurn.speaker === 'agent' &&
+      (EMAIL_DOMAIN_OR_AT_RX.test(prevTurn.text || '') || (/\b(email|e-mail)\b/i.test(prevTurn.text || '') && PHONETIC_SPELLBACK_RX.test(prevTurn.text || '')))
+    );
+    const introducedDifferentEmail = foundInTurn.some((e) => seenEmails.size > 0 && !seenEmails.has(e));
+    const callerHasEmailOrSpelling = EMAIL_DOMAIN_OR_AT_RX.test(txt) || PHONETIC_SPELLBACK_RX.test(txt) || /\bno[,\s]+it'?s\s+[a-z0-9]/i.test(txt);
+    const isJustClosingNo = /^\s*(?:no[,.!]?\s*(?:that'?s\s+(?:all|everything|it)|nothing\s+else|i'?m\s+good|thanks?|thank\s+you)?)\s*[.!]?\s*$/i.test(txt);
+
+    if (
+      seenEmailContext &&
+      !isJustClosingNo &&
+      (introducedDifferentEmail ||
+        (EMAIL_CORRECTION_CUE_RX.test(txt) && (callerHasEmailOrSpelling || prevWasEmailConfirm)))
+    ) {
+      lastEmailCorrectionIdx = i;
+      emailCorrectionTurnText = txt;
+    }
+    if (foundInTurn.length > 0 || EMAIL_DOMAIN_OR_AT_RX.test(txt)) {
+      seenEmailContext = true;
+      for (const e of foundInTurn) seenEmails.add(e);
+    }
+  }
+
+  let emailCorrectionReconfirmed = false;
+  if (lastEmailCorrectionIdx !== -1) {
+    for (let j = lastEmailCorrectionIdx + 1; j < normalized.turns.length; j++) {
+      const a = normalized.turns[j];
+      if (a.speaker !== 'agent') continue;
+      const aTxt = String(a.text || '');
+      const readsBackCorrected = EMAIL_DOMAIN_OR_AT_RX.test(aTxt) || PHONETIC_SPELLBACK_RX.test(aTxt);
+      const asksConfirm = /\?/.test(aTxt) || /\b(is that|confirm|correct|right|updated that right|have that exact)\b/i.test(aTxt);
+      const jumpedStraightToClose = CLOSING_JUMP_RX.test(aTxt);
+      if (readsBackCorrected && asksConfirm && !jumpedStraightToClose) {
+        emailCorrectionReconfirmed = true;
+        break;
+      }
+    }
+  }
+  const emailCorrectionDetected = lastEmailCorrectionIdx !== -1;
+  const unconfirmedEmailCorrection = Boolean(emailCorrectionDetected && !emailCorrectionReconfirmed && !triggeredFlagAndSkipSms);
+
+  const gutterScopeCovered =
+    /\b(front|back|all\s+(?:the\s+way\s+)?around|whole\s+(?:house|home)|entire\s+(?:house|home)|which\s+(?:parts|sections|sides)\s+of\s+(?:your\s+)?gutter)\b/i.test(combinedText);
+  const heatCableOrIceDamsCovered =
+    /\b(heat\s*cable|heat\s*tape|heat\s*trace|ice\s*dam|ice\s*dams|icicle|icicles|ice\s+buildup|winter\s+ice|heavy\s+ice|freezing\s+along\s+the\s+eaves|walkways.*valleys|north-?facing)\b/i.test(combinedText);
+
   const slotCoverage = {
     triage:
       /\b(storm|insurance|active leak|leak inside|leaking|damage|prompted|what(?:'s| is) going on with (?:the|your) roof|bring(?:s|ing) you to look at)\b/i.test(agentText) ||
@@ -476,12 +758,31 @@ function analyzeCallQualitySignals({
     layers: /\b(layer|layers|single layer|original (?:roof|shingles)|re-?roof(?:ed)?|tear[\s-]?off)\b/i.test(combinedText),
     'airflow/soffit': /\b(airflow|soffit|vent|vents|ventilation|overhang|eave|eaves|under[\s-]?eave|ridge vent|box vent)\b/i.test(combinedText),
     gutters: /\b(gutter|gutters|downspout|downspouts)\b/i.test(combinedText),
+    gutterScope: gutterScopeCovered,
     'ice dams': /\b(ice\s*dam|ice\s*dams|icicle|icicles|ice\s+buildup|winter\s+ice|heavy\s+ice|freezing\s+along\s+the\s+eaves)\b/i.test(combinedText),
+    heatCableOrIceDams: heatCableOrIceDamsCovered,
     priority: /\b(priority|matters most|scheduling quickly|schedule speed|keeping costs down|cost(?:s)? down|warranty protection|most important)\b/i.test(agentText),
     email: emailCaptured
   };
 
-  const lateSlotsCoveredCount = ['solar', 'skylights', 'layers', 'airflow/soffit', 'gutters', 'ice dams', 'priority']
+  // Roof-only / gutter-guard bloat detector for standalone gutters-only calls
+  const gutterGuardsAsked = /\b(gutter\s+guards?|leaf\s+guards?)\b/i.test(agentText);
+  const gutterOnlyRoofBloatQuestions = [];
+  if (scopeInfo.isGutterOnlyCall) {
+    const bloatChecks = [
+      ['solar panels', /\b(solar\s+panels?|covered\s+patios?\s+attached\s+to\s+the\s+roof)\b/i],
+      ['skylights', /\b(skylights?)\b/i],
+      ['swamp coolers/satellite dishes', /\b(swamp\s+coolers?|satellite\s+dish(?:es)?)\b/i],
+      ['shingle layers', /\b(single\s+layer|layers?\s+of\s+shingles?|roofed\s+over|original\s+(?:single\s+layer|shingles?))\b/i],
+      ['soffit/eave airflow', /\b(soffit|eave\s+airflow|vent\s+holes?\s+(?:or\s+strips\s+)?along\s+the\s+soffit|under\s+the\s+roof\s+overhang)\b/i],
+      ['gutter guards', /\b(gutter\s+guards?|leaf\s+guards?)\b/i]
+    ];
+    for (const [label, rx] of bloatChecks) {
+      if (rx.test(agentText)) gutterOnlyRoofBloatQuestions.push(label);
+    }
+  }
+
+  const lateSlotsCoveredCount = ['solar', 'skylights', 'layers', 'airflow/soffit', 'gutters', 'gutterScope', 'ice dams', 'heatCableOrIceDams', 'priority']
     .filter((k) => slotCoverage[k]).length;
   const hasQuoteCloseOrLateIntake =
     /\b(all the information|complete your certified quote|project design specialist|anything else i can assist|thank you for calling|have a great day)\b/i.test(agentText) ||
@@ -501,7 +802,7 @@ function analyzeCallQualitySignals({
   const isStormCall =
     /\b(storm damage|hail damage|wind damage|insurance claim|file(?:d)? a claim|adjuster)\b/i.test(callerText) &&
     !/\b(no|not|isn'?t|neither|without)\b[^.!?\n]{0,20}\b(storm|hail|wind|insurance)\b/i.test(callerText);
-  const isResidentialQuoteContext = /\b(roof|quote|replacement|shingle|solar|skylight|gutter|soffit|aerial)\b/i.test(combinedText);
+  const isResidentialQuoteContext = /\b(roof|quote|replacement|shingle|solar|skylight|gutter|heat\s*cable|soffit|aerial)\b/i.test(combinedText);
   const meetsCompletedCallLength =
     callerTurns.length >= 5 ||
     (effectiveDurationSec >= 45 && agentTurns.length >= 5) ||
@@ -509,10 +810,16 @@ function analyzeCallQualitySignals({
 
   const isCompletedResidentialQuote =
     !isTransferCall && !isSolicitorCall && !isActiveLeakCall && isResidentialQuoteContext && meetsCompletedCallLength;
-  const isCompletedReplacementQuote = isCompletedResidentialQuote && !isStormCall;
+  const isCompletedReplacementQuote = isCompletedResidentialQuote && !isStormCall && !scopeInfo.isGutterOnlyCall;
+  const isCompletedGutterOnlyQuote = isCompletedResidentialQuote && !isStormCall && scopeInfo.isGutterOnlyCall;
 
   const missingReplacementSlots = MEASURECALL_REPLACEMENT_SLOTS.filter((k) => !slotCoverage[k]);
-  const missingAllSlots = emailCaptured ? [...missingReplacementSlots] : [...missingReplacementSlots, 'email'];
+  const missingGutterOnlySlots = [];
+  if (!slotCoverage.gutterScope) missingGutterOnlySlots.push('gutter scope');
+  if (!slotCoverage.heatCableOrIceDams) missingGutterOnlySlots.push('heat cable / ice dams');
+  if (!slotCoverage.priority) missingGutterOnlySlots.push('priority');
+  const activeMissingSlots = scopeInfo.isGutterOnlyCall ? missingGutterOnlySlots : missingReplacementSlots;
+  const missingAllSlots = emailCaptured ? [...activeMissingSlots] : [...activeMissingSlots, 'email'];
 
   // I-25: Post-Call Metadata Integrity & Zero-PII/Markdown-Leak suggested_sms Guard
   const rawSavedName = savedCallerName ?? contact_name ?? callSummary?.savedCallerName ?? callSummary?.contact_name ?? callRecord?.contact_name ?? callRecord?.callerName ?? callerName ?? sessionData?.callerName ?? sessionData?.customerName ?? callSummary?.callerName ?? null;
@@ -578,15 +885,29 @@ function analyzeCallQualitySignals({
     isSolicitorCall,
     isActiveLeakCall,
     isStormCall,
+    isGutterOnlyCall: scopeInfo.isGutterOnlyCall,
+    wantsHeatCable: scopeInfo.wantsHeatCable,
+    serviceScope: scopeInfo.serviceScope,
     isCompletedResidentialQuote,
     isCompletedReplacementQuote,
+    isCompletedGutterOnlyQuote,
     slotCoverage,
     missingReplacementSlots,
+    missingGutterOnlySlots,
     missingAllSlots,
+    gutterGuardsAsked,
+    gutterOnlyRoofBloatQuestions,
     askedForEmail,
     triggeredFlagAndSkipSms,
     callerProvidedEmail,
     emailCaptured,
+    emailCorrectionDetected,
+    emailCorrectionReconfirmed,
+    unconfirmedEmailCorrection,
+    emailCorrectionTurnText,
+    deadAirStallDetected: deadAirStall.detected,
+    deadAirStallReasons: deadAirStall.reasons,
+    silentToolStallCount: deadAirStall.silentToolStallCount,
     metadataIntegrity: {
       failed: metadataIssues.length > 0,
       smsFailed,
@@ -794,8 +1115,11 @@ function rateCallPerformance({
 
   // 1. QCI: Signal-to-Noise (40 pts)
   let signalToNoise = 40;
-  const wordCounts = normalized.agentTurns.map((t) => t.split(/\s+/).filter(Boolean).length);
-  const bloatedTurns = wordCounts.filter((w) => w > 42).length;
+  const APPROVED_SPECIALIST_CLOSE_RX = /\b(i have all the information to be able to complete your certified quote|pass this over to your project design specialist)\b/i;
+  const bloatedTurns = normalized.agentTurns.filter((t) => {
+    if (APPROVED_SPECIALIST_CLOSE_RX.test(t)) return false;
+    return t.split(/\s+/).filter(Boolean).length > 42;
+  }).length;
   if (bloatedTurns > 0) {
     const pen = Math.min(12, bloatedTurns * 4);
     signalToNoise -= pen;
@@ -837,9 +1161,26 @@ function rateCallPerformance({
     signalToNoise -= pen;
     deductions.push(`Signal (-${pen}): Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')} (I-20)`);
   }
+  if (qualitySignals.gutterOnlyRoofBloatQuestions.length > 0) {
+    signalToNoise -= 8;
+    deductions.push(`Signal (-8): Asked roof-only/gutter-guard question(s) on gutters-only call: ${qualitySignals.gutterOnlyRoofBloatQuestions.join(', ')} (I-20)`);
+  }
+  if (qualitySignals.isCompletedGutterOnlyQuote && qualitySignals.missingGutterOnlySlots.length > 0) {
+    const pen = Math.min(8, qualitySignals.missingGutterOnlySlots.length * 4);
+    signalToNoise -= pen;
+    deductions.push(`Signal (-${pen}): Skipped mandatory gutter-only slot(s): ${qualitySignals.missingGutterOnlySlots.join(', ')} (I-20)`);
+  }
   if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
     signalToNoise -= 4;
     deductions.push('Signal (-4): Completed residential quote closed without mandatory voice email capture (I-24)');
+  }
+  if (qualitySignals.unconfirmedEmailCorrection) {
+    signalToNoise -= 6;
+    deductions.push('Signal (-6): Caller corrected email mid-call without phonetic re-confirmation before closing (I-24)');
+  }
+  if (qualitySignals.deadAirStallDetected) {
+    signalToNoise -= 10;
+    deductions.push(`Signal (-10): Dead-air unresponsive agent stall detected (${qualitySignals.deadAirStallReasons[0] || 'stall'}) (I-14)`);
   }
   const falseRecoveries = Number(telemetry.falseBargeInRecoveredCount || telemetry.false_barge_in_recovered_count || 0);
   if (falseRecoveries >= 2) {
@@ -856,10 +1197,15 @@ function rateCallPerformance({
     brandResonance -= 8;
     deductions.push('Brand (-8): Missing crisp RHIVE brand identity in transcript');
   }
-  const saidBadPronunciation = /\b(rhive construction|archive construction)\b/i.test(agentLower);
+  const saidBadPronunciation = /\b(rive'?s?|arv'?s?|arb'?s?|ry-?hive'?s?|ryehive'?s?|re-?hive'?s?|are-?hive'?s?|archive(?:\s+construction)?|ai\s+roofing\s+specialist|concierge)\b/i.test(agentLower);
   if (saidBadPronunciation) {
     brandResonance -= 6;
-    deductions.push('Brand (-6): Unhyphenated/slurred brand text detected');
+    deductions.push('Brand (-6): Slurred brand pronunciation or wrong title detected');
+  }
+  const saidBannedVocab = /\b(help|helping|happy to)\b/i.test(agentLower);
+  if (saidBannedVocab) {
+    brandResonance -= 6;
+    deductions.push('Brand (-6): Banned vocabulary ("help"/"happy to") detected (I-16)');
   }
   const forbiddenVipLeak = /\b(vip protocol|fast-pass|direct transfer protocol)\b/i.test(agentLower);
   if (forbiddenVipLeak) {
@@ -913,7 +1259,7 @@ function rateCallPerformance({
 
   // 4. Listening & Timing (0-100)
   const cutOffSignal = frustration.signals.find((s) => s.label === 'caller_cut_off_or_interrupted');
-  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0) - (coachingSignal ? 18 : 0) - (qualitySignals.hasStackedTurn ? 10 : 0);
+  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0) - (coachingSignal ? 18 : 0) - (qualitySignals.hasStackedTurn ? 10 : 0) - (qualitySignals.deadAirStallDetected ? 22 : 0);
   listeningScore = Math.max(10, Math.min(100, listeningScore));
 
   // 5. Consultative Walkthrough Score (0-100; skip aerial-walkthrough penalty on direct trade/office transfers)
@@ -929,9 +1275,21 @@ function rateCallPerformance({
     walkthroughScore -= 8;
     deductions.push(`Walkthrough (-8): Skipped MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
   }
+  if (qualitySignals.gutterOnlyRoofBloatQuestions.length > 0) {
+    walkthroughScore -= 10;
+    deductions.push(`Walkthrough (-10): Asked roof-only/gutter-guard question(s) on gutters-only call: ${qualitySignals.gutterOnlyRoofBloatQuestions.join(', ')}`);
+  }
+  if (qualitySignals.isCompletedGutterOnlyQuote && qualitySignals.missingGutterOnlySlots.length > 0) {
+    walkthroughScore -= 8;
+    deductions.push(`Walkthrough (-8): Skipped gutter-only slot(s): ${qualitySignals.missingGutterOnlySlots.join(', ')}`);
+  }
   if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
     walkthroughScore -= 12;
     deductions.push('Walkthrough (-12): Closed residential quote without capturing caller email');
+  }
+  if (qualitySignals.unconfirmedEmailCorrection) {
+    walkthroughScore -= 10;
+    deductions.push('Walkthrough (-10): Skipped phonetic re-confirmation after caller corrected email');
   }
   if (/didn'?t ask for a callback|don'?t want a phone call|never asked/i.test(callerLower)) {
     walkthroughScore -= 25;
@@ -976,8 +1334,12 @@ function rateCallPerformance({
     failedInvariants > 0 ||
     qualitySignals.hasStackedTurn ||
     qualitySignals.gotItCount >= 3 ||
+    qualitySignals.deadAirStallDetected ||
+    qualitySignals.gutterOnlyRoofBloatQuestions.length > 0 ||
+    qualitySignals.unconfirmedEmailCorrection ||
     (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) ||
     (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) ||
+    (qualitySignals.isCompletedGutterOnlyQuote && qualitySignals.missingGutterOnlySlots.length > 0) ||
     qualitySignals.metadataIntegrity.failed
   );
 
@@ -1052,8 +1414,11 @@ module.exports = {
   ARCHETYPE_NAMES,
   CRISIS_PIVOTS,
   MEASURECALL_REPLACEMENT_SLOTS,
+  MEASURECALL_GUTTER_ONLY_SLOTS,
   normalizeConversationInput,
   normalizeUniqueDiscPercentages,
+  detectCallServiceScope,
+  detectDeadAirStall,
   detectCallerFrustration,
   analyzeCallQualitySignals,
   analyzeOmniBirdCallProfile,

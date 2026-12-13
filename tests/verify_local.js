@@ -737,7 +737,8 @@ async function runTests() {
       (settingsRes.data.systemInstruction.includes('INTENTIONAL BILINGUAL SPANISH SWITCHING') || settingsRes.data.systemInstruction.includes('explicitly requests Spanish')) &&
       settingsRes.data.systemInstruction.includes('PRIVACY INVARIANT') &&
       settingsRes.data.systemInstruction.includes('GLOBAL VOCABULARY LOCK') &&
-      settingsRes.data.systemInstruction.includes('ANTI-SOLICITATION & ANTI-STONEWALL ESCALATION VALVE'),
+      (settingsRes.data.systemInstruction.includes('ANTI-SOLICITATION & ANTI-STONEWALL ESCALATION VALVE') ||
+        (settingsRes.data.systemInstruction.includes('ANTI-SOLICITATION & ESCALATION VALVE') && settingsRes.data.systemInstruction.includes('NEVER demand a street address'))),
       'Honey systemInstruction enforces 2200 barge-in gate, Global Vocabulary Lock, Anti-Solicitation Gate (no street address required to transfer), English-Only Lock & VIP Privacy Shield'
     );
 
@@ -1304,12 +1305,30 @@ async function runTests() {
       ['Approved Specialist Close (Verbatim)', HONEY_CORE_SYSTEM_INSTRUCTION.includes("I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. That way, if you have any questions you can reach out to them, and they'll be able to give you access to your certified quote once it has been completed.")],
       ['Internal-Only Psychometrics Lock', HONEY_CORE_SYSTEM_INSTRUCTION.includes('STRICT INTERNAL-ONLY PSYCHOMETRICS LOCK') && /NEVER say "DISC", "TFL", "Omni-Bird"/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
       ['Zero "perforated soffit vents" & Spoken/Written Brand Lock', !HONEY_CORE_SYSTEM_INSTRUCTION.includes('perforated soffit vents') && !HONEY_CORE_SYSTEM_INSTRUCTION.includes('R-hive') && !HONEY_CORE_SYSTEM_INSTRUCTION.includes('R-HIVE') && HONEY_CORE_SYSTEM_INSTRUCTION.includes("R Hive's AI Roof Specialist. This call is recorded for quality.") && HONEY_CORE_SYSTEM_INSTRUCTION.includes('info at R Hive construction dot com')],
-      ['Anti-Repetitive "Got it" & Clean Goodbye/Solicitor Quarantine', /NEVER repeat "Got it" twice in a row/i.test(HONEY_CORE_SYSTEM_INSTRUCTION) && HONEY_CORE_SYSTEM_INSTRUCTION.includes('Thank you for calling R Hive Construction! Have a great day, goodbye!') && HONEY_CORE_SYSTEM_INSTRUCTION.includes('solicitor_quarantine')]
+      ['Anti-Repetitive "Got it" & Clean Goodbye/Solicitor Quarantine', /NEVER repeat "Got it" twice in a row/i.test(HONEY_CORE_SYSTEM_INSTRUCTION) && HONEY_CORE_SYSTEM_INSTRUCTION.includes('Thank you for calling R Hive Construction! Have a great day, goodbye!') && HONEY_CORE_SYSTEM_INSTRUCTION.includes('solicitor_quarantine')],
+      ['Standalone Gutter-Only / Heat-Cable Service-Scope Branch (Step G-A -> G-B -> G-C, 0 Roof Bloat, 0 Gutter Guards)', /SERVICE-SCOPE BRANCHING GATE[\s\S]{0,600}Step G-A[\s\S]{0,300}roof replacement quote alongside the gutters, or just gutters\?[\s\S]{0,120}STOP SPEAKING COMPLETELY AND WAIT SILENTLY[\s\S]{0,300}Step G-B[\s\S]{0,250}heat cable quote alongside the gutters as well\?[\s\S]{0,120}STOP SPEAKING COMPLETELY AND WAIT SILENTLY[\s\S]{0,300}Step G-C[\s\S]{0,350}NEVER ask\*\* solar panels, skylights, swamp coolers\/satellite dishes, shingle layers, soffit\/eave airflow, linear feet, OR \*\*gutter guards\*\*[\s\S]{0,400}Q-G1[\s\S]{0,250}front, back, or all the way around\?[\s\S]{0,300}tailored like a suit to the body[\s\S]{0,300}Q-G2[\s\S]{0,250}winter icicles or ice dams[\s\S]{0,250}Q-G3/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Harder Banned "help" Lock (I-16) & Corrected-Email Phonetic Re-Confirmation Gate (I-24)', /"help you with that",\s*"love to help"[\s\S]{0,400}I'd love to take care of that![\s\S]{0,120}I'd love to assist you with that!/i.test(HONEY_CORE_SYSTEM_INSTRUCTION) && /CORRECTED-EMAIL PHONETIC RE-CONFIRMATION GATE[\s\S]{0,450}n, e, d, 1, 4 at gmail dot com\?[\s\S]{0,150}STOP SPEAKING COMPLETELY AND WAIT SILENTLY[\s\S]{0,160}update_caller_profile/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Roof-Replacement Q5 Gutter Decline Guard (No Unprompted Downspout/Guard Bloat)', /Q5 Gutters[\s\S]{0,350}If they decline gutters, move straight to Q6[\s\S]{0,250}never ask linear feet or gutter guards/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)]
     ];
     const failedContracts = promptContractChecks.filter(([, ok]) => !ok).map(([name]) => name);
     assert(
       failedContracts.length === 0,
       `Structural Prompt Contract Lock on prompts/honeyIntake.js passes ${promptContractChecks.length - failedContracts.length}/${promptContractChecks.length} mandatory gates${failedContracts.length ? ' (MISSING: ' + failedContracts.join(', ') + ')' : ''}`
+    );
+
+    // 8B-2. Context-Aware update_caller_profile Scheduling, 2.5s Dead-Air Watchdog & Service-Aware SMS Source Invariants
+    assert(
+      serverSrc.includes('this.modelSpokeThisTurn = false;') &&
+      serverSrc.includes('const spokeBeforeToolCall = Boolean(this.modelSpokeThisTurn);') &&
+      serverSrc.includes("(spokeBeforeToolCall && !needsImmediateFollowUp) ? 'SILENT' : 'WHEN_IDLE'") &&
+      serverSrc.includes('armToolDeadAirWatchdog(') &&
+      serverSrc.includes('SILENT_TOOL_STALL_DETECTED') &&
+      serverSrc.includes('silentToolStallCount') &&
+      serverSrc.includes('maxResponseLatencyMs') &&
+      serverSrc.includes("your gutter and heat cable details") &&
+      serverSrc.includes("your gutter details") &&
+      serverSrc.includes('callerAskedForGutters'),
+      'Server context-aware update_caller_profile scheduling (modelSpokeThisTurn), 2.5s tool dead-air watchdog & service-aware gutter SMS/dossier scope verified in server.js'
     );
 
     // 8C. Live Call CA0846cb83fd180992c42329edeed13162 Regression Lock (25-Invariant Gate: I-01/I-12, I-20, I-22, I-24, I-25)
@@ -1364,7 +1383,7 @@ async function runTests() {
     );
 
     // Verify transfer calls do not incur fake aerial-walkthrough penalty in Omni-Bird QCI
-    const { rateCallPerformance } = require('../services/omniBirdProfiler');
+    const { rateCallPerformance, detectCallServiceScope, detectCallerFrustration } = require('../services/omniBirdProfiler');
     const jamesRating = rateCallPerformance({
       transcript: [
         { role: 'assistant', text: "Hi! This is Honey, R Hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
@@ -1376,6 +1395,152 @@ async function runTests() {
       telemetry: { isTransfer: true, falseBargeInRecoveredCount: 0 }
     });
     assert(jamesRating.walkthrough.score === 100 && jamesRating.qci.total === 100, `James transfer scores 100/100 Walkthrough & QCI without false aerial penalty (got ${jamesRating.walkthrough.score}/${jamesRating.qci.total})`);
+
+    // 8D. Live Call John McIntyre (CA8442852d512908d07807dc624afc6709) Regression Lock:
+    // Traps I-14 (dead-air stall: repeated caller phrase + mid-call "can you hear me" + silentToolStallCount),
+    // I-16 ("help"), I-20 (GUTTER_ONLY_ROOF_BLOAT: roof-only + gutter-guard questions), I-22, and I-24 (unconfirmed email correction).
+    const mcIntyreTurns = [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home." },
+      { role: 'assistant', text: 'I would love to help you with that! Is John spelled J, O, H, N?' },
+      { role: 'user', text: "Yes, that's correct. Yes, that's correct." },
+      { role: 'assistant', text: 'Thanks John! RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?' },
+      { role: 'user', text: "10437 Shady Plum Way in South Jordan, Utah. Just gutters, no roof replacement." },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, that matches.' },
+      { role: 'assistant', text: 'Any solar panels or skylights on the roof, and is it still a single layer of shingles with vent holes along the soffit?' },
+      { role: 'user', text: "No solar, no skylights, I just want gutters." },
+      { role: 'assistant', text: 'Do you want gutter guards on the new gutters, and which sections—front, back, or all the way around?' },
+      { role: 'user', text: 'No gutter guards, just gutters all the way around and heat cable along the front walkway.' },
+      { role: 'assistant', text: 'What matters most: getting scheduled quickly, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "And what's the best email address so we can send your certified quote there too?" },
+      { role: 'user', text: 'ned14@gmail.com' },
+      { role: 'assistant', text: 'Just to make sure I have that exact, is that s, a, n, d, e, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "No, it's Ned, N-E-D-1-4 at gmail dot com. Hello, can you hear me?" },
+      { role: 'assistant', text: "Got it. I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. Thank you for calling RHIVE Construction! Have a great day, goodbye!" }
+    ];
+    const mcIntyreAquaRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
+      callSid: 'CA8442852d512908d07807dc624afc6709',
+      callerPhone: '+18015550194',
+      honeyAudioChunksSent: 185,
+      durationSec: 215,
+      silentToolStallCount: 2,
+      turns: mcIntyreTurns,
+      callerName: 'John McIntyre',
+      propertyAddress: '10437 Shady Plum Way, South Jordan, UT 84009',
+      callerEmail: 'ned14@gmail.com',
+      suggestedSms: 'Hi John, this is Michael with RHIVE Construction. We have your gutter and heat cable details for 10437 Shady Plum Way, South Jordan, UT 84009 and are preparing your certified quote. Reply here anytime! - Michael, RHIVE'
+    });
+    const mcIntyreDecRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/decisions-audit`, {
+      callSid: 'CA8442852d512908d07807dc624afc6709',
+      callerPhone: '+18015550194',
+      honeyAudioChunksSent: 185,
+      durationSec: 215,
+      silentToolStallCount: 2,
+      turns: mcIntyreTurns,
+      callerName: 'John McIntyre',
+      propertyAddress: '10437 Shady Plum Way, South Jordan, UT 84009',
+      callerEmail: 'ned14@gmail.com',
+      suggestedSms: 'Hi John, this is Michael with RHIVE Construction. We have your gutter and heat cable details for 10437 Shady Plum Way, South Jordan, UT 84009 and are preparing your certified quote. Reply here anytime! - Michael, RHIVE'
+    });
+    const mcAnoms = mcIntyreAquaRes.data.insight?.anomalies || [];
+    const mcIds = mcAnoms.map(a => a.invariantId);
+    const mcDecIds = (mcIntyreDecRes.data.audit?.violations || []).map(v => v.id);
+    const mcFrust = detectCallerFrustration({ transcript: mcIntyreTurns, telemetry: { silentToolStallCount: 2 } });
+    const mcQci = mcIntyreAquaRes.data.insight?.callRating?.qci?.total ?? 100;
+    const mcDrift = Boolean(mcIntyreAquaRes.data.insight?.callRating?.uxDriftFlagged);
+    assert(
+      mcIntyreAquaRes.status === 200 &&
+      mcIntyreDecRes.status === 200 &&
+      mcIds.includes('I-14') &&
+      mcAnoms.some(a => a.invariantId === 'I-14' && a.cluster === 'DEAD_AIR_NO_RESPONSE_STALL') &&
+      mcIds.includes('I-16') &&
+      mcIds.includes('I-20') &&
+      mcAnoms.some(a => a.invariantId === 'I-20' && a.cluster === 'GUTTER_ONLY_ROOF_BLOAT') &&
+      mcIds.includes('I-22') &&
+      mcIds.includes('I-24') &&
+      mcAnoms.some(a => a.invariantId === 'I-24' && a.cluster === 'UNCONFIRMED_CORRECTED_EMAIL') &&
+      mcDecIds.includes('I-14') &&
+      mcDecIds.includes('I-16') &&
+      mcDecIds.includes('I-20') &&
+      mcDecIds.includes('I-24') &&
+      mcFrust.signals.some(s => s.label === 'dead_air_no_response_stall') &&
+      mcDrift === true &&
+      mcQci < 80,
+      `John McIntyre (CA8442852d512908d07807dc624afc6709) Regression Lock fires I-14 (DEAD_AIR_NO_RESPONSE_STALL), I-16 ("help"), I-20 (GUTTER_ONLY_ROOF_BLOAT), I-22, I-24 (UNCONFIRMED_CORRECTED_EMAIL) in AQuA (${mcIds.join(', ')}) & Decisions (${mcDecIds.join(', ')}), uxDrift=${mcDrift}, QCI=${mcQci}/100 (<80)`
+    );
+
+    // 8E. Clean Standalone Gutter-Only + Heat-Cable + Corrected-Email Call Scores 25/25 (100%), Brand 30/30, QCI 100/100 & Service-Aware Gutter SMS
+    const cleanGutterTurns = [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home." },
+      { role: 'assistant', text: 'Awesome—is that spelled J, O, H, N?' },
+      { role: 'user', text: "Yes, that's correct." },
+      { role: 'assistant', text: "Thanks, John! I'd love to take care of your quote—RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'user', text: "It's 10437 Shady Plum Way in South Jordan, Utah." },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, that matches my property.' },
+      { role: 'assistant', text: 'Before I pull the gutter details—are you looking for a roof replacement quote alongside the gutters, or just gutters?' },
+      { role: 'user', text: 'No, just gutters.' },
+      { role: 'assistant', text: 'Would you like a heat cable quote alongside the gutters as well?' },
+      { role: 'user', text: "Yes, let's quote heat cable too." },
+      { role: 'assistant', text: 'Which parts of your gutter system are you wanting to replace—just the front, back, or all the way around?' },
+      { role: 'user', text: 'All the way around the house.' },
+      { role: 'assistant', text: 'Are there any spots—like walkways, valleys, or north-facing edges—where winter icicles or ice dams build up?' },
+      { role: 'user', text: 'Yes, along the north-facing front walkway and main roof valley.' },
+      { role: 'assistant', text: 'Last quick thing for our designer—what matters most: getting scheduled quickly, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "And what's the best email address so we can send your certified quote there too?" },
+      { role: 'user', text: 'My email is sande14 at gmail dot com.' },
+      { role: 'assistant', text: 'Just to make sure I have that exact, is that s, a, n, d, e, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "No, it's Ned, N-E-D-1-4 at gmail dot com." },
+      { role: 'assistant', text: 'Just to confirm I updated that right, is that n, e, d, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "Yes, that's right." },
+      { role: 'assistant', text: "I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. That way, if you have any questions you can reach out to them, and they'll be able to give you access to your certified quote once it has been completed." },
+      { role: 'user', text: 'Sounds great, thank you!' },
+      { role: 'assistant', text: 'All set for your gutter and heat cable quote. Is there anything else I can assist you with today?' },
+      { role: 'user', text: "No, that's everything, thank you!" },
+      { role: 'assistant', text: 'Thank you for calling RHIVE Construction! Have a great day, goodbye!' }
+    ];
+    const cleanGutterSms = 'Hi John, this is Michael with RHIVE Construction. We have your gutter and heat cable details for 10437 Shady Plum Way, South Jordan, UT 84009 and are preparing your certified quote. Reply here anytime! - Michael, RHIVE';
+    const cleanGutterAqua = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
+      callSid: 'CA_TEST_CLEAN_GUTTER_HEAT_25',
+      callerPhone: '+18015550195',
+      honeyAudioChunksSent: 190,
+      firstAudioLatencyMs: 650,
+      durationSec: 175,
+      silentToolStallCount: 0,
+      turns: cleanGutterTurns,
+      callerName: 'John McIntyre',
+      propertyAddress: '10437 Shady Plum Way, South Jordan, UT 84009',
+      callerEmail: 'ned14@gmail.com',
+      suggestedSms: cleanGutterSms
+    });
+    const cleanGutterScope = detectCallServiceScope({ turns: cleanGutterTurns });
+    const guttersOnlyNoHeatScope = detectCallServiceScope({
+      turns: [
+        { role: 'user', text: "I'd like a quote for new gutters on my home." },
+        { role: 'assistant', text: 'Are you looking for a roof replacement quote alongside the gutters, or just gutters?' },
+        { role: 'user', text: 'No, just gutters.' },
+        { role: 'assistant', text: 'Would you like a heat cable quote alongside the gutters as well?' },
+        { role: 'user', text: 'No, skip heat cable.' }
+      ]
+    });
+    const cleanInsight = cleanGutterAqua.data.insight || {};
+    assert(
+      cleanGutterAqua.status === 200 &&
+      cleanInsight.invariantsTotal === 25 &&
+      cleanInsight.invariantsPassed === 25 &&
+      (cleanInsight.anomalies || []).length === 0 &&
+      cleanInsight.serviceScope === 'gutters_and_heat_cable' &&
+      cleanInsight.callRating?.qci?.brandResonance === 30 &&
+      cleanInsight.callRating?.qci?.total === 100 &&
+      cleanGutterScope.smsDetailPhrase === 'your gutter and heat cable details' &&
+      guttersOnlyNoHeatScope.serviceScope === 'gutters_only' &&
+      guttersOnlyNoHeatScope.smsDetailPhrase === 'your gutter details',
+      `Clean Standalone Gutter+Heat-Cable call scores ${cleanInsight.invariantsPassed}/${cleanInsight.invariantsTotal} AQuA (100%), Brand=${cleanInsight.callRating?.qci?.brandResonance}/30 (0 false RHIVE penalty), QCI=${cleanInsight.callRating?.qci?.total}/100, serviceScope=${cleanInsight.serviceScope}, smsDetailPhrase=("${cleanGutterScope.smsDetailPhrase}" / "${guttersOnlyNoHeatScope.smsDetailPhrase}")`
+    );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);
   }

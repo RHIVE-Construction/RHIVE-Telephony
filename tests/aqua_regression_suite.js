@@ -339,6 +339,107 @@ async function runSuite() {
     `Persona 9 (CA0846cb83fd180992c42329edeed13162 Regression) traps I-01/I-12, I-20, I-22, I-24, I-25 (${ca0846Ids.join(', ')}), uxDriftFlagged=${ca0846Reg.callRating?.uxDriftFlagged}, QCI=${ca0846Reg.callRating?.qci?.total}/100 (<80)`
   );
 
+  // 6H. Synthetic Persona 10: John McIntyre (CA8442852d512908d07807dc624afc6709) Gutter-Only Regression + Clean Gutter+Heat-Cable 25/25 Lock
+  const mcIntyreReg = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA8442852d512908d07807dc624afc6709',
+    callerPhone: '+18015550194',
+    honeyAudioChunksSent: 185,
+    durationSec: 215,
+    silentToolStallCount: 2,
+    callerName: 'John McIntyre',
+    propertyAddress: '10437 Shady Plum Way, South Jordan, UT 84009',
+    callerEmail: 'ned14@gmail.com',
+    suggestedSms: 'Hi John, this is Michael with RHIVE Construction. We have your gutter and heat cable details for 10437 Shady Plum Way, South Jordan, UT 84009 and are preparing your certified quote. Reply here anytime! - Michael, RHIVE',
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home." },
+      { role: 'assistant', text: 'I would love to help you with that! Is John spelled J, O, H, N?' },
+      { role: 'user', text: "Yes, that's correct. Yes, that's correct." },
+      { role: 'assistant', text: 'Thanks John! RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?' },
+      { role: 'user', text: '10437 Shady Plum Way in South Jordan, Utah. Just gutters, no roof replacement.' },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, that matches.' },
+      { role: 'assistant', text: 'Any solar panels, skylights, or single layer of shingles with vent holes along the soffit?' },
+      { role: 'user', text: 'No solar, no skylights, just gutters.' },
+      { role: 'assistant', text: 'Do you want gutter guards on the new gutters, and which sections—front, back, or all the way around?' },
+      { role: 'user', text: 'No gutter guards, gutters all the way around and heat cable along the walkway.' },
+      { role: 'assistant', text: 'What matters most: getting scheduled quickly, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "And what's the best email address so we can send your certified quote there too?" },
+      { role: 'user', text: 'ned14@gmail.com' },
+      { role: 'assistant', text: 'Just to make sure I have that exact, is that s, a, n, d, e, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "No, it's Ned, N-E-D-1-4 at gmail dot com. Hello, can you hear me?" },
+      { role: 'assistant', text: "Got it. I have all the information to complete your certified quote. Thank you for calling RHIVE Construction! Have a great day, goodbye!" }
+    ]
+  });
+  const mcIds = mcIntyreReg.anomalies.map(a => a.invariantId);
+  assert(
+    mcIntyreReg.invariantsTotal === 25 &&
+    mcIds.includes('I-14') &&
+    mcIds.includes('I-16') &&
+    mcIds.includes('I-20') &&
+    mcIds.includes('I-22') &&
+    mcIds.includes('I-24') &&
+    mcIntyreReg.callRating?.uxDriftFlagged === true &&
+    (mcIntyreReg.callRating?.qci?.total ?? 100) < 80,
+    `Persona 10A (John McIntyre CA8442852d512908d07807dc624afc6709) traps I-14, I-16, I-20 (roof bloat), I-22, I-24 (${mcIds.join(', ')}), QCI=${mcIntyreReg.callRating?.qci?.total}/100 (<80)`
+  );
+
+  const cleanGutterReg = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA_AQUA_SYNTH_CLEAN_GUTTER_HEAT',
+    callerPhone: '+18015550195',
+    honeyAudioChunksSent: 190,
+    firstAudioLatencyMs: 650,
+    durationSec: 175,
+    silentToolStallCount: 0,
+    callerName: 'John McIntyre',
+    propertyAddress: '10437 Shady Plum Way, South Jordan, UT 84009',
+    callerEmail: 'ned14@gmail.com',
+    suggestedSms: 'Hi John, this is Michael with RHIVE Construction. We have your gutter and heat cable details for 10437 Shady Plum Way, South Jordan, UT 84009 and are preparing your certified quote. Reply here anytime! - Michael, RHIVE',
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home." },
+      { role: 'assistant', text: 'Awesome—is that spelled J, O, H, N?' },
+      { role: 'user', text: "Yes, that's correct." },
+      { role: 'assistant', text: "Thanks, John! I'd love to take care of your quote—RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'user', text: "It's 10437 Shady Plum Way in South Jordan, Utah." },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, that matches my property.' },
+      { role: 'assistant', text: 'Before I pull the gutter details—are you looking for a roof replacement quote alongside the gutters, or just gutters?' },
+      { role: 'user', text: 'No, just gutters.' },
+      { role: 'assistant', text: 'Would you like a heat cable quote alongside the gutters as well?' },
+      { role: 'user', text: "Yes, let's quote heat cable too." },
+      { role: 'assistant', text: 'Which parts of your gutter system are you wanting to replace—just the front, back, or all the way around?' },
+      { role: 'user', text: 'All the way around the house.' },
+      { role: 'assistant', text: 'Are there any spots—like walkways, valleys, or north-facing edges—where winter icicles or ice dams build up?' },
+      { role: 'user', text: 'Yes, along the north-facing front walkway and main roof valley.' },
+      { role: 'assistant', text: 'Last quick thing for our designer—what matters most: getting scheduled quickly, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "And what's the best email address so we can send your certified quote there too?" },
+      { role: 'user', text: 'My email is sande14 at gmail dot com.' },
+      { role: 'assistant', text: 'Just to make sure I have that exact, is that s, a, n, d, e, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "No, it's Ned, N-E-D-1-4 at gmail dot com." },
+      { role: 'assistant', text: 'Just to confirm I updated that right, is that n, e, d, 1, 4 at gmail dot com?' },
+      { role: 'user', text: "Yes, that's right." },
+      { role: 'assistant', text: "I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. That way, if you have any questions you can reach out to them, and they'll be able to give you access to your certified quote once it has been completed." },
+      { role: 'user', text: 'Sounds great, thank you!' },
+      { role: 'assistant', text: 'All set for your gutter and heat cable quote. Is there anything else I can assist you with today?' },
+      { role: 'user', text: "No, that's everything, thank you!" },
+      { role: 'assistant', text: 'Thank you for calling RHIVE Construction! Have a great day, goodbye!' }
+    ]
+  });
+  assert(
+    cleanGutterReg.invariantsTotal === 25 &&
+    cleanGutterReg.invariantsPassed === 25 &&
+    cleanGutterReg.anomalies.length === 0 &&
+    cleanGutterReg.serviceScope === 'gutters_and_heat_cable' &&
+    cleanGutterReg.callRating?.qci?.brandResonance === 30 &&
+    cleanGutterReg.callRating?.qci?.total === 100,
+    `Persona 10B (Clean Standalone Gutter+Heat-Cable + Corrected Email) passes 25/25 (100%), Brand=${cleanGutterReg.callRating?.qci?.brandResonance}/30, QCI=${cleanGutterReg.callRating?.qci?.total}/100`
+  );
+
   // 7. Live Twilio Carrier Webhook & Messaging Service Verification (+18017833317 & +18398676637)
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_API_KEY_SID && process.env.TWILIO_API_SECRET) {
     const auth = 'Basic ' + Buffer.from(`${process.env.TWILIO_API_KEY_SID}:${process.env.TWILIO_API_SECRET}`).toString('base64');
