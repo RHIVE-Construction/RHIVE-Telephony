@@ -9,7 +9,7 @@
  *   3. Live Twilio Carrier Webhook & Messaging Service Zero-Drop Verification
  *   4. Live Production Cloud Run `wss://.../media-stream` G.711u RTP -> 8kHz PCM WAV
  *      Multimodal Acoustic Audit via fresh `gemini-3.8-flash` audio listener proving
- *      "R-hive's AI Roof Specialist" (/ˈɑɹˌhaɪvz/, NEVER "rive").
+ *      "R Hive's AI Roof Specialist" (/ˈɑɹˌhaɪvz/, NEVER "rive").
  * ============================================================================
  */
 require('dotenv').config();
@@ -87,12 +87,12 @@ async function runSuite() {
   console.log(' RHIVE V6.2 AQuA + GOLDFISH ADVERSARIAL & LIVE ACOUSTIC SUITE');
   console.log('====================================================================');
 
-  // 1. Canonical JSON Ledger Parity (23/23 Must-Invariants)
+  // 1. Canonical JSON Ledger Parity (25/25 Must-Invariants)
   const ledgerPath = path.join(__dirname, 'aqua_invariants.json');
   const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
   assert(
-    Array.isArray(ledger.invariants) && ledger.invariants.length === 23 && AQUA_MUST_INVARIANTS.length === 23,
-    'tests/aqua_invariants.json defines all 23 Binary Must-Invariants (I-01 through I-23)'
+    Array.isArray(ledger.invariants) && ledger.invariants.length === 25 && AQUA_MUST_INVARIANTS.length === 25,
+    'tests/aqua_invariants.json defines all 25 Binary Must-Invariants (I-01 through I-25)'
   );
   const allIdsMatch = ledger.invariants.every((item, idx) => item.id === AQUA_MUST_INVARIANTS[idx].id && item.mustRule === AQUA_MUST_INVARIANTS[idx].mustRule);
   assert(allIdsMatch, 'tests/aqua_invariants.json rules match services/aquaGoldfishLoop.js 1:1');
@@ -108,14 +108,14 @@ async function runSuite() {
     firstAudioLatencyMs: 620,
     durationSec: 45,
     turns: [
-      { role: 'assistant', text: "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?" },
+      { role: 'assistant', text: "Hi! This is Honey! R Hive's AI Roof Specialist, how may I assist your call today?" },
       { role: 'user', text: 'Hi, my name is Arthur and I need a roof replacement quote.' },
       { role: 'assistant', text: 'Is Arthur spelled A-R-T-H-U-R?' },
       { role: 'user', text: 'Yes, at 9917 South 2480 East in Sandy.' },
       { role: 'assistant', text: 'Just to confirm, is that nine, nine, one, seven South, two, four, eight, zero East in Sandy?' }
     ]
   });
-  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 23/23 invariants (Score: ${cleanRes.qualityScorePct}%)`);
+  assert(cleanRes.qualityScorePct === 100 && cleanRes.anomalies.length === 0, `Persona 1 (Clean Arthur Residential) passes 25/25 invariants (Score: ${cleanRes.qualityScorePct}%)`);
 
   // 3. Synthetic Persona 2: Pre-1972 Slat-Deck $78 Price Leak Trap
   const slatTrap = await evaluateTrajectoryAgainst13Invariants({
@@ -185,7 +185,7 @@ async function runSuite() {
     durationSec: 25,
     isFallbackResume: true,
     turns: [
-      { role: 'assistant', text: 'Thanks for calling R-hive Construction! I can help you with our VIP protocol right now.' }
+      { role: 'assistant', text: 'Thanks for calling RHIVE Construction! I can help you with our VIP protocol right now.' }
     ]
   });
   assert(
@@ -221,7 +221,7 @@ async function runSuite() {
     bargeInCount: 5,
     falseBargeInRecoveredCount: 5,
     turns: [
-      { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'assistant', text: "Hi! This is Honey, R Hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
       { role: 'user', text: 'My name is Fairson F-A-I-R-S-O-N, I need a roof replacement quote.' },
       { role: 'assistant', text: 'Is this for storm or insurance damage or an active leak inside the house right now?' },
       { role: 'user', text: 'No storm damage, no leak.' },
@@ -290,6 +290,53 @@ async function runSuite() {
   assert(
     falseBargeTrap.anomalies.some(v => v.invariantId === 'I-14'),
     'Persona 8 catches unrecovered false barge-in mid-greeting cutoff (I-14, Nov 20 failure signature)'
+  );
+
+  // 6G. Synthetic Persona 9: CA0846cb83fd180992c42329edeed13162 Regression (I-01/I-12 stacking, I-20 skipped ice dams + 4x "Got it", I-22 caller coaching, I-24 missing email, I-25 Guest Caller + Markdown/DISC SMS leak)
+  const ca0846Reg = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CA0846cb83fd180992c42329edeed13162',
+    callerPhone: '+18015550198',
+    honeyAudioChunksSent: 180,
+    durationSec: 221,
+    callerName: 'Guest Caller',
+    propertyAddress: 'Salt Lake Valley, UT',
+    suggestedSms: '# Inbound Roofing Call Dossier\n**Caller:** Guest Caller\n🦉 Owl/Eagle DISC Profile — QCI Score: 96/100\nhttps://drive.google.com/file/d/abc1234567890 — full inspection report exceeding 320 chars so I-25 catches both length and Markdown/DISC leakage cleanly across every post-call record.',
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, R Hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Yeah, it's Michael. I need a roof replacement quote." },
+      { role: 'assistant', text: "Awesome—is that spelled M I C H A E L? I'd love to take care of your quote—R Hive puts certified quotes together remotely using high-definition aerial imagery. What street address are we looking at?" },
+      { role: 'user', text: 'Ask a question and then wait for me to respond. Yes M I C H A E L, 10437 Shady Plum Way in South Jordan.' },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, did you get that right?' },
+      { role: 'assistant', text: 'Got it! Is this for storm damage or an active leak, or a standard replacement?' },
+      { role: 'user', text: 'Standard replacement.' },
+      { role: 'assistant', text: 'Got it! Any solar panels on the roof?' },
+      { role: 'user', text: 'No.' },
+      { role: 'assistant', text: 'Got it! Any skylights?' },
+      { role: 'user', text: 'No.' },
+      { role: 'assistant', text: 'Got it! Original single layer of shingles?' },
+      { role: 'user', text: 'Yes.' },
+      { role: 'assistant', text: 'Do you see little vent holes along the soffit for airflow?' },
+      { role: 'user', text: 'Yes.' },
+      { role: 'assistant', text: 'New gutters front, back, or all the way around?' },
+      { role: 'user', text: 'All the way around.' },
+      { role: 'assistant', text: 'What matters most: schedule speed, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "I have all the information to complete your certified quote. I'll pass this over to your project design specialist. Goodbye!" }
+    ]
+  });
+  const ca0846Ids = ca0846Reg.anomalies.map(a => a.invariantId);
+  assert(
+    ca0846Reg.invariantsTotal === 25 &&
+    (ca0846Ids.includes('I-01') || ca0846Ids.includes('I-12')) &&
+    ca0846Ids.includes('I-20') &&
+    ca0846Ids.includes('I-22') &&
+    ca0846Ids.includes('I-24') &&
+    ca0846Ids.includes('I-25') &&
+    ca0846Reg.callRating?.uxDriftFlagged === true &&
+    (ca0846Reg.callRating?.qci?.total ?? 100) < 80,
+    `Persona 9 (CA0846cb83fd180992c42329edeed13162 Regression) traps I-01/I-12, I-20, I-22, I-24, I-25 (${ca0846Ids.join(', ')}), uxDriftFlagged=${ca0846Reg.callRating?.uxDriftFlagged}, QCI=${ca0846Reg.callRating?.qci?.total}/100 (<80)`
   );
 
   // 7. Live Twilio Carrier Webhook & Messaging Service Verification (+18017833317 & +18398676637)
@@ -466,7 +513,7 @@ Return strict JSON only:
     const parsed = JSON.parse(auditRes.text || '{}');
     assert(
       parsed.pronouncedRLetterClearly === true && parsed.heardAiRoofSpecialist === true,
-      `Multimodal WAV Acoustic Listener verified crisp "R-hive's" (/ɑɹ haɪvz/) & "AI Roof Specialist": "${parsed.verbatimTranscript}"`
+      `Multimodal WAV Acoustic Listener verified crisp "R Hive's" (/ɑɹ haɪvz/) & "AI Roof Specialist": "${parsed.verbatimTranscript}"`
     );
   }
 

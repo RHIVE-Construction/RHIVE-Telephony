@@ -29,23 +29,23 @@ async function verifyProduction() {
   // 1. Live Cloud Run /health (v2.0.0 / Rev 76)
   const health = await axios.get(`https://${CLOUD_RUN_HOST}/health`);
   assert(
-    health.status === 200 && health.data.version === '2.0.0' && health.data.revision === 'Rev 76' && health.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
+    health.status === 200 && health.data.version === '2.0.0' && health.data.revision === 'Rev 76' && health.data.spokenBrandPhonetic === 'R Hive (/ˈɑɹˌhaɪv/)' && health.data.agentTitle === 'AI Roof Specialist',
     `Cloud Run /health reports version: ${health.data.version} (${health.data.revision}, Spoken Brand: ${health.data.spokenBrandPhonetic}, Title: ${health.data.agentTitle})`
   );
   assert(
-    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 23 && health.data.models?.voiceEngine === 'gemini-4-live' && health.data.models?.decisionsAuditor === 'gemini-4-neon',
-    `Cloud Run /health confirms voiceEngine=${health.data.models?.voiceEngine}, geminiKeyConfigured=true, zeroDeadAirFallback=true, 23 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
+    health.data.zeroDeadAirFallback === true && health.data.geminiKeyConfigured === true && health.data.transferRingBridgeExists === true && health.data.invariantsCount === 25 && health.data.models?.voiceEngine === 'gemini-4-live' && health.data.models?.decisionsAuditor === 'gemini-4-neon',
+    `Cloud Run /health confirms voiceEngine=${health.data.models?.voiceEngine}, geminiKeyConfigured=true, zeroDeadAirFallback=true, 25 invariants & Decisions API (${health.data.models?.decisionsAuditor})`
   );
   assert(
     health.data.promptApproxTokens > 500 && health.data.promptApproxTokens < 5000 && health.data.flashTtsWhispersEnabled === true && health.data.twilioMarkSyncEnabled === true && health.data.piiRedactionActive === true,
     `Cloud Run /health confirms V2.0 optimizations (promptTokens=${health.data.promptApproxTokens}, flashTtsWhispers=true, markSync=true, piiRedaction=true)`
   );
 
-  // 2. Live AQuA 23-Invariant Health + 24/7 Moderator + Live Canary
+  // 2. Live AQuA 25-Invariant Health + 24/7 Moderator + Live Canary
   const aquaHealth = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-health`);
   assert(
-    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 23 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
-    `GET /api/telephony/aqua-health verifies 23 Must Invariants & Command Center Moderator (${aquaHealth.data.executiveSyncSpace})`
+    aquaHealth.status === 200 && aquaHealth.data.agentStatus === 'ANSWERING_READY' && aquaHealth.data.invariantsCount === 25 && aquaHealth.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+    `GET /api/telephony/aqua-health verifies 25 Must Invariants & Command Center Moderator (${aquaHealth.data.executiveSyncSpace})`
   );
 
   const canary = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-canary`, { testMode: true });
@@ -69,18 +69,18 @@ async function verifyProduction() {
     shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED' &&
     shieldRes.data.voiceIntegrity?.trustProductSid === 'BUca98fa7934f45c59d92b635b77ab0a42' &&
     shieldRes.data.voiceIntegrity?.status === 'twilio-approved' &&
-    shieldRes.data.brandedCalling?.longDisplayName === 'R-HIVE Construction Roofing' &&
+    shieldRes.data.brandedCalling?.longDisplayName === 'RHIVE Construction Roofing' &&
     shieldRes.data.brandedCalling?.callReason === 'Roof Quote & Project Update',
     `GET /api/telephony/carrier-shield confirms 5-shield registry (CNAM "RHIVE ROOFING", SHAKEN/STIR "A", 10DLC "VERIFIED", Voice Integrity, Branded Calling)`
   );
 
-  // 4. Live Phonetic Normalization ("R-hive's AI Roof Specialist" -> "R-HIVE's AI Roof Specialist") & Active AQuA Clusters
+  // 4. Live Phonetic Normalization ("R Hive's AI Roof Specialist" -> "RHIVE's AI Roof Specialist") & Active AQuA Clusters
   const lexRes = await axios.post(`${HOSTING_URL}/api/workspace/lexicon-normalize`, {
-    text: "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?"
+    text: "Hi! This is Honey! R Hive's AI Roof Specialist, how may I assist your call today?"
   });
   assert(
-    lexRes.status === 200 && lexRes.data.normalized.includes("R-HIVE's AI Roof Specialist"),
-    `Firebase Hosting lexicon proxy normalizes spoken "R-hive's AI Roof Specialist" -> "${lexRes.data.normalized}"`
+    lexRes.status === 200 && lexRes.data.normalized.includes("RHIVE's AI Roof Specialist"),
+    `Firebase Hosting lexicon proxy normalizes spoken "R Hive's AI Roof Specialist" -> "${lexRes.data.normalized}"`
   );
 
   const clustersRes = await axios.get(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-clusters`);
@@ -205,11 +205,11 @@ async function verifyProduction() {
     prodSubagents.data.subagents.some(s => s.id === 'municipal_code_and_signs') &&
     prodSettings.status === 200 &&
     prodSettings.data.systemInstruction.toLowerCase().includes('this call is recorded for quality') &&
-    prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
+    prodSettings.data.systemInstruction.includes("R Hive's AI Roof Specialist. This call is recorded for quality.") &&
     !prodSettings.data.systemInstruction.includes('on a recorded line') &&
-    prodSettings.data.systemInstruction.includes("R-hive's AI Roof Specialist") &&
+    prodSettings.data.systemInstruction.includes("R Hive's AI Roof Specialist") &&
     prodSettings.data.systemInstruction.includes('~1.08x–1.12x') &&
-    prodSettings.data.systemInstruction.includes('info at R-hive construction dot com') &&
+    prodSettings.data.systemInstruction.includes('info at R Hive construction dot com') &&
     prodSpokenQuarantine.status === 200 &&
     prodSpokenQuarantine.data.audit?.scamRobocallDetected === true &&
     !prodSpokenVIds.includes('I-17'),
@@ -224,12 +224,12 @@ async function verifyProduction() {
     isFallbackResume: true,
     turns: [
       { role: 'user', text: 'Your Google Business Profile listing is flagged on Google search.' },
-      { role: 'assistant', text: "Thanks for calling R-hive Construction, I'd be happy to help with our VIP protocol." }
+      { role: 'assistant', text: "Thanks for calling RHIVE Construction, I'd be happy to help with our VIP protocol." }
     ]
   });
   assert(
-    decisionsProd.status === 200 && decisionsProd.data.schema?.invariantsCount === 23 && decisionsProd.data.audit?.scamRobocallDetected === true && (decisionsProd.data.audit?.violations?.length || 0) >= 3,
-    `Production POST /api/telephony/decisions-audit evaluates 23 invariants & catches scam robocall + I-15/I-16/I-17 (${decisionsProd.data.audit?.modelUsed})`
+    decisionsProd.status === 200 && decisionsProd.data.schema?.invariantsCount === 25 && decisionsProd.data.audit?.scamRobocallDetected === true && (decisionsProd.data.audit?.violations?.length || 0) >= 3,
+    `Production POST /api/telephony/decisions-audit evaluates 25 invariants & catches scam robocall + I-15/I-16/I-17 (${decisionsProd.data.audit?.modelUsed})`
   );
 
   // 5B. Live Production Silent VIP Directory (Google Drive Commercial & Residential + UNPHC Fast-Pass + Privacy Shield)

@@ -151,18 +151,20 @@ function normalizeConversationInput({ callerLines = [], transcript = [], convers
   const callerTurns = [];
   const agentTurns = [];
 
+  const AGENT_PREFIX_RX = /^(?:\[\d{2}:\d{2}\]\s*)?(honey(?:\s+ai)?|agent|ai|assistant|model):\s*/i;
+  const CALLER_PREFIX_RX = /^(?:\[\d{2}:\d{2}\]\s*)?(caller|user|customer):\s*/i;
+
   for (const item of rawTurns) {
     if (!item) continue;
     if (typeof item === 'string') {
       const cleaned = item.trim();
       if (!cleaned) continue;
-      const lower = cleaned.toLowerCase();
-      if (lower.startsWith('caller:') || lower.startsWith('user:')) {
-        const text = cleaned.replace(/^(caller|user):\s*/i, '').trim();
+      if (CALLER_PREFIX_RX.test(cleaned)) {
+        const text = cleaned.replace(CALLER_PREFIX_RX, '').trim();
         turns.push({ speaker: 'caller', text });
         callerTurns.push(text);
-      } else if (lower.startsWith('honey:') || lower.startsWith('agent:') || lower.startsWith('ai:')) {
-        const text = cleaned.replace(/^(honey|agent|ai):\s*/i, '').trim();
+      } else if (AGENT_PREFIX_RX.test(cleaned)) {
+        const text = cleaned.replace(AGENT_PREFIX_RX, '').trim();
         turns.push({ speaker: 'agent', text });
         agentTurns.push(text);
       } else {
@@ -193,13 +195,12 @@ function normalizeConversationInput({ callerLines = [], transcript = [], convers
   } else if (typeof transcript === 'string' && transcript.trim() && turns.length === 0) {
     const lines = transcript.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     for (const line of lines) {
-      const lower = line.toLowerCase();
-      if (lower.startsWith('honey:') || lower.startsWith('agent:') || lower.startsWith('ai:')) {
-        const text = line.replace(/^(honey|agent|ai):\s*/i, '').trim();
+      if (AGENT_PREFIX_RX.test(line)) {
+        const text = line.replace(AGENT_PREFIX_RX, '').trim();
         turns.push({ speaker: 'agent', text });
         agentTurns.push(text);
       } else {
-        const text = line.replace(/^(caller|user):\s*/i, '').trim();
+        const text = line.replace(CALLER_PREFIX_RX, '').trim();
         turns.push({ speaker: 'caller', text });
         callerTurns.push(text);
       }
@@ -332,6 +333,7 @@ function detectCallerFrustration({ callerLines = [], transcript = [], conversati
 
   const frustrationPatterns = [
     { rx: /\b(cut me off|cutting me off|stop interrupting|let me finish|listening to me|hello\?\s*hello)\b/gi, weight: 28, label: 'caller_cut_off_or_interrupted' },
+    { rx: /\b(ask a question and then wait|wait for me to respond|wait for me to answer|let me respond|let me answer|did you get that right|stop talking over|talk(?:ing)? over me|slow down and let me)\b/gi, weight: 28, label: 'caller_coaching_or_pacing_correction' },
     { rx: /\b(already told you|i just said|repeat myself|how many times|stop repeating|didn'?t ask|nobody asked|what are you doing|are you kidding)\b/gi, weight: 24, label: 'repetition_or_confusion_complaint' },
     { rx: /\b(that'?s not my address|wrong address|no[, ]+i said|not fairson)\b/gi, weight: 14, label: 'capture_mismatch_correction' },
     { rx: /\b(why did you book|didn'?t ask for a callback|don'?t want a phone call|never mind|forget it|just get me a person|real person|human)\b/gi, weight: 22, label: 'unwanted_action_or_escalation' },
@@ -381,6 +383,215 @@ function detectCallerFrustration({ callerLines = [], transcript = [], conversati
     summary: frustrated
       ? `Caller experienced friction (${signals.map((s) => s.label).join(', ')})`
       : 'No caller frustration signals detected.'
+  };
+}
+
+const NAME_SPELLING_TURN_RX = /\b(is that spelled|is\s+[a-z]{2,18}\s+spelled|spelled\s+[a-z][\s-][a-z]|spell(?:ing)?\s+(?:that|your\s+(?:first\s+)?name))\b/i;
+const STACKED_ADDRESS_OR_AERIAL_RX = /\b(street address|what address|property address|aerial|satellite|remote(?:ly)?|high-definition|puts? certified quotes together)\b/i;
+const MEASURECALL_REPLACEMENT_SLOTS = Object.freeze([
+  'triage',
+  'solar',
+  'skylights',
+  'layers',
+  'airflow/soffit',
+  'gutters',
+  'ice dams',
+  'priority'
+]);
+
+/**
+ * Canonical deterministic call-quality signal extractor shared across
+ * omniBirdProfiler, aquaGoldfishLoop, and decisionsAuditor (I-01, I-12, I-20, I-24, I-25).
+ */
+function analyzeCallQualitySignals({
+  callerLines = [],
+  transcript = [],
+  conversationTranscript = [],
+  turns = [],
+  durationSec = 0,
+  telemetry = {},
+  isTransfer = false,
+  isScamRobocall = false,
+  callSummary = {},
+  callRecord = {},
+  sessionData = {},
+  savedCallerName,
+  callerName,
+  contact_name,
+  verifiedCallerName,
+  savedAddress,
+  propertyAddress,
+  property_address,
+  verifiedAddress,
+  callerEmail,
+  caller_email,
+  suggestedSms,
+  suggested_sms,
+  flagAndSkipSmsTriggered = false
+} = {}) {
+  const effectiveTranscript = (Array.isArray(turns) && turns.length > 0) || (typeof turns === 'string' && turns.trim())
+    ? turns
+    : transcript;
+  const normalized = normalizeConversationInput({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript
+  });
+
+  const agentTurns = normalized.agentTurns;
+  const callerTurns = normalized.callerTurns;
+  const agentText = normalized.agentText;
+  const callerText = normalized.callerText;
+  const combinedText = `${agentText} ${callerText}`.trim();
+  const effectiveDurationSec = Number(durationSec || telemetry.durationSec || 0);
+
+  // I-01 / I-12: Same-turn multi-question & name-spelling + aerial/address stacking
+  const stackedNameTurn = agentTurns.find((t) => NAME_SPELLING_TURN_RX.test(t) && STACKED_ADDRESS_OR_AERIAL_RX.test(t)) || null;
+  const multiQuestionTurn = agentTurns.find((t) => (String(t || '').match(/\?/g) || []).length >= 2) || null;
+  const hasStackedTurn = Boolean(stackedNameTurn || multiQuestionTurn);
+
+  // I-20: Repetitive "Got it" filler count
+  const gotItCount = (agentText.match(/\bgot it\b/gi) || []).length;
+
+  // MeasureCall 9-slot coverage (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, email)
+  const nonSolicitorAgentText = agentText.replace(/info\s*(?:@|at)\s*(?:r[\s-]?hive|arr[\s-]?hive)\s*construction(?:\.|\s+dot\s+)com/gi, '');
+  const resolvedEmail = callerEmail ?? caller_email ?? sessionData?.callerEmail ?? sessionData?.customerEmail ?? callSummary?.callerEmail ?? callSummary?.caller_email ?? callRecord?.caller_email ?? callRecord?.callerEmail ?? '';
+  const askedForEmail =
+    /\b(email\s+address|best\s+email|your\s+email|what(?:'s| is)\s+(?:the\s+best\s+|your\s+)?email|spell\s+(?:that|your)\s+email|send\s+(?:your\s+)?(?:certified\s+)?quote\s+(?:to|via)\s+email|email\s+(?:so\s+we\s+can|to\s+send))\b/i.test(nonSolicitorAgentText) ||
+    /\b(email|e-mail)\b/i.test(nonSolicitorAgentText);
+  const triggeredFlagAndSkipSms =
+    Boolean(flagAndSkipSmsTriggered || telemetry.flagAndSkipSmsTriggered || sessionData?.flagAndSkipSmsTriggered || callSummary?.flagAndSkipSmsTriggered) ||
+    /\b(verification\s+link|text(?:ing)?\s+(?:you\s+)?(?:a\s+)?(?:quick\s+)?(?:verification\s+)?link|send(?:ing)?\s+(?:you\s+)?(?:a\s+)?(?:text|sms)\s+link|trouble\s+(?:hearing|catching)\s+(?:that|your)\s+email|flag\s*(?:&|and)\s*skip)\b/i.test(agentText);
+  const callerProvidedEmail =
+    /[a-z0-9._%+-]+\s*(?:@|\bat\b)\s*[a-z0-9.-]+\s*(?:\.|\bdot\b)\s*[a-z]{2,}/i.test(callerText) ||
+    Boolean(String(resolvedEmail || '').includes('@'));
+  const emailCaptured = Boolean(askedForEmail || triggeredFlagAndSkipSms || callerProvidedEmail);
+
+  const slotCoverage = {
+    triage:
+      /\b(storm|insurance|active leak|leak inside|leaking|damage|prompted|what(?:'s| is) going on with (?:the|your) roof|bring(?:s|ing) you to look at)\b/i.test(agentText) ||
+      /\b(storm|hail|wind damage|insurance|leak|leaking|wear|aging|old roof|just needing to be replaced|needing a replacement|end of life|missing shingles)\b/i.test(callerText),
+    solar: /\b(solar|panels|additions|structures attached)\b/i.test(combinedText),
+    skylights: /\b(skylight|skylights)\b/i.test(combinedText),
+    layers: /\b(layer|layers|single layer|original (?:roof|shingles)|re-?roof(?:ed)?|tear[\s-]?off)\b/i.test(combinedText),
+    'airflow/soffit': /\b(airflow|soffit|vent|vents|ventilation|overhang|eave|eaves|under[\s-]?eave|ridge vent|box vent)\b/i.test(combinedText),
+    gutters: /\b(gutter|gutters|downspout|downspouts)\b/i.test(combinedText),
+    'ice dams': /\b(ice\s*dam|ice\s*dams|icicle|icicles|ice\s+buildup|winter\s+ice|heavy\s+ice|freezing\s+along\s+the\s+eaves)\b/i.test(combinedText),
+    priority: /\b(priority|matters most|scheduling quickly|schedule speed|keeping costs down|cost(?:s)? down|warranty protection|most important)\b/i.test(agentText),
+    email: emailCaptured
+  };
+
+  const lateSlotsCoveredCount = ['solar', 'skylights', 'layers', 'airflow/soffit', 'gutters', 'ice dams', 'priority']
+    .filter((k) => slotCoverage[k]).length;
+  const hasQuoteCloseOrLateIntake =
+    /\b(all the information|complete your certified quote|project design specialist|anything else i can assist|thank you for calling|have a great day)\b/i.test(agentText) ||
+    lateSlotsCoveredCount >= 2;
+
+  // Call classification (exclude transfers, solicitors, active leaks, storm claims for replacement slots, and short calls)
+  const isTransferCall =
+    Boolean(isTransfer || telemetry.isTransfer || callSummary?.isTradeOrAdmin) ||
+    (lateSlotsCoveredCount === 0 && /\b(connect you with|transfer(?:ring)? you|get (?:michael|kara) on the line|put you through|speak (?:to|with) (?:michael|kara))\b/i.test(combinedText));
+  const isSolicitorCall =
+    Boolean(isScamRobocall || callSummary?.isSolicitor) ||
+    /\b(google business profile|business listing specialist|cold sales pitch|exclusive roofing leads|seo services|lead generation|solicitations)\b/i.test(combinedText) ||
+    /info@rhiveconstruction\.com|info\s+at\s+(?:arr?[\s-]?hive|r[\s-]?hive)\s+construction\s+dot\s+com/i.test(agentText);
+  const isActiveLeakCall =
+    /\b(active(?:ly)? leak(?:ing)?|leaking (?:inside|right now|into)|water (?:coming|dripping|pouring) (?:in|through)|emergency tarp)\b/i.test(callerText) &&
+    !/\b(no|not|isn'?t|neither|without)\b[^.!?\n]{0,20}\b(active\s+)?leak/i.test(callerText);
+  const isStormCall =
+    /\b(storm damage|hail damage|wind damage|insurance claim|file(?:d)? a claim|adjuster)\b/i.test(callerText) &&
+    !/\b(no|not|isn'?t|neither|without)\b[^.!?\n]{0,20}\b(storm|hail|wind|insurance)\b/i.test(callerText);
+  const isResidentialQuoteContext = /\b(roof|quote|replacement|shingle|solar|skylight|gutter|soffit|aerial)\b/i.test(combinedText);
+  const meetsCompletedCallLength =
+    callerTurns.length >= 5 ||
+    (effectiveDurationSec >= 45 && agentTurns.length >= 5) ||
+    (effectiveDurationSec >= 45 && callerTurns.length >= 3 && hasQuoteCloseOrLateIntake);
+
+  const isCompletedResidentialQuote =
+    !isTransferCall && !isSolicitorCall && !isActiveLeakCall && isResidentialQuoteContext && meetsCompletedCallLength;
+  const isCompletedReplacementQuote = isCompletedResidentialQuote && !isStormCall;
+
+  const missingReplacementSlots = MEASURECALL_REPLACEMENT_SLOTS.filter((k) => !slotCoverage[k]);
+  const missingAllSlots = emailCaptured ? [...missingReplacementSlots] : [...missingReplacementSlots, 'email'];
+
+  // I-25: Post-Call Metadata Integrity & Zero-PII/Markdown-Leak suggested_sms Guard
+  const rawSavedName = savedCallerName ?? contact_name ?? callSummary?.savedCallerName ?? callSummary?.contact_name ?? callRecord?.contact_name ?? callRecord?.callerName ?? callerName ?? sessionData?.callerName ?? sessionData?.customerName ?? callSummary?.callerName ?? null;
+  const rawSavedAddress = savedAddress ?? property_address ?? propertyAddress ?? sessionData?.propertyAddress ?? sessionData?.verifiedAddress ?? callSummary?.savedAddress ?? callSummary?.property_address ?? callSummary?.propertyAddress ?? callRecord?.property_address ?? callRecord?.propertyAddress ?? null;
+  const rawSuggestedSms = suggestedSms ?? suggested_sms ?? sessionData?.suggestedSms ?? sessionData?.suggested_sms ?? callSummary?.suggestedSms ?? callSummary?.suggested_sms ?? callRecord?.suggested_sms ?? callRecord?.suggestedSms ?? null;
+
+  const transcriptHasVerifiedName =
+    Boolean(verifiedCallerName) ||
+    /\b(?:my name is|this is|it'?s|i'?m|name'?s)\s+(?!sure\b|not\b|just\b|calling\b|looking\b|needed\b|here\b|good\b|great\b|fine\b|okay\b|alright\b|really\b|actually\b|only\b|all\b|getting\b|a\b|the\b)([A-Z][a-z]{1,20})\b/.test(callerText) ||
+    /\b(?:is that spelled|is\s+[A-Z][a-z]{1,20}\s+spelled|spelled\s+[A-Z][\s-][A-Z]|got it,\s+[A-Z][a-z]{1,20}|thank you,\s+[A-Z][a-z]{1,20})\b/i.test(agentText);
+  const transcriptHasVerifiedAddress =
+    Boolean(verifiedAddress) ||
+    /\b\d{3,5}\s+[A-Za-z0-9.\s]{2,40}\b(?:way|st|street|ave|avenue|rd|road|dr|drive|ln|lane|ct|court|cir|circle|blvd|boulevard|pl|place|pkwy|parkway|north|south|east|west)\b/i.test(combinedText) ||
+    /\bdoes that match your property\b/i.test(agentText);
+
+  const metadataIssues = [];
+  let smsFailed = false;
+
+  if (typeof rawSavedName === 'string' && rawSavedName.trim()) {
+    const trimmedName = rawSavedName.trim();
+    if (/^(guest caller|guest|unknown caller|unknown|valued customer|valued)$/i.test(trimmedName) && transcriptHasVerifiedName) {
+      metadataIssues.push(`Verified caller name degraded to generic "${trimmedName}"`);
+    }
+  }
+  if (typeof rawSavedAddress === 'string' && rawSavedAddress.trim()) {
+    const trimmedAddr = rawSavedAddress.trim();
+    if (/^(salt lake valley,?\s*ut(?:ah)?|unknown address|unknown|n\/a)$/i.test(trimmedAddr) && transcriptHasVerifiedAddress) {
+      metadataIssues.push(`Verified property address degraded to generic "${trimmedAddr}"`);
+    }
+  }
+  if (typeof rawSuggestedSms === 'string' && rawSuggestedSms.trim()) {
+    const sms = rawSuggestedSms;
+    if (sms.length > 320) {
+      smsFailed = true;
+      metadataIssues.push(`suggested_sms exceeded 320 chars (${sms.length} chars)`);
+    }
+    const mdMatch = sms.match(/###|\*\*|(?:^|\n)\s*#{1,6}\s|(?:^|\n)\s*---\s*(?:$|\n)/);
+    if (mdMatch) {
+      smsFailed = true;
+      metadataIssues.push(`suggested_sms contains Markdown (${mdMatch[0].trim()})`);
+    }
+    const psychMatch = sms.match(
+      /\b(DISC|Omni[\s-]?Bird|QCI|Owl\s*\/\s*Eagle|Eagle\s*\/\s*Owl|Eagle\s*\/\s*Parrot|Eagle\s*\/\s*Dove|Parrot\s*\/\s*\w+|Dove\s*\/\s*\w+|\w+\s*\/\s*(?:Owl|Eagle|Parrot|Dove)|Parrot|Dove|Psychometric|Archetype|Best Friend Move|Crisis De-escalation|Hardware Rig)\b|🦉|🦅|🦜|🕊️/i
+    );
+    if (psychMatch) {
+      smsFailed = true;
+      metadataIssues.push(`suggested_sms leaked internal psychometrics (${psychMatch[0]})`);
+    }
+    const dossierMatch = sms.match(/Inbound Roofing Call Dossier|RHIVE TELEPHONY INTAKE DOSSIER|drive\.google\.com/i);
+    if (dossierMatch) {
+      smsFailed = true;
+      metadataIssues.push(`suggested_sms leaked internal dossier/Drive content (${dossierMatch[0]})`);
+    }
+  }
+
+  return {
+    normalized,
+    stackedNameTurn,
+    multiQuestionTurn,
+    hasStackedTurn,
+    gotItCount,
+    isTransferCall,
+    isSolicitorCall,
+    isActiveLeakCall,
+    isStormCall,
+    isCompletedResidentialQuote,
+    isCompletedReplacementQuote,
+    slotCoverage,
+    missingReplacementSlots,
+    missingAllSlots,
+    askedForEmail,
+    triggeredFlagAndSkipSms,
+    callerProvidedEmail,
+    emailCaptured,
+    metadataIntegrity: {
+      failed: metadataIssues.length > 0,
+      smsFailed,
+      issues: metadataIssues
+    }
   };
 }
 
@@ -567,6 +778,15 @@ function rateCallPerformance({
     conversationTranscript,
     telemetry
   });
+  const qualitySignals = analyzeCallQualitySignals({
+    callerLines,
+    transcript,
+    conversationTranscript,
+    durationSec: telemetry.durationSec,
+    telemetry,
+    isTransfer: Boolean(telemetry.isTransfer || callSummary?.isTradeOrAdmin),
+    callSummary
+  });
 
   const agentLower = normalized.agentText.toLowerCase();
   const callerLower = normalized.callerText.toLowerCase();
@@ -594,11 +814,32 @@ function rateCallPerformance({
     signalToNoise -= 12;
     deductions.push('Signal (-12): Agent repeated question(s) already answered');
   }
+  if (qualitySignals.hasStackedTurn) {
+    signalToNoise -= 8;
+    deductions.push('Signal (-8): Stacked multiple questions or name-spelling + aerial/address in a single turn (I-01/I-12)');
+  }
   const gotItNextMatches = (normalized.agentText.match(/\bgot it[!,.]?\s+next\b/gi) || []).length;
   const clinicalSoffitMatch = /\bperforated soffit vents\b/i.test(agentLower);
-  if (gotItNextMatches >= 2 || clinicalSoffitMatch) {
+  if (qualitySignals.gotItCount >= 3) {
+    const pen = qualitySignals.gotItCount >= 4 ? 8 : 6;
+    signalToNoise -= pen;
+    deductions.push(`Signal (-${pen}): Repetitive "Got it" filler repeated ${qualitySignals.gotItCount} times (I-20)`);
+  } else if (gotItNextMatches >= 2) {
     signalToNoise -= 6;
-    deductions.push('Signal (-6): Repetitive checklist transition or clinical jargon detected');
+    deductions.push('Signal (-6): Repetitive checklist transition detected');
+  }
+  if (clinicalSoffitMatch) {
+    signalToNoise -= 6;
+    deductions.push('Signal (-6): Clinical jargon ("perforated soffit vents") detected');
+  }
+  if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
+    const pen = Math.min(8, qualitySignals.missingReplacementSlots.length * 4);
+    signalToNoise -= pen;
+    deductions.push(`Signal (-${pen}): Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')} (I-20)`);
+  }
+  if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
+    signalToNoise -= 4;
+    deductions.push('Signal (-4): Completed residential quote closed without mandatory voice email capture (I-24)');
   }
   const falseRecoveries = Number(telemetry.falseBargeInRecoveredCount || telemetry.false_barge_in_recovered_count || 0);
   if (falseRecoveries >= 2) {
@@ -610,10 +851,10 @@ function rateCallPerformance({
 
   // 2. QCI: Brand Resonance (30 pts)
   let brandResonance = 30;
-  const saidRhive = /r-?hive|arr hive/i.test(normalized.agentText) || normalized.agentTurns.length === 0;
+  const saidRhive = /r[\s-]?hive|arr[\s-]?hive/i.test(normalized.agentText) || normalized.agentTurns.length === 0;
   if (!saidRhive && normalized.agentTurns.length > 0) {
     brandResonance -= 8;
-    deductions.push('Brand (-8): Missing crisp R-hive brand identity in transcript');
+    deductions.push('Brand (-8): Missing crisp RHIVE brand identity in transcript');
   }
   const saidBadPronunciation = /\b(rhive construction|archive construction)\b/i.test(agentLower);
   if (saidBadPronunciation) {
@@ -630,12 +871,18 @@ function rateCallPerformance({
     brandResonance -= 15;
     deductions.push('Brand (-15): Internal DISC/Omni-Bird terminology leaked aloud');
   }
+  if (qualitySignals.metadataIntegrity.smsFailed) {
+    brandResonance -= 8;
+    deductions.push('Brand (-8): suggested_sms leaked Markdown/internal psychometrics or exceeded 320 chars (I-25)');
+  }
   brandResonance = Math.max(0, brandResonance);
 
   // 3. QCI: Psychometric Safety (30 pts)
   let psychometricSafety = 30;
+  const coachingSignal = frustration.signals.find((s) => s.label === 'caller_coaching_or_pacing_correction');
   if (frustration.frustrated) {
-    const pen = Math.min(18, Math.round(frustration.score * 0.35));
+    const basePen = Math.round(frustration.score * 0.35);
+    const pen = coachingSignal ? Math.min(20, Math.max(16, basePen)) : Math.min(18, basePen);
     psychometricSafety -= pen;
     deductions.push(`Safety (-${pen}): Caller friction detected (${frustration.signals.map((s) => s.label).join(', ')})`);
   }
@@ -666,7 +913,7 @@ function rateCallPerformance({
 
   // 4. Listening & Timing (0-100)
   const cutOffSignal = frustration.signals.find((s) => s.label === 'caller_cut_off_or_interrupted');
-  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0);
+  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0) - (coachingSignal ? 18 : 0) - (qualitySignals.hasStackedTurn ? 10 : 0);
   listeningScore = Math.max(10, Math.min(100, listeningScore));
 
   // 5. Consultative Walkthrough Score (0-100; skip aerial-walkthrough penalty on direct trade/office transfers)
@@ -677,6 +924,14 @@ function rateCallPerformance({
   if (residentialIntake && normalized.agentTurns.length >= 4 && !explainedAerial) {
     walkthroughScore -= 15;
     deductions.push('Walkthrough (-15): Did not clearly explain the free remote aerial quote process upfront');
+  }
+  if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
+    walkthroughScore -= 8;
+    deductions.push(`Walkthrough (-8): Skipped MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+  }
+  if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
+    walkthroughScore -= 12;
+    deductions.push('Walkthrough (-12): Closed residential quote without capturing caller email');
   }
   if (/didn'?t ask for a callback|don'?t want a phone call|never asked/i.test(callerLower)) {
     walkthroughScore -= 25;
@@ -713,7 +968,18 @@ function rateCallPerformance({
   };
 
   const overallScore = Math.round((qciTotal * 0.45) + (listeningScore * 0.30) + (walkthroughScore * 0.25));
-  const uxDriftFlagged = overallScore < 85 || qciTotal < 80 || falseRecoveries >= 2 || frustration.frustrated;
+  const uxDriftFlagged = Boolean(
+    overallScore < 85 ||
+    qciTotal < 80 ||
+    falseRecoveries >= 2 ||
+    frustration.frustrated ||
+    failedInvariants > 0 ||
+    qualitySignals.hasStackedTurn ||
+    qualitySignals.gotItCount >= 3 ||
+    (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) ||
+    (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) ||
+    qualitySignals.metadataIntegrity.failed
+  );
 
   return {
     overallScore,
@@ -785,8 +1051,11 @@ module.exports = {
   BIRD_PROFILES,
   ARCHETYPE_NAMES,
   CRISIS_PIVOTS,
+  MEASURECALL_REPLACEMENT_SLOTS,
+  normalizeConversationInput,
   normalizeUniqueDiscPercentages,
   detectCallerFrustration,
+  analyzeCallQualitySignals,
   analyzeOmniBirdCallProfile,
   rateCallPerformance,
   formatCallRatingForDossier,

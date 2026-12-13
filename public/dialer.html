@@ -10,8 +10,9 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="RHIVE Phone">
   <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/png" href="/rhive-logo-white.png">
-  <link rel="apple-touch-icon" href="/rhive-logo-white.png">
+  <link rel="icon" type="image/png" sizes="64x64" href="/icons/rhive-phone-favicon-64.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/rhive-phone-icon-192.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="/icons/rhive-phone-icon-192.png">
   <script>
     // 1. Private Auth Gate with Direct URL Passkey & Localhost Sandbox Support
     (function enforcePrivateAuth() {
@@ -361,7 +362,7 @@
             <button onclick="advanceCallFlowStage()" class="text-[9px] font-mono font-bold px-2 py-0.5 bg-black text-white chamfer-sm">Next Step &rarr;</button>
           </div>
           <p id="callTeleprompterScript" class="text-slate-900 text-xs font-semibold leading-snug">
-            "Thanks for calling R-HIVE Construction roofing specialists! Are you looking to schedule a certified roof assessment, or did you need a quick quote on an existing project?"
+            "Thanks for calling RHIVE Construction roofing specialists! Are you looking to schedule a certified roof assessment, or did you need a quick quote on an existing project?"
           </p>
           <div id="callFlowSubPrompt" class="text-[9px] font-mono text-slate-500 italic">
             Goal: Identify if caller has storm damage, active leak, or needs a replacement estimate.
@@ -2019,7 +2020,7 @@
         speechRec.onresult = (event) => {
           const rawTranscript = event.results[0][0].transcript;
           const transcript = rawTranscript
-            .replace(/\b(?:arhive|archive|rye[\s-]*hive|ry[\s-]*hive|rehive)\b/gi, 'R-HIVE')
+            .replace(/\b(?:arhive|archive|rye[\s-]*hive|ry[\s-]*hive|rehive)\b/gi, 'RHIVE')
             .replace(/\b(?:owens|owen'?s|owns)\s+(?:corning|cornering)\b/gi, 'Owens Corning')
             .replace(/\b(?:sure[\s-]*nail|shore[\s-]*nail)\b/gi, 'SureNail')
             .replace(/\b(?:gentle|genteel)\s+(?:st|street)\b/gi, 'Gentile Street')
@@ -2428,7 +2429,7 @@
     const CALL_FLOW_STAGES = [
       {
         title: "Stage 1/5: Greeting & Discovery",
-        script: "\"Hey there, thanks for calling R-Hive Construction! This is Honey—what can we help you take care of on your roof today?\"",
+        script: "\"Hey there, thanks for calling RHIVE Construction! This is Honey—what can we help you take care of on your roof today?\"",
         subPrompt: "Goal: Upbeat 1.1x smiling greeting. Identify leak emergency vs full replacement."
       },
       {

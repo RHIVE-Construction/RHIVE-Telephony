@@ -10,16 +10,22 @@
   "theme_color": "#EC028B",
   "icons": [
     {
-      "src": "/rhive-logo-white.png",
+      "src": "/icons/rhive-phone-icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
-      "src": "/rhive-logo-white.png",
+      "src": "/icons/rhive-phone-icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/rhive-phone-icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

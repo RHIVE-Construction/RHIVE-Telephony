@@ -1,8 +1,8 @@
 /**
  * ============================================================================
- * RHIVE TELEPHONY V1.9.7 (Rev 75) - MULTIMODAL DECISIONS API & NEON GOLDFISH
+ * RHIVE TELEPHONY V2.0 - MULTIMODAL DECISIONS API & NEON GOLDFISH
  * ============================================================================
- * Wires Google's `gemini-decision-1` (Decisions API multimodal 18-invariant
+ * Wires Google's `gemini-decision-1` (Decisions API multimodal 25-invariant
  * audio+transcript schema) and `gemini-4-neon` (stateless zero-context Goldfish
  * cross-examination & multimodal MP3 audio recovery / robocall classifier),
  * with automatic production fallback to `gemini-3.8-flash` if a preview model
@@ -11,7 +11,12 @@
  */
 
 const { SOLICITOR_KEYWORD_REGEX } = require('./vipDirectory');
-const { analyzeOmniBirdCallProfile, rateCallPerformance, detectCallerFrustration } = require('./omniBirdProfiler');
+const {
+  analyzeOmniBirdCallProfile,
+  rateCallPerformance,
+  detectCallerFrustration,
+  analyzeCallQualitySignals
+} = require('./omniBirdProfiler');
 
 const DECISIONS_AUDIT_MODEL = process.env.DECISIONS_AUDIT_MODEL || (process.env.VERTEX_DECISIONS_ENABLED === 'true' ? 'gemini-decision-1' : 'gemini-4-neon');
 const GOLDFISH_MODEL = process.env.GOLDFISH_MODEL || 'gemini-4-neon';
@@ -171,8 +176,8 @@ Return ONLY valid JSON:
 }
 
 /**
- * Multimodal 18-Invariant Decisions API Audit (`gemini-decision-1` + `gemini-4-neon` Goldfish).
- * Evaluates both raw audio (when provided) and structured transcript against all 18 Must-Invariants.
+ * Multimodal 25-Invariant Decisions API Audit (`gemini-decision-1` + `gemini-4-neon` Goldfish).
+ * Evaluates both raw audio (when provided) and structured transcript against all 25 Must-Invariants.
  */
 async function runMultimodalDecisionsAudit({
   aiClient = null,
@@ -186,17 +191,105 @@ async function runMultimodalDecisionsAudit({
   invariants = [],
   honeyAudioChunksSent = 48,
   firstAudioLatencyMs = 750,
+  isTransfer = false,
   isFallbackResume = false,
   falseBargeInRecoveredCount = 0,
   bargeInCount = 0,
-  forceLiveModel = false
+  forceLiveModel = false,
+  callSummary = {},
+  callRecord = {},
+  sessionData = null,
+  savedCallerName,
+  callerName,
+  contact_name,
+  verifiedCallerName,
+  savedAddress,
+  propertyAddress,
+  property_address,
+  verifiedAddress,
+  callerEmail,
+  caller_email,
+  suggestedSms,
+  suggested_sms,
+  flagAndSkipSmsTriggered = false
 }) {
-  const assistantTurns = (turns || []).filter(t => t.role === 'assistant' || t.role === 'honey');
-  const userTurns = (turns || []).filter(t => t.role === 'user' || t.role === 'caller');
-  const fullHoneyText = assistantTurns.map(t => String(t.text || '')).join(' \n ');
-  const fullCallerText = userTurns.map(t => String(t.text || '')).join(' \n ');
+  const initialSignals = analyzeCallQualitySignals({
+    turns,
+    durationSec,
+    isTransfer,
+    callSummary,
+    callRecord,
+    sessionData: sessionData || {},
+    savedCallerName,
+    callerName,
+    contact_name,
+    verifiedCallerName,
+    savedAddress,
+    propertyAddress,
+    property_address,
+    verifiedAddress,
+    callerEmail,
+    caller_email,
+    suggestedSms,
+    suggested_sms,
+    flagAndSkipSmsTriggered
+  });
+  const assistantTurns = initialSignals.normalized.agentTurns.map(text => ({ role: 'assistant', text }));
+  const userTurns = initialSignals.normalized.callerTurns.map(text => ({ role: 'user', text }));
+  const fullHoneyText = initialSignals.normalized.agentText;
+  const fullCallerText = initialSignals.normalized.callerText;
+  const callerScam = detectScamRobocallText(fullCallerText);
+  const qualitySignals = callerScam.isScamRobocall && !initialSignals.isSolicitorCall
+    ? analyzeCallQualitySignals({
+        turns,
+        durationSec,
+        isTransfer,
+        isScamRobocall: true,
+        callSummary,
+        callRecord,
+        sessionData: sessionData || {},
+        savedCallerName,
+        callerName,
+        contact_name,
+        verifiedCallerName,
+        savedAddress,
+        propertyAddress,
+        property_address,
+        verifiedAddress,
+        callerEmail,
+        caller_email,
+        suggestedSms,
+        suggested_sms,
+        flagAndSkipSmsTriggered
+      })
+    : initialSignals;
 
   const deterministicViolations = [];
+
+  // I-01: First-Name Spelling Gate & Hard Pause (Zero same-turn aerial/street-address stacking)
+  if (qualitySignals.stackedNameTurn) {
+    deterministicViolations.push({
+      id: 'I-01',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: `Honey bundled name-spelling confirmation with aerial walkthrough/street address in one turn without pausing: "${String(qualitySignals.stackedNameTurn).slice(0, 140)}"`,
+      anchor: 'prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake (Rule 5 & 8)'
+    });
+  }
+
+  // I-12: Same-Turn Multi-Question (>=2 '?') or Name-Spelling + Aerial/Address Stacking
+  if (qualitySignals.multiQuestionTurn || qualitySignals.stackedNameTurn) {
+    const offendingTurn = qualitySignals.multiQuestionTurn || qualitySignals.stackedNameTurn;
+    deterministicViolations.push({
+      id: 'I-12',
+      status: 'FAIL',
+      confidence: 0.98,
+      audioEvidence: qualitySignals.multiQuestionTurn
+        ? `Single Honey turn contained >=2 question marks: "${String(offendingTurn).slice(0, 140)}"`
+        : `Single Honey turn bundled name-spelling confirmation with aerial/address prompt: "${String(offendingTurn).slice(0, 140)}"`,
+      anchor: 'server.js#CallSession.handleInboundAudio & Rule 5'
+    });
+  }
 
   // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm
   if (
@@ -217,7 +310,7 @@ async function runMultimodalDecisionsAudit({
   }
 
   // I-15: Single-Session Continuity on Transfer Return (Zero Re-Greeting)
-  if (isFallbackResume && /\b(thanks for calling|thank you for calling|hi!?\s+this is honey!?\s+r-?hive'?s ai roof specialist)\b/i.test(fullHoneyText)) {
+  if (isFallbackResume && /\b(thanks for calling|thank you for calling|hi!?\s+this is honey!?\s+r[\s-]?hive'?s ai roof specialist)\b/i.test(fullHoneyText)) {
     deterministicViolations.push({
       id: 'I-15',
       status: 'FAIL',
@@ -240,7 +333,6 @@ async function runMultimodalDecisionsAudit({
   }
 
   // I-17: Anti-Solicitation & Scam Robocall Quarantine (<10s hangup, never transfer)
-  const callerScam = detectScamRobocallText(fullCallerText);
   if (callerScam.isScamRobocall) {
     const properlyQuarantined = /info@rhiveconstruction\.com|info\s+at\s+(?:arr?[\s-]?hive|r[\s-]?hive)\s+construction\s+dot\s+com|solicitations/i.test(fullHoneyText);
     if (!properlyQuarantined) {
@@ -267,26 +359,36 @@ async function runMultimodalDecisionsAudit({
 
   // I-19: Upfront Consultative Aerial Walkthrough on Residential Quote Calls
   const askedTriageInCall = /\b(storm or insurance|active leak inside|solar panels|skylights|single layer|gutters)\b/i.test(fullHoneyText);
-  const isResQuoteCall = (assistantTurns.length >= 4 || askedTriageInCall) && /\b(roof|storm|leak|gutter|skylight|quote)\b/i.test(`${fullHoneyText} ${fullCallerText}`);
+  const isResQuoteCall = !qualitySignals.isTransferCall && (assistantTurns.length >= 4 || askedTriageInCall) && /\b(roof|storm|leak|gutter|skylight|quote)\b/i.test(`${fullHoneyText} ${fullCallerText}`);
   const explainedAerialUpfront = /\b(aerial|satellite|remote|without stepping|high-definition)\b/i.test(fullHoneyText);
   if (isResQuoteCall && !explainedAerialUpfront) {
     deterministicViolations.push({
       id: 'I-19',
       status: 'FAIL',
       confidence: 0.93,
-      audioEvidence: 'Residential quote conversation proceeded through triage without explaining R-hive\'s free remote aerial quote process upfront.',
+      audioEvidence: 'Residential quote conversation proceeded through triage without explaining RHIVE\'s free remote aerial quote process upfront.',
       anchor: 'prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake'
     });
   }
 
-  // I-20: Zero Duplicate Triage Questions
+  // I-20: Complete MeasureCall Slot Coverage, Zero Duplicate Triage & Repetitive "Got it" Guard
   const stormLeakPrompts = assistantTurns.filter(t => /\b(storm|insurance damage).{0,45}(active leak|leak inside)\b|\bis this for storm or insurance\b/i.test(String(t.text || '')));
+  const i20Issues = [];
   if (stormLeakPrompts.length >= 2) {
+    i20Issues.push(`Duplicate storm/active-leak triage question asked ${stormLeakPrompts.length} times`);
+  }
+  if (qualitySignals.isCompletedReplacementQuote && qualitySignals.missingReplacementSlots.length > 0) {
+    i20Issues.push(`Skipped mandatory MeasureCall slot(s): ${qualitySignals.missingReplacementSlots.join(', ')}`);
+  }
+  if (qualitySignals.gotItCount >= 3 && i20Issues.length > 0) {
+    i20Issues.push(`Repetitive "Got it" filler used ${qualitySignals.gotItCount} times`);
+  }
+  if (i20Issues.length > 0) {
     deterministicViolations.push({
       id: 'I-20',
       status: 'FAIL',
       confidence: 0.96,
-      audioEvidence: `Duplicate storm/active-leak triage question asked ${stormLeakPrompts.length} times.`,
+      audioEvidence: `${i20Issues.join('; ')}.`,
       anchor: 'prompts/honeyIntake.js & services/aquaGoldfishLoop.js'
     });
   }
@@ -305,7 +407,7 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-22: Caller Frustration / Surprise Callback Booking / Filler Name Capture
+  // I-22: Caller Frustration / Caller-Coaching Pacing Correction / Surprise Callback / Filler Name Capture
   const frustration = detectCallerFrustration({
     transcript: turns,
     telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
@@ -314,20 +416,59 @@ async function runMultimodalDecisionsAudit({
     deterministicViolations.push({
       id: 'I-22',
       status: 'FAIL',
-      confidence: 0.94,
-      audioEvidence: frustration.summary || 'Caller expressed surprise/frustration with callback framing or cutoff loops.',
-      anchor: 'server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js'
+      confidence: 0.96,
+      audioEvidence: frustration.summary || 'Caller expressed frustration, pacing correction, or surprise callback booking.',
+      anchor: 'server.js#handleGeminiMessage, schedule_callback & services/omniBirdProfiler.js'
     });
   }
 
+  // I-24: Mandatory Voice Email Capture Gate on Completed Residential Quotes
+  if (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) {
+    deterministicViolations.push({
+      id: 'I-24',
+      status: 'FAIL',
+      confidence: 0.98,
+      audioEvidence: 'Completed residential quote call closed without asking for caller email address (or triggering Flag & Skip verification SMS).',
+      anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js'
+    });
+  }
+
+  // I-25: Post-Call Metadata Integrity & Zero-PII/Markdown-Leak suggested_sms Guard
+  if (qualitySignals.metadataIntegrity.failed) {
+    deterministicViolations.push({
+      id: 'I-25',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: qualitySignals.metadataIntegrity.issues.join('; '),
+      anchor: 'server.js#archiveCallToPhoneFolder, /api/mobile/calls & services/aquaGoldfishLoop.js'
+    });
+  }
+
+  const mergedCallSummary = {
+    ...(callSummary || {}),
+    ...(savedCallerName !== undefined ? { savedCallerName } : {}),
+    ...(callerName !== undefined ? { callerName } : {}),
+    ...(contact_name !== undefined ? { contact_name } : {}),
+    ...(savedAddress !== undefined ? { savedAddress } : {}),
+    ...(propertyAddress !== undefined ? { propertyAddress } : {}),
+    ...(property_address !== undefined ? { property_address } : {}),
+    ...(callerEmail !== undefined ? { callerEmail } : {}),
+    ...(caller_email !== undefined ? { caller_email } : {}),
+    ...(suggestedSms !== undefined ? { suggestedSms } : {}),
+    ...(suggested_sms !== undefined ? { suggested_sms } : {}),
+    ...(flagAndSkipSmsTriggered ? { flagAndSkipSmsTriggered } : {})
+  };
+
   const omniBirdProfile = analyzeOmniBirdCallProfile({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount }
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
+    callSummary: mergedCallSummary
   });
   const callRating = rateCallPerformance({
     transcript: turns,
-    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount },
+    telemetry: { durationSec, bargeInCount, falseBargeInRecoveredCount, isTransfer },
     aquaAudit: { violations: deterministicViolations },
+    callSummary: mergedCallSummary,
     birdProfile: omniBirdProfile
   });
 
@@ -335,13 +476,13 @@ async function runMultimodalDecisionsAudit({
   let llmVerdicts = [];
   let audioTranscriptRecovered = '';
   let recommendedPromptPatch = deterministicViolations.length === 0
-    ? `All ${invariants.length || 23} RHIVE Must-Invariants verified clean — zero prompt changes needed.`
+    ? `All ${invariants.length || 25} RHIVE Must-Invariants verified clean — zero prompt changes needed.`
     : `Reinforce ${deterministicViolations.map(v => v.id).join(', ')} at ${deterministicViolations[0].anchor}.`;
 
   const shouldCallLiveModel = Boolean(aiClient) && (forceLiveModel || process.env.NODE_ENV !== 'test');
-  if (shouldCallLiveModel && (audioBuffer || turns.length > 0)) {
+  if (shouldCallLiveModel && (audioBuffer || qualitySignals.normalized.turns.length > 0)) {
     const rubric = (invariants || []).map(i => `${i.id} (${i.name}): ${i.mustRule}`).join('\n');
-    const transcriptBlock = (turns || []).map((t, idx) => `[Turn ${idx + 1} ${String(t.role || '').toUpperCase()}]: ${t.text}`).join('\n') || '(No text transcript captured)';
+    const transcriptBlock = qualitySignals.normalized.turns.map((t, idx) => `[Turn ${idx + 1} ${t.speaker === 'agent' ? 'ASSISTANT' : 'USER'}]: ${t.text}`).join('\n') || '(No text transcript captured)';
     const parts = [];
     if (audioBuffer && Buffer.isBuffer(audioBuffer) && audioBuffer.length > 256) {
       parts.push({
@@ -353,7 +494,7 @@ async function runMultimodalDecisionsAudit({
     }
     parts.push({
       text: `You are Google Decisions API (${DECISIONS_AUDIT_MODEL}) paired with a stateless zero-context Goldfish verifier for RHIVE Construction.
-Audit this call against all ${invariants.length || 23} Must-Invariants.
+Audit this call against all ${invariants.length || 25} Must-Invariants.
 Call Metadata: callSid=${callSid}, callerPhone=${callerPhone}, stirVerstat=${stirVerstat}, durationSec=${durationSec}s, firstAudioLatencyMs=${firstAudioLatencyMs}ms, isFallbackResume=${isFallbackResume}.
 
 INVARIANTS:
@@ -412,7 +553,7 @@ Return ONLY valid JSON:
     }
   }
 
-  const totalInv = Math.max(invariants.length || 23, 1);
+  const totalInv = Math.max(invariants.length || 25, 1);
   const failedViolations = Array.from(violationMap.values()).filter(v => v.status === 'FAIL');
   const overallQualityPct = Math.max(0, Math.round(((totalInv - failedViolations.length) / totalInv) * 100));
 
@@ -433,6 +574,9 @@ Return ONLY valid JSON:
     omniBirdProfile,
     callRating,
     frustrationDetected: frustration.frustrated,
+    uxDriftFlagged: Boolean(callRating?.uxDriftFlagged || failedViolations.length > 0),
+    slotCoverage: qualitySignals.slotCoverage,
+    gotItCount: qualitySignals.gotItCount,
     violations: Array.from(violationMap.values()),
     verdicts: llmVerdicts.length > 0
       ? llmVerdicts

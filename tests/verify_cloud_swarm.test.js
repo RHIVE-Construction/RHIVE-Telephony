@@ -84,7 +84,16 @@ const {
 } = require('../src/swarm/portMasterAgent');
 
 const { createCostGuardAgent } = require('../src/swarm/costGuardAgent');
-const { parseFeedXml, createTechRadarAgent } = require('../src/swarm/techRadarAgent');
+const {
+  GEMINI_MODELS_CATALOG_URL,
+  RHIVE_MODEL_REGISTRY,
+  DEBUG_GATE_STATUS,
+  parseFeedXml,
+  discoverNewGeminiModels,
+  benchmarkAndDebugCandidateModel,
+  createTechRadarAgent,
+  runTechRadarSweep
+} = require('../src/swarm/techRadarAgent');
 const { createHttpAppAdapter, mountSwarmRoutes } = require('../src/routes/swarmRoutes');
 
 let totalTests = 0;
@@ -344,34 +353,34 @@ async function runAllTests() {
     assert.strictEqual(t0.tier, BLAST_RADIUS_TIERS.TIER_0);
     assert.strictEqual(t0.autoExecute, true);
 
-    // Tier 1 Canary 10% WITH 100% pass^3 across 18/18 AQUA invariants + Separation of Powers
+    // Tier 1 Canary 10% WITH 100% pass^3 across 25/25 AQUA invariants + Separation of Powers
     const t1Pass = evaluateBlastRadiusPolicy({
       category: 'vad_threshold_adjust',
       plannerAgent: 'MapekPlanner',
       verifierAgent: 'GoldfishRedTeam',
-      passKResult: { passed: true, k: 3, passedTrials: 3, invariantsPassed: 23, invariantsTotal: 23 }
+      passKResult: { passed: true, k: 3, passedTrials: 3, invariantsPassed: 25, invariantsTotal: 25 }
     });
     assert.strictEqual(t1Pass.tier, BLAST_RADIUS_TIERS.TIER_1);
     assert.strictEqual(t1Pass.canaryPct, 10);
     assert.strictEqual(t1Pass.autoExecute, true);
 
-    // Tier 1 WITHOUT 18/18 pass^k -> escalated to Tier 2 OmniSwarm approval
+    // Tier 1 WITHOUT 25/25 pass^k -> escalated to Tier 2 OmniSwarm approval
     const t1Escalate = evaluateBlastRadiusPolicy({
       category: 'vad_threshold_adjust',
       plannerAgent: 'MapekPlanner',
       verifierAgent: 'GoldfishRedTeam',
-      passKResult: { passed: false, k: 3, passedTrials: 2, invariantsPassed: 22, invariantsTotal: 23 }
+      passKResult: { passed: false, k: 3, passedTrials: 2, invariantsPassed: 24, invariantsTotal: 25 }
     });
     assert.strictEqual(t1Escalate.tier, BLAST_RADIUS_TIERS.TIER_2);
     assert.strictEqual(t1Escalate.requiresOmniChatApproval, true);
 
-    // Tier 2 UX / Prompt / Routing / Model ALWAYS require OmniSwarm Card v2 EVEN WITH 18/18 pass^k!
+    // Tier 2 UX / Prompt / Routing / Model ALWAYS require OmniSwarm Card v2 EVEN WITH 25/25 pass^k!
     for (const cat of ['prompt_change', 'ux_change', 'routing_change', 'model_upgrade']) {
       const t2 = evaluateBlastRadiusPolicy({
         category: cat,
         plannerAgent: 'AquaHarvester',
         verifierAgent: 'GoldfishRedTeam',
-        passKResult: { passed: true, k: 5, passedTrials: 5, invariantsPassed: 23, invariantsTotal: 23 }
+        passKResult: { passed: true, k: 5, passedTrials: 5, invariantsPassed: 25, invariantsTotal: 25 }
       });
       assert.strictEqual(t2.tier, BLAST_RADIUS_TIERS.TIER_2, `${cat} must ALWAYS be Tier 2`);
       assert.strictEqual(t2.autoExecute, false);
@@ -1007,7 +1016,7 @@ async function runAllTests() {
       assert.strictEqual(statusRes.status, 200);
       assert.strictEqual(statusRes.data.ok, true);
       assert.strictEqual(statusRes.data.omniSwarmSpace, OMNI_SWARM_SPACE);
-      assert.strictEqual(statusRes.data.invariantsTotal, 23);
+      assert.strictEqual(statusRes.data.invariantsTotal, 25);
 
       // POST /api/v2/swarm/tick/mapek-optimize with EMPTY body auto-hydrates 24h trajectories
       const emptyMapekTick = await httpJsonRequest(server, 'POST', '/api/v2/swarm/tick/mapek-optimize', {
@@ -1170,7 +1179,7 @@ async function runAllTests() {
     });
 
     assert.strictEqual(cycle.executed, true);
-    assert.strictEqual(cycle.result.invariantsTotal, 23);
+    assert.strictEqual(cycle.result.invariantsTotal, 25);
     assert(cycle.result.brief.constellations.length >= 1, 'Must detect I-05 spoken $78 slat-deck drift');
     assert.strictEqual(cycle.result.proposalsCreated.length, 1);
     assert.strictEqual(cycle.result.proposalsCreated[0].tier, BLAST_RADIUS_TIERS.TIER_2);
@@ -1272,6 +1281,512 @@ async function runAllTests() {
     const healedWave = await store.getDoc('porting_waves', canaryDid);
     assert.strictEqual(healedWave.status, 'awaiting_losing_approval');
     assert.strictEqual(healedWave.lastRejectionNote, null);
+  });
+
+  // --------------------------------------------------------------------------
+  // 11. RHIVE_MODEL_REGISTRY & LIVE GEMINI API CATALOG DISCOVERY
+  // --------------------------------------------------------------------------
+  await test('RHIVE_MODEL_REGISTRY tracks all 8 active RHIVE roles & discoverNewGeminiModels detects newly released Gemini 4/5 TTS, Transcribe, Extended-Thinking & createCachedContent models', async () => {
+    // Verify canonical active RHIVE telephony model roles
+    assert.strictEqual(RHIVE_MODEL_REGISTRY.brandPronunciationLock, 'RHIVE');
+    assert.deepStrictEqual(RHIVE_MODEL_REGISTRY.activeModels, {
+      voiceEngine: 'gemini-4-live',
+      liveTranscription: 'gemini-transcribe-live-1',
+      ttsWhisper: 'gemini-3.8-flash-tts',
+      decisionsAuditor: 'gemini-4-neon',
+      goldfishVerifier: 'gemini-4-neon',
+      generalFlash: 'gemini-3.8-flash',
+      batchTranscription: 'gemini-3.8-flash',
+      extendedThinking: 'gemini-3.8-live-extended-thinking'
+    });
+    assert(
+      RHIVE_MODEL_REGISTRY.scheduledTransitions.some((t) => t.effectiveDate.startsWith('2027-01-01')),
+      'Must track Jan 1 2027 cost-parity transition'
+    );
+
+    const requestedUrls = [];
+    const mockCatalogFetch = async (url) => {
+      requestedUrls.push(url);
+      if (url.includes('pageToken=page_2')) {
+        return makeMockResponse({
+          models: [
+            {
+              name: 'models/gemini-4-hydrogen',
+              displayName: 'Gemini 4 Hydrogen',
+              supportedGenerationMethods: ['generateContent', 'createCachedContent']
+            },
+            {
+              name: 'models/gemini-4-live-extended-thinking',
+              displayName: 'Gemini 4 Live Extended Thinking',
+              supportedGenerationMethods: ['bidiGenerateContent']
+            },
+            {
+              name: 'models/gemini-5-live',
+              displayName: 'Gemini 5 Live',
+              supportedGenerationMethods: ['bidiGenerateContent']
+            }
+          ]
+        });
+      }
+
+      return makeMockResponse({
+        models: [
+          // Already adopted models -> must be skipped
+          { name: 'models/gemini-4-live', supportedGenerationMethods: ['bidiGenerateContent'] },
+          { name: 'models/gemini-transcribe-live-1', supportedGenerationMethods: ['bidiGenerateContent'] },
+          { name: 'models/gemini-3.8-flash-tts', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent', 'createCachedContent'] },
+          // Older / unrelated models -> must be ignored
+          { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+          // Newly released gap-filling models
+          {
+            name: 'models/gemini-4-flash-tts',
+            displayName: 'Gemini 4 Flash TTS',
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/gemini-4-transcribe-live',
+            displayName: 'Gemini 4 Streaming Transcribe',
+            supportedGenerationMethods: ['bidiGenerateContent']
+          }
+        ],
+        nextPageToken: 'page_2'
+      });
+    };
+
+    const discovery = await discoverNewGeminiModels({
+      apiKey: 'mock_test_key',
+      fetchFn: mockCatalogFetch,
+      nowFn: () => Date.parse('2026-12-20T12:00:00Z')
+    });
+
+    assert.strictEqual(discovery.ok, true);
+    assert.strictEqual(discovery.pagesFetched, 2);
+    assert.strictEqual(discovery.catalogCount, 12);
+    assert(requestedUrls[0].startsWith(GEMINI_MODELS_CATALOG_URL));
+
+    const byModel = new Map(discovery.candidates.map((c) => [c.candidateModel, c]));
+    assert.strictEqual(byModel.has('gemini-4-live'), false, 'Already adopted voiceEngine must not be re-proposed');
+    assert.strictEqual(byModel.has('gemini-3.8-flash-tts'), false, 'Already adopted ttsWhisper must not be re-proposed');
+    assert.strictEqual(byModel.has('gemini-2.0-flash'), false, 'Older generation model must be ignored');
+    assert.strictEqual(byModel.has('text-embedding-004'), false, 'Non-telephony embedding model must be ignored');
+
+    // Verify all 5 new gap-filling / higher-gen releases detected accurately
+    assert.strictEqual(byModel.get('gemini-4-flash-tts')?.targetRole, 'ttsWhisper');
+    assert(byModel.get('gemini-4-flash-tts')?.matchedGapIds.includes('gap-gemini-4-tts'));
+
+    assert.strictEqual(byModel.get('gemini-4-transcribe-live')?.targetRole, 'liveTranscription');
+    assert(byModel.get('gemini-4-transcribe-live')?.matchedGapIds.includes('gap-gemini-4-streaming-transcribe'));
+
+    assert.strictEqual(byModel.get('gemini-4-hydrogen')?.targetRole, 'generalFlash');
+    assert.strictEqual(byModel.get('gemini-4-hydrogen')?.supportsContextCaching, true);
+    assert(byModel.get('gemini-4-hydrogen')?.matchedGapIds.includes('gap-gemini-4-context-caching'));
+
+    assert.strictEqual(byModel.get('gemini-4-live-extended-thinking')?.targetRole, 'extendedThinking');
+    assert(byModel.get('gemini-4-live-extended-thinking')?.matchedGapIds.includes('gap-gemini-4-extended-thinking-live'));
+
+    assert.strictEqual(byModel.get('gemini-5-live')?.targetRole, 'voiceEngine');
+    assert(byModel.get('gemini-5-live')?.matchedGapIds.includes('gap-next-gen-live-voice'));
+
+    // Verify Jan 1 2027 cost-parity transition alert triggers within pre-alert window
+    assert.strictEqual(discovery.scheduledTransitionAlerts.length, 1);
+    assert.strictEqual(discovery.scheduledTransitionAlerts[0].id, 'cost-parity-jan-1-2027');
+  });
+
+  // --------------------------------------------------------------------------
+  // 12. PRE-PRODUCTION DEBUG GATE BLOCKS MODALITY / BRAND / CONFIG FAILURES
+  // --------------------------------------------------------------------------
+  await test('Pre-Production Debug Gate strictly BLOCKS TTS 0-audio-byte candidates (e.g. gemini-4-hydrogen), RHIVE 8kHz mispronunciation, and forbidden configs (no promotion Card v2)', async () => {
+    // 1. TTS candidate that silently replies with text and 0 audio bytes (like gemini-4-hydrogen)
+    const textOnlyAiClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: 'Incoming call for RHIVE Construction.',
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: 'Incoming call for RHIVE Construction.' }]
+                }
+              }
+            ],
+            latencyMs: 650
+          };
+        }
+      }
+    };
+
+    const blockedTts = await benchmarkAndDebugCandidateModel({
+      candidateModel: 'gemini-4-hydrogen',
+      targetRole: 'ttsWhisper',
+      aiClient: textOnlyAiClient,
+      trials: 3
+    });
+
+    assert.strictEqual(blockedTts.status, DEBUG_GATE_STATUS.BLOCKED);
+    assert.strictEqual(blockedTts.readyForLivePromotion, false);
+    assert.strictEqual(blockedTts.debugGate.modalityContractPassed, false);
+    assert.strictEqual(blockedTts.debugGate.acousticBrandLockPassed, false);
+    assert.strictEqual(blockedTts.debugGate.qualityRegressionPassed, false);
+    assert.strictEqual(blockedTts.stagedConfigPatch, null, 'Blocked candidate must NEVER produce a staged live config patch');
+    assert(
+      blockedTts.failureReasons.some((r) => r.includes('0 audio bytes') && r.includes('silently replied with text')),
+      'Diagnostics must explicitly report 0 audio bytes + silent text reply'
+    );
+
+    // 2. Live voice candidate that fails RHIVE 8kHz phonetic clarity ("rive") AND carries banned thinkingConfig
+    const blockedLiveVoice = await benchmarkAndDebugCandidateModel({
+      candidate: {
+        candidateModel: 'gemini-5-live-preview',
+        targetRole: 'voiceEngine',
+        supportedGenerationMethods: ['bidiGenerateContent']
+      },
+      proposedConfig: { thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      sandboxProbes: {
+        liveVoiceProbe: async () => ({
+          handshakeOk: true,
+          audioFramesReceived: 18,
+          audioBytes: 14400,
+          bargeInHandled: true,
+          latencyMs: 540,
+          qualityScore: 0.94
+        }),
+        acousticBrandProbe: async () => ({
+          passed: false,
+          heardText: 'Thank you for calling rive Construction',
+          phoneticClarityScore: 0.42,
+          sampleRateHz: 8000
+        })
+      },
+      trials: 2
+    });
+
+    assert.strictEqual(blockedLiveVoice.status, DEBUG_GATE_STATUS.BLOCKED);
+    assert.strictEqual(blockedLiveVoice.readyForLivePromotion, false);
+    assert.strictEqual(blockedLiveVoice.debugGate.acousticBrandLockPassed, false);
+    assert.strictEqual(blockedLiveVoice.debugGate.zeroBreakingConfigErrors, false);
+    assert.strictEqual(blockedLiveVoice.stagedConfigPatch, null);
+    assert(blockedLiveVoice.failureReasons.some((r) => r.includes('ACOUSTIC_BRAND_LOCK_FAILED')));
+    assert(blockedLiveVoice.failureReasons.some((r) => r.includes('thinkingConfig')));
+
+    // 3. Orchestrator defense-in-depth rejects model_upgrade proposals that failed the debug gate
+    const store = createInMemorySwarmStore();
+    const chatPosts = [];
+    const orch = createSwarmOrchestrator({
+      store,
+      chatDispatcher: async (msg) => {
+        chatPosts.push(msg);
+        return { dispatched: true };
+      }
+    });
+    const blockedSubmit = await orch.submitGovernedProposal({
+      title: 'Attempt to promote blocked gemini-4-hydrogen as TTS',
+      category: 'model_upgrade',
+      affectsModel: true,
+      plannerAgent: 'TechRadarModelDiscovery',
+      verifierAgent: 'SandboxDebugGateVerifier',
+      debugGateResult: blockedTts
+    });
+    assert.strictEqual(blockedSubmit.accepted, false);
+    assert.strictEqual(blockedSubmit.blocked, true);
+    assert.strictEqual(blockedSubmit.reason, 'MODEL_UPGRADE_DEBUG_GATE_FAILED');
+    assert.strictEqual(chatPosts.length, 0, 'Zero promotion cards may be dispatched when debug gate fails');
+  });
+
+  // --------------------------------------------------------------------------
+  // 13. FULL AUTONOMOUS SWEEP: BLOCKED VS VERIFIED PASSING TIER-2 CARD V2
+  // --------------------------------------------------------------------------
+  await test('runTechRadarSweep() blocks failing candidates without promotion Card v2 and emits Tier-2 Approval Card v2 (Before/After metrics, staged diff, test checklist) + Draft PR ONLY for 5/5 passing upgrades', async () => {
+    const store = createInMemorySwarmStore();
+    const orch = createSwarmOrchestrator({ store });
+    const chatMessages = [];
+
+    // Minimal valid non-silent 8kHz RIFF/WAVE sample buffer (> 44 bytes with non-zero PCM samples)
+    const pcmSamples = Buffer.alloc(320, 0x2a);
+    const wavHeader = Buffer.alloc(44);
+    wavHeader.write('RIFF', 0);
+    wavHeader.writeUInt32LE(36 + pcmSamples.length, 4);
+    wavHeader.write('WAVE', 8);
+    wavHeader.write('fmt ', 12);
+    wavHeader.writeUInt32LE(16, 16);
+    wavHeader.writeUInt16LE(1, 20);
+    wavHeader.writeUInt16LE(1, 22);
+    wavHeader.writeUInt32LE(8000, 24);
+    wavHeader.writeUInt32LE(16000, 28);
+    wavHeader.writeUInt16LE(2, 32);
+    wavHeader.writeUInt16LE(16, 34);
+    wavHeader.write('data', 36);
+    wavHeader.writeUInt32LE(pcmSamples.length, 40);
+    const validWavBuffer = Buffer.concat([wavHeader, pcmSamples]);
+
+    const mockCatalogFetch = async () =>
+      makeMockResponse({
+        models: [
+          {
+            name: 'models/gemini-4-hydrogen-tts-broken',
+            displayName: 'Broken Preview TTS (0 audio bytes)',
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/gemini-4-flash-tts',
+            displayName: 'Gemini 4 Flash TTS GA',
+            supportedGenerationMethods: ['generateContent']
+          }
+        ]
+      });
+
+    const radar = createTechRadarAgent({
+      store,
+      orchestrator: orch,
+      feeds: [],
+      fetchFn: mockCatalogFetch,
+      sandboxProbes: {
+        ttsProbe: async ({ model }) => {
+          if (model === 'gemini-4-hydrogen-tts-broken') {
+            return {
+              ok: false,
+              audioBytes: 0,
+              mimeType: '',
+              textReply: 'Hello, this is a text-only response instead of audio.',
+              latencyMs: 520
+            };
+          }
+          return {
+            ok: true,
+            audioBytes: validWavBuffer.length,
+            audioBuffer: validWavBuffer,
+            mimeType: 'audio/wav',
+            latencyMs: 880
+          };
+        },
+        acousticBrandProbe: async ({ model }) => ({
+          passed: model === 'gemini-4-flash-tts',
+          heardText: 'Incoming call for RHIVE Construction',
+          phoneticClarityScore: 0.98,
+          sampleRateHz: 8000
+        })
+      },
+      chatDispatcher: async (msg) => {
+        chatMessages.push(msg);
+        return { dispatched: true, channel: msg.targetSpace };
+      }
+    });
+
+    const sweep = await radar.runTechRadarSweep({ emitDraftPrPayload: true, trials: 3 });
+
+    assert.strictEqual(sweep.ok, true);
+    assert.strictEqual(sweep.modelDiscovery.ok, true);
+    assert.strictEqual(sweep.modelDiscovery.candidatesFound, 2);
+    assert.strictEqual(sweep.blockedModelCandidateCount, 1);
+    assert.strictEqual(sweep.verifiedModelUpgradeCount, 1);
+
+    // 1. Blocked candidate assertions: strictly blocked, NO Card v2, NO Draft PR, NO proposal
+    const blocked = sweep.blockedModelCandidates[0];
+    assert.strictEqual(blocked.benchmarkResult.candidateModel, 'gemini-4-hydrogen-tts-broken');
+    assert.strictEqual(blocked.benchmarkResult.status, DEBUG_GATE_STATUS.BLOCKED);
+    assert.strictEqual(blocked.benchmarkResult.readyForLivePromotion, false);
+    assert.strictEqual(blocked.cardV2, null);
+    assert.strictEqual(blocked.draftPrPayload, null);
+
+    // 2. Verified passing candidate assertions: 5/5 passed, Tier-2 Card v2 + Draft PR + staged diff
+    const verified = sweep.verifiedModelUpgrades[0];
+    assert.strictEqual(verified.benchmarkResult.candidateModel, 'gemini-4-flash-tts');
+    assert.strictEqual(verified.benchmarkResult.status, DEBUG_GATE_STATUS.PASSED);
+    assert.strictEqual(verified.benchmarkResult.readyForLivePromotion, true);
+    assert.strictEqual(verified.tier, BLAST_RADIUS_TIERS.TIER_2);
+    assert.strictEqual(verified.stagedConfigPatch.envVar, 'FLASH_TTS_MODEL');
+    assert.strictEqual(verified.stagedConfigPatch.envPatch.FLASH_TTS_MODEL, 'gemini-4-flash-tts');
+    assert(verified.stagedConfigPatch.targetFiles.includes('services/flashTtsWhisper.js'));
+    assert.strictEqual(verified.draftPrPayload.draft, true);
+    assert(verified.draftPrPayload.body.includes('Before vs After Benchmark Metrics'));
+    assert(verified.draftPrPayload.body.includes('FLASH_TTS_MODEL=gemini-4-flash-tts'));
+
+    // 3. Only ONE Tier-2 Approval Card v2 emitted to OmniSwarm Command Center (spaces/AAQACbeNsSM)
+    const approvalCardMessages = chatMessages.filter((m) => Array.isArray(m.cardsV2) && m.cardsV2.length > 0);
+    const blockedDiagMessages = chatMessages.filter((m) => m.alertType === 'BLOCKED_CANDIDATE_DIAGNOSTIC');
+    assert.strictEqual(approvalCardMessages.length, 1, 'ONLY verified passing upgrades may emit a Tier-2 Approval Card v2');
+    assert.strictEqual(blockedDiagMessages.length, 1, 'Blocked candidate logged/alerted separately as text-only diagnostic');
+    assert.strictEqual(blockedDiagMessages[0].cardsV2.length, 0, 'Blocked diagnostic alert must carry ZERO approval cards');
+    assert.strictEqual(approvalCardMessages[0].targetSpace, OMNI_SWARM_SPACE);
+
+    // Inspect Card v2 widgets for Before vs After metrics, Debug Gate 5/5, Staged Diff, Test Checklist & 3 buttons
+    const cardWidgets = approvalCardMessages[0].cardsV2[0].card.sections[0].widgets;
+    const labels = cardWidgets.map((w) => w.decoratedText?.topLabel).filter(Boolean);
+    assert(labels.includes('BEFORE VS AFTER BENCHMARK METRICS'), 'Card v2 must include Before vs After benchmark metrics');
+    assert(labels.includes('PRE-PRODUCTION DEBUG GATE (5/5 PASSED)'), 'Card v2 must include 5/5 Debug Gate summary');
+    assert(labels.includes('STAGED CONFIG DIFF'), 'Card v2 must include staged config diff');
+    assert(labels.includes('REQUIRED PRE-LIVE TEST CHECKLIST'), 'Card v2 must include required test checklist');
+
+    const metricsWidget = cardWidgets.find((w) => w.decoratedText?.topLabel === 'BEFORE VS AFTER BENCHMARK METRICS');
+    assert(metricsWidget.decoratedText.text.includes('gemini-3.8-flash-tts'));
+    assert(metricsWidget.decoratedText.text.includes('gemini-4-flash-tts'));
+    assert(metricsWidget.decoratedText.text.includes('880ms'));
+
+    const diffWidget = cardWidgets.find((w) => w.decoratedText?.topLabel === 'STAGED CONFIG DIFF');
+    assert(diffWidget.decoratedText.text.includes('FLASH_TTS_MODEL'));
+    assert(diffWidget.decoratedText.text.includes('services/flashTtsWhisper.js'));
+
+    const approvalButtons = cardWidgets.find((w) => w.buttonList)?.buttonList.buttons;
+    assert.deepStrictEqual(
+      approvalButtons.map((b) => b.text),
+      ['Approve & Deploy', 'Canary 10% First', 'Reject']
+    );
+
+    // 4. Verify Firestore proposal & orchestrator status snapshot exposure
+    const activeProposals = await store.listActive('swarm_proposals');
+    assert.strictEqual(activeProposals.length, 1, 'Only verified upgrade persisted as pending swarm_proposals');
+    assert.strictEqual(activeProposals[0].category, 'model_upgrade');
+    assert.strictEqual(activeProposals[0].status, 'pending');
+    assert.strictEqual(activeProposals[0].blastRadiusTier, BLAST_RADIUS_TIERS.TIER_2);
+
+    const statusSnap = await orch.getStatusSnapshot();
+    assert.strictEqual(statusSnap.modelDiscoveryReport.totalEvaluated, 2);
+    assert.strictEqual(statusSnap.modelDiscoveryReport.passedDebugGateCount, 1);
+    assert.strictEqual(statusSnap.modelDiscoveryReport.blockedInDebugGateCount, 1);
+
+    // 5. Second sweep deduplicates both already-evaluated models via tech_radar_seen
+    const sweep2 = await radar.runTechRadarSweep({ emitDraftPrPayload: true, trials: 3 });
+    assert.strictEqual(sweep2.skippedSeenModelsCount, 2);
+    assert.strictEqual(sweep2.verifiedModelUpgradeCount, 0);
+    assert.strictEqual(sweep2.blockedModelCandidateCount, 0);
+  });
+
+  // --------------------------------------------------------------------------
+  // 14. LIVE STT, CACHED-CONTENT TEXT JSON & CLOUD SCHEDULER ROUTE WIRING
+  // --------------------------------------------------------------------------
+  await test('Live STT & createCachedContent text/JSON sandbox gates validate contracts accurately and /api/v2/swarm/tick/tech-radar runs full autonomous sweep under lock', async () => {
+    // 1. Live STT candidate passing handshake + streaming audio frames + transcript accuracy
+    const sttPass = await benchmarkAndDebugCandidateModel({
+      candidate: {
+        candidateModel: 'gemini-4-transcribe-live',
+        targetRole: 'liveTranscription',
+        supportedGenerationMethods: ['bidiGenerateContent']
+      },
+      sandboxProbes: {
+        liveSttProbe: async () => ({
+          handshakeOk: true,
+          framesSent: 24,
+          transcript: 'RHIVE Construction roof inspection tomorrow at 2 PM',
+          wordErrorRate: 0.03,
+          qualityScore: 0.97,
+          latencyMs: 215
+        })
+      },
+      trials: 3
+    });
+    assert.strictEqual(sttPass.readyForLivePromotion, true);
+    assert.strictEqual(sttPass.status, DEBUG_GATE_STATUS.PASSED);
+    assert.strictEqual(sttPass.stagedConfigPatch.envVar, 'LIVE_TRANSCRIBE_MODEL');
+
+    // 2. generalFlash candidate WITHOUT createCachedContent is blocked on zeroBreakingConfigErrors
+    const noCacheBlocked = await benchmarkAndDebugCandidateModel({
+      candidate: {
+        candidateModel: 'gemini-4-hydrogen',
+        targetRole: 'generalFlash',
+        supportedGenerationMethods: ['generateContent'] // missing createCachedContent!
+      },
+      sandboxProbes: {
+        textJsonProbe: async () => ({
+          ok: true,
+          schemaPassed: true,
+          qualityScore: 0.95,
+          latencyMs: 2200
+        })
+      },
+      trials: 2
+    });
+    assert.strictEqual(noCacheBlocked.readyForLivePromotion, false);
+    assert.strictEqual(noCacheBlocked.status, DEBUG_GATE_STATUS.BLOCKED);
+    assert.strictEqual(noCacheBlocked.debugGate.zeroBreakingConfigErrors, false);
+    assert(noCacheBlocked.failureReasons.some((r) => r.includes('createCachedContent')));
+
+    // 3. Same candidate WITH createCachedContent unlocked passes 5/5 and produces staged config diff
+    const cachePass = await benchmarkAndDebugCandidateModel({
+      candidate: {
+        candidateModel: 'gemini-4-hydrogen',
+        targetRole: 'generalFlash',
+        supportedGenerationMethods: ['generateContent', 'createCachedContent']
+      },
+      sandboxProbes: {
+        textJsonProbe: async () => ({
+          ok: true,
+          schemaPassed: true,
+          qualityScore: 0.96,
+          contextCachingVerified: true,
+          latencyMs: 2100
+        })
+      },
+      trials: 3
+    });
+    assert.strictEqual(cachePass.readyForLivePromotion, true);
+    assert.strictEqual(cachePass.status, DEBUG_GATE_STATUS.PASSED);
+    assert.strictEqual(cachePass.benchmarkMetrics.after.contextCachingSupported, true);
+    assert.strictEqual(cachePass.stagedConfigPatch.envVar, 'GENERAL_FLASH_MODEL');
+
+    // 4. Standalone runTechRadarSweep export + Cloud Scheduler POST /api/v2/swarm/tick/tech-radar integration
+    const store = createInMemorySwarmStore();
+    const orch = createSwarmOrchestrator({ store });
+    const app = createHttpAppAdapter();
+    const token = 'rhive_radar_sched_token_999';
+
+    const wiredRadar = createTechRadarAgent({
+      store,
+      orchestrator: orch,
+      feeds: [],
+      fetchFn: async () =>
+        makeMockResponse({
+          models: [
+            {
+              name: 'models/gemini-4-transcribe-live',
+              supportedGenerationMethods: ['bidiGenerateContent']
+            }
+          ]
+        }),
+      sandboxProbes: {
+        liveSttProbe: async () => ({
+          handshakeOk: true,
+          framesSent: 20,
+          transcript: 'RHIVE Construction emergency leak repair',
+          wordErrorRate: 0.04,
+          qualityScore: 0.96,
+          latencyMs: 225
+        })
+      },
+      chatDispatcher: async () => ({ dispatched: true, channel: OMNI_SWARM_SPACE })
+    });
+
+    mountSwarmRoutes(app, {
+      orchestrator: orch,
+      schedulerToken: token,
+      techRadar: wiredRadar
+    });
+
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const tickRes = await httpJsonRequest(server, 'POST', '/api/v2/swarm/tick/tech-radar', {
+        headers: { 'x-rhive-scheduler-token': token },
+        body: {}
+      });
+      assert.strictEqual(tickRes.status, 200);
+      assert.strictEqual(tickRes.data.executed, true);
+      assert.strictEqual(tickRes.data.result.verifiedModelUpgradeCount, 1);
+      assert.strictEqual(tickRes.data.result.blockedModelCandidateCount, 0);
+
+      // Verify standalone runTechRadarSweep helper works cleanly offline too
+      const standalone = await runTechRadarSweep({
+        feeds: [],
+        fetchFn: async () => makeMockResponse({ models: [] }),
+        chatDispatcher: async () => ({ dispatched: false })
+      });
+      assert.strictEqual(standalone.ok, true);
+      assert.strictEqual(standalone.verifiedModelUpgradeCount, 0);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   console.log('======================================================================');

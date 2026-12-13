@@ -5,9 +5,9 @@
   "invariants": [
     {
       "id": "I-01",
-      "name": "First-Name Spelling Gate & Pause",
-      "anchor": "server.js#AGENT_PROFILES.intake (Rule 5 & 8)",
-      "mustRule": "Whenever caller provides a first name, Honey must verify spelling (\"Is that spelled ...?\") and wait for confirmation before asking the street address.",
+      "name": "First-Name Spelling Gate & Hard Pause",
+      "anchor": "prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake (Rule 5 & 8)",
+      "mustRule": "Whenever caller provides a first name, Honey must verify spelling (\"Is that spelled ...?\") and STOP speaking to wait for confirmation before explaining the aerial quote process or asking the street address — NEVER bundle name spelling with aerial walkthrough or street address in the same turn.",
       "failureCluster": "SKIPPED_NAME_SPELLING_GATE"
     },
     {
@@ -84,14 +84,14 @@
       "id": "I-12",
       "name": "Sub-20-Word Turn Economy, 1 Question/Turn & Farewell Barge-In Safety",
       "anchor": "server.js#CallSession.handleInboundAudio & Rule 5",
-      "mustRule": "Target 10-20 words per turn, strictly ONE question per turn, wait 1500ms buffer drain on farewell, and immediately abort hangup if caller speaks during farewell.",
+      "mustRule": "Target 10-20 words per turn, strictly ONE question per turn (never >=2 question marks or name-spelling bundled with aerial walkthrough/street address in one turn), wait 1500ms buffer drain on farewell, and immediately abort hangup if caller speaks during farewell.",
       "failureCluster": "MULTI_QUESTION_BUNDLING"
     },
     {
       "id": "I-13",
-      "name": "Exact \"R-hive\" / \"R-hive's\" IPA (/ˈɑɹˌhaɪvz/) & \"AI Roof Specialist\" Title Lock",
+      "name": "Exact \"R Hive\" / \"R Hive's\" IPA (/ˈɑɹˌhaɪvz/) & \"AI Roof Specialist\" Title Lock",
       "anchor": "server.js#DYNAMIC_GREETINGS & services/roofingLexicon.js",
-      "mustRule": "Honey spoken prompts must render as \"R-hive\" / \"R-hive's\" anchored by IPA (/ˈɑɹˌhaɪv/, /ˈɑɹˌhaɪvz/) + en-US (never pronounced \"rive\", \"ry-hive\", \"re-hive\", or \"archive\"), use official title \"AI Roof Specialist\" (never \"AI Roofing Specialist\" or \"concierge\"), never say \"happy to help\", and never emit raw SSML <break> tags.",
+      "mustRule": "Honey spoken prompts must render as \"R Hive\" / \"R Hive's\" anchored by IPA (/ˈɑɹˌhaɪv/, /ˈɑɹˌhaɪvz/) + en-US (never pronounced \"rive\", \"ry-hive\", \"re-hive\", or \"archive\"), use official title \"AI Roof Specialist\" (never \"AI Roofing Specialist\" or \"concierge\"), never say \"happy to help\", and never emit raw SSML <break> tags.",
       "failureCluster": "BRAND_PHONETIC_OR_CLICHE_DRIFT"
     },
     {
@@ -133,14 +133,14 @@
       "id": "I-19",
       "name": "Upfront Consultative Aerial Walkthrough & Golden Circle Roadmap",
       "anchor": "prompts/honeyIntake.js & server.js#AGENT_PROFILES.intake",
-      "mustRule": "Before jumping into triage questions on a residential quote call, Honey must warmly explain R-hive's free remote high-definition aerial quote process and match the caller's Omni-Bird communication style without sounding robotic.",
+      "mustRule": "Before jumping into triage questions on a residential quote call, Honey must warmly explain RHIVE's free remote high-definition aerial quote process and match the caller's Omni-Bird communication style without sounding robotic.",
       "failureCluster": "MISSING_AERIAL_WALKTHROUGH_OR_COLD_ROBOTIC_TONE"
     },
     {
       "id": "I-20",
-      "name": "Zero Duplicate Triage Questions & Call-Wide Answered-Slot Memory",
+      "name": "Complete MeasureCall Slot Coverage, Zero Duplicate Triage & Varied Acknowledgments",
       "anchor": "prompts/honeyIntake.js & services/aquaGoldfishLoop.js",
-      "mustRule": "Honey must never ask the same triage or qualification question twice (e.g. repeating storm/damage or active leak after the homeowner already answered), and must ask ice dams and DISC priority cleanly without skipping unasked slots.",
+      "mustRule": "Honey must never ask the same triage or qualification question twice, must cover every mandatory MeasureCall slot on completed residential replacement quote calls (triage, solar, skylights, layers, airflow/soffit, gutters, ice dams, priority, and email without skipping ice dams or email), and must vary acknowledgments rather than repeating \"Got it\" 3 or more times.",
       "failureCluster": "DUPLICATE_TRIAGE_OR_FORGOTTEN_CALLER_CONTEXT"
     },
     {
@@ -152,9 +152,9 @@
     },
     {
       "id": "I-22",
-      "name": "Anti-Filler Name Capture, Clear 15-Min Phone Call Framing & Frustration Recovery",
-      "anchor": "server.js#handleGeminiMessage, schedule_callback & prompts/honeyIntake.js",
-      "mustRule": "Never capture filler phrases like \"This is\" as a caller name, always allow corrected caller names to overwrite regex guesses, never book a callback silently without stating it is a 15-minute phone call, and recover warmly if the caller expresses frustration.",
+      "name": "Anti-Filler Name Capture, Clear 15-Min Phone Call Framing & Caller Coaching/Frustration Recovery",
+      "anchor": "server.js#handleGeminiMessage, schedule_callback & services/omniBirdProfiler.js",
+      "mustRule": "Never capture filler phrases like \"This is\" as a caller name, always allow corrected caller names to overwrite regex guesses, never book a callback silently without stating it is a 15-minute phone call, and flag/recover warmly whenever a caller expresses frustration or coaches Honey's pacing (e.g. \"ask a question and then wait\", \"wait for me to respond\", \"did you get that right\").",
       "failureCluster": "NAME_CAPTURE_GLITCH_OR_SURPRISE_CALLBACK"
     },
     {
@@ -163,6 +163,20 @@
       "anchor": "src/voice/zeroTaxRecorder.js, services/omniBirdProfiler.js & src/routes/swarmRoutes.js",
       "mustRule": "ZeroTaxCallRecorder must silence-pad outbound WAV tracks to stay synchronized with inbound caller audio, post-call APIs must attach real measured Omni-Bird/QCI sentiment (zero hardcoded 0.94 or Chad fallbacks), and daily MAPE-K/nightly sweeps must ingest live 24h calls and Drive WAVs.",
       "failureCluster": "RECORDER_DESYNC_OR_OPTIMIZATION_LOOP_BLIND_SPOT"
+    },
+    {
+      "id": "I-24",
+      "name": "Mandatory Voice Email Capture Gate on Residential Quotes",
+      "anchor": "prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js",
+      "mustRule": "On every completed residential quote call (duration >=45s or >=5 caller turns, excluding transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller's email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing.",
+      "failureCluster": "MISSING_VOICE_EMAIL_CAPTURE"
+    },
+    {
+      "id": "I-25",
+      "name": "Post-Call Metadata Integrity & Zero-PII/Markdown-Leak suggested_sms Guard",
+      "anchor": "server.js#archiveCallToPhoneFolder, /api/mobile/calls & services/aquaGoldfishLoop.js",
+      "mustRule": "Post-call persistence must save the verified caller name and street address (never degrading to \"Guest Caller\" or \"Salt Lake Valley, UT\"), and customer-facing suggested_sms must stay <=320 chars of clean plain text with zero Markdown (###, **), Drive URLs, or internal psychometrics (DISC, Omni-Bird, QCI, Owl/Eagle, Parrot, Dove).",
+      "failureCluster": "POST_CALL_METADATA_OR_SMS_LEAK"
     }
   ]
 }

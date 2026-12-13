@@ -52,7 +52,7 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const defaultVipDirectory = require('../../services/vipDirectory');
 const { AQUA_MUST_INVARIANTS } = require('../../services/aquaGoldfishLoop');
-const { normalizeRoofingTranscript } = require('../../services/roofingLexicon');
+const { normalizeRoofingTranscript, RHIVE_CUSTOM_VOCABULARY } = require('../../services/roofingLexicon');
 const {
   FALLBACK_AUDIT_MODEL,
   GOLDFISH_MODEL,
@@ -321,8 +321,19 @@ const dbTier = loadDefaultDbTier();
 const defaultGoogleContacts = loadDefaultGoogleContacts();
 
 const COPILOT_WS_PATH = '/ws/copilot';
+const LIVE_TRANSCRIBE_MODEL = process.env.LIVE_TRANSCRIBE_MODEL || 'gemini-transcribe-live-1';
+const LIVE_COACHING_MODEL = process.env.LIVE_COACHING_MODEL || 'gemini-3.8-flash';
+const LIVE_COACHING_THINKING_CONFIG = Object.freeze({ thinkingBudget: 0 });
 const DEFAULT_AUDIO_FLUSH_BYTES = 16000;
 const DEFAULT_HINT_COOLDOWN_MS = 45 * 1000;
+const DEFAULT_LIVE_STT_ROLLOVER_MS = 9 * 60 * 1000; // Proactive 9-min rollover (<10-min Gemini Live session cap)
+const DEFAULT_LIVE_STT_ROLLOVER_DRAIN_MS = 600;
+const DEFAULT_LIVE_STT_STOP_DRAIN_MS = 250;
+const DEFAULT_LIVE_STT_VAD_SILENCE_MS = 450;
+const DEFAULT_LIVE_STT_VAD_PREFIX_MS = 100;
+const MAX_LIVE_STT_PENDING_FRAMES = 64;
+const DEFAULT_DYNAMIC_COACHING_COOLDOWN_MS = 12 * 1000;
+const DEFAULT_DYNAMIC_COACHING_TIMEOUT_MS = 4500;
 const MAX_TRANSCRIPT_TURNS = 500;
 const MAX_AUDIO_BUFFER_BYTES = 256 * 1024;
 const COPILOT_SUBPROTOCOL = 'rhive-copilot-v1';
@@ -1218,7 +1229,7 @@ function detectObjectionHints({
 
 function buildHintCard(spec, { trigger, triggeredByTrack, nowMs = Date.now() }) {
   const id = `hint_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
-  return {
+  const card = {
     id,
     playbookId: spec.playbookId,
     category: spec.category,
@@ -1235,10 +1246,786 @@ function buildHintCard(spec, { trigger, triggeredByTrack, nowMs = Date.now() }) 
     acknowledged: false,
     triggeredAt: new Date(nowMs).toISOString()
   };
+  if (spec.source) card.source = spec.source;
+  if (spec.modelUsed) card.modelUsed = spec.modelUsed;
+  if (typeof spec.latencyMs === 'number') card.latencyMs = spec.latencyMs;
+  return card;
 }
 
 // ============================================================================
-// 6. OPTIONAL GEMINI FLASH AUDIO TRANSCRIPTION & LLM ENRICHMENT (CLEAN FALLBACK)
+// 6. GEMINI TRANSCRIBE LIVE 1 STREAMING STT, MU-LAW PCM16 DECODER & DYNAMIC COACHING
+// ============================================================================
+
+// Standard ITU-T G.711 mu-law -> signed 16-bit linear PCM lookup table
+const MULAW_TO_PCM16_TABLE = new Int16Array(256);
+for (let i = 0; i < 256; i++) {
+  const ulaw = ~i;
+  const sign = ulaw & 0x80;
+  const exponent = (ulaw & 0x70) >> 4;
+  const mantissa = ulaw & 0x0f;
+  const sample = (((mantissa << 3) + 0x84) << exponent) - 0x84;
+  MULAW_TO_PCM16_TABLE[i] = sign ? -sample : sample;
+}
+
+/**
+ * Decodes 8kHz G.711 mu-law telephony audio to signed 16-bit little-endian PCM.
+ * Defaults to 16kHz linear interpolation (`upsampleTo16k: true`) for optimal
+ * `gemini-transcribe-live-1` speech fidelity on PSTN failover streams.
+ */
+function decodeMuLawToPcm16(muLawBuf, { upsampleTo16k = true, gain = 1.0 } = {}) {
+  if (!muLawBuf || !Buffer.isBuffer(muLawBuf) || muLawBuf.length === 0) {
+    return Buffer.alloc(0);
+  }
+  const safeGain = Number.isFinite(gain) && gain > 0 ? gain : 1.0;
+
+  if (!upsampleTo16k) {
+    const out8k = Buffer.alloc(muLawBuf.length * 2);
+    for (let i = 0; i < muLawBuf.length; i++) {
+      let s = Math.round(MULAW_TO_PCM16_TABLE[muLawBuf[i]] * safeGain);
+      if (s > 32767) s = 32767;
+      else if (s < -32768) s = -32768;
+      out8k.writeInt16LE(s, i * 2);
+    }
+    return out8k;
+  }
+
+  const out16k = Buffer.alloc(muLawBuf.length * 4);
+  let prevSample = 0;
+  for (let i = 0; i < muLawBuf.length; i++) {
+    let curr = Math.round(MULAW_TO_PCM16_TABLE[muLawBuf[i]] * safeGain);
+    if (curr > 32767) curr = 32767;
+    else if (curr < -32768) curr = -32768;
+    const interp = (prevSample + curr) >> 1;
+    out16k.writeInt16LE(interp, i * 4);
+    out16k.writeInt16LE(curr, i * 4 + 2);
+    prevSample = curr;
+  }
+  return out16k;
+}
+
+/**
+ * Determines whether an incoming audio frame can be streamed continuously to
+ * `gemini-transcribe-live-1` (PCM16 at 16kHz/8kHz or G.711 mu-law decoded to PCM16)
+ * vs buffered through `transcribeBufferedAudioWithGemini` (WebM/Opus/Ogg/MP4).
+ */
+function parseLiveAudioFormat(mimeType = '', { encoding = null, sampleRate = null } = {}) {
+  const rawMime = String(mimeType || '').trim().toLowerCase();
+  const rawEnc = String(encoding || '').trim().toLowerCase();
+
+  const isMuLawMime = /^audio\/(basic|mulaw|x-mulaw|ulaw|pcmu|g711)/i.test(rawMime);
+  const isMuLawEnc = rawEnc === 'mulaw' || rawEnc === 'ulaw' || rawEnc === 'pcmu' || rawEnc === 'g711';
+  if (isMuLawMime || isMuLawEnc) {
+    return {
+      streamable: true,
+      isMuLaw: true,
+      inputRate: 8000,
+      liveMimeType: 'audio/pcm;rate=16000'
+    };
+  }
+
+  const isPcmMime = /^audio\/(pcm|l16)/i.test(rawMime);
+  const isPcmEnc = rawEnc === 'pcm16' || rawEnc === 'pcm' || rawEnc === 'linear16' || rawEnc === 'l16';
+  if (isPcmMime || (!rawMime && isPcmEnc)) {
+    const rateMatch = rawMime.match(/rate\s*=\s*(\d+)/i);
+    const parsedRate = rateMatch ? Number(rateMatch[1]) : Number(sampleRate);
+    const resolvedRate = Number.isFinite(parsedRate) && parsedRate >= 8000 && parsedRate <= 48000
+      ? Math.round(parsedRate)
+      : 16000;
+    return {
+      streamable: true,
+      isMuLaw: false,
+      inputRate: resolvedRate,
+      liveMimeType: `audio/pcm;rate=${resolvedRate}`
+    };
+  }
+
+  return {
+    streamable: false,
+    isMuLaw: false,
+    inputRate: null,
+    liveMimeType: null
+  };
+}
+
+function prepareLivePcmChunk(buffer, format) {
+  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0 || !format || !format.streamable) {
+    return null;
+  }
+  if (format.isMuLaw) {
+    return {
+      pcmBuffer: decodeMuLawToPcm16(buffer, { upsampleTo16k: true, gain: 1.0 }),
+      liveMimeType: 'audio/pcm;rate=16000'
+    };
+  }
+  return {
+    pcmBuffer: buffer,
+    liveMimeType: format.liveMimeType || 'audio/pcm;rate=16000'
+  };
+}
+
+/**
+ * Builds `gemini-transcribe-live-1` Live API setup config.
+ * Empirically verified on Gemini Developer API:
+ * - NEVER passes `languageCodes` (throws "languageCodes parameter is not supported in Gemini API.").
+ * - Passes `customVocabulary` + `mode: 'SMART'` + fast VAD (`silenceDurationMs: 450`) in extended mode;
+ *   automatically falls back to minimal `{ responseModalities: ['TEXT'], inputAudioTranscription: {} }`
+ *   if an endpoint rejects extended fields.
+ */
+function buildLiveTranscribeConfig({
+  useExtendedConfig = true,
+  customVocabulary = RHIVE_CUSTOM_VOCABULARY,
+  transcriptionMode = 'SMART',
+  vadSilenceDurationMs = DEFAULT_LIVE_STT_VAD_SILENCE_MS,
+  vadPrefixPaddingMs = DEFAULT_LIVE_STT_VAD_PREFIX_MS
+} = {}) {
+  if (!useExtendedConfig) {
+    return {
+      responseModalities: ['TEXT'],
+      inputAudioTranscription: {}
+    };
+  }
+
+  const inputAudioTranscription = {};
+  if (Array.isArray(customVocabulary) && customVocabulary.length > 0) {
+    inputAudioTranscription.customVocabulary = [...customVocabulary];
+  }
+  if (transcriptionMode === 'SMART' || transcriptionMode === 'VERBATIM') {
+    inputAudioTranscription.mode = transcriptionMode;
+  }
+
+  const config = {
+    responseModalities: ['TEXT'],
+    inputAudioTranscription
+  };
+
+  if (Number.isFinite(vadSilenceDurationMs) && vadSilenceDurationMs > 0) {
+    config.realtimeInputConfig = {
+      automaticActivityDetection: {
+        disabled: false,
+        prefixPaddingMs: Number.isFinite(vadPrefixPaddingMs) && vadPrefixPaddingMs >= 0 ? vadPrefixPaddingMs : DEFAULT_LIVE_STT_VAD_PREFIX_MS,
+        silenceDurationMs: vadSilenceDurationMs
+      }
+    };
+  }
+
+  return config;
+}
+
+/**
+ * Persistent per-track `gemini-transcribe-live-1` streaming session manager.
+ * - Zero-drop bounded frame queue during initial handshake (~90ms)
+ * - Emits low-latency interim captions (`interimInputTranscription`) and finalized
+ *   utterances (`inputTranscription`)
+ * - Proactive 9-minute make-before-break seamless session rollover (under the 10-min cap)
+ *   plus reactive rollover on server `goAway`
+ * - Clean `audioStreamEnd` drain & shutdown on call stop/close
+ */
+class LiveTrackTranscriber {
+  constructor({
+    track,
+    speaker,
+    aiClient,
+    model = LIVE_TRANSCRIBE_MODEL,
+    rolloverMs = DEFAULT_LIVE_STT_ROLLOVER_MS,
+    rolloverDrainMs = DEFAULT_LIVE_STT_ROLLOVER_DRAIN_MS,
+    stopDrainMs = DEFAULT_LIVE_STT_STOP_DRAIN_MS,
+    customVocabulary = RHIVE_CUSTOM_VOCABULARY,
+    transcriptionMode = 'SMART',
+    vadSilenceDurationMs = DEFAULT_LIVE_STT_VAD_SILENCE_MS,
+    vadPrefixPaddingMs = DEFAULT_LIVE_STT_VAD_PREFIX_MS,
+    onInterim = null,
+    onFinal = null,
+    onRollover = null,
+    onDegraded = null,
+    logger = console
+  }) {
+    this.track = track;
+    this.speaker = speaker || (track === 'mixed' ? 'caller' : track);
+    this.aiClient = aiClient;
+    this.model = model || LIVE_TRANSCRIBE_MODEL;
+    this.rolloverMs = rolloverMs;
+    this.rolloverDrainMs = rolloverDrainMs;
+    this.stopDrainMs = stopDrainMs;
+    this.customVocabulary = customVocabulary;
+    this.transcriptionMode = transcriptionMode;
+    this.vadSilenceDurationMs = vadSilenceDurationMs;
+    this.vadPrefixPaddingMs = vadPrefixPaddingMs;
+    this.onInterim = typeof onInterim === 'function' ? onInterim : null;
+    this.onFinal = typeof onFinal === 'function' ? onFinal : null;
+    this.onRollover = typeof onRollover === 'function' ? onRollover : null;
+    this.onDegraded = typeof onDegraded === 'function' ? onDegraded : null;
+    this.logger = logger || console;
+
+    this.activeSession = null;
+    this.activeGeneration = 0;
+    this.connectingPromise = null;
+    this.rollingOver = false;
+    this.draining = false;
+    this.closed = false;
+    this.degraded = false;
+    this.usedMinimalConfig = false;
+
+    this.pendingFrames = [];
+    this.rolloverTimer = null;
+    this.drainTimers = [];
+    this.drainingSessions = [];
+    this.inFlightFinalPromises = [];
+
+    this.currentUtteranceId = null;
+    this.lastInterimText = '';
+    this.lastFinalText = '';
+    this.lastFinalAtMs = 0;
+    this.framesStreamed = 0;
+    this.rolloverCount = 0;
+    this.hasUnfinalizedAudio = false;
+  }
+
+  _clearRolloverTimer() {
+    if (this.rolloverTimer) {
+      clearTimeout(this.rolloverTimer);
+      this.rolloverTimer = null;
+    }
+  }
+
+  _clearDrainTimers() {
+    for (const t of this.drainTimers) {
+      clearTimeout(t);
+    }
+    this.drainTimers = [];
+    for (const s of this.drainingSessions) {
+      try { s.close(); } catch (_) {}
+    }
+    this.drainingSessions = [];
+  }
+
+  _scheduleRollover() {
+    this._clearRolloverTimer();
+    if (this.closed || this.draining || !Number.isFinite(this.rolloverMs) || this.rolloverMs <= 0) {
+      return;
+    }
+    this.rolloverTimer = setTimeout(() => {
+      this.rollover('scheduled_9m_cap').catch((err) => {
+        if (this.logger && typeof this.logger.warn === 'function') {
+          this.logger.warn(`[LiveTrackTranscriber:${this.track}] Rollover warning:`, err.message);
+        }
+      });
+    }, this.rolloverMs);
+    if (typeof this.rolloverTimer.unref === 'function') {
+      this.rolloverTimer.unref();
+    }
+  }
+
+  _handleServerMessage(msg, generation) {
+    if (this.closed || !msg || typeof msg !== 'object') return;
+
+    // Reactive rollover if Gemini signals approaching session limit
+    if (msg.goAway && generation === this.activeGeneration && !this.draining && !this.rollingOver) {
+      this.rollover('server_go_away').catch(() => {});
+    }
+
+    const sc = msg.serverContent;
+    if (!sc || typeof sc !== 'object') return;
+
+    // 1. Interim live captions (active generation only so draining old session never clobbers new captions)
+    const interimObj = sc.interimInputTranscription;
+    if (generation === this.activeGeneration && interimObj && typeof interimObj.text === 'string') {
+      const normalizedInterim = normalizeRoofingTranscript(interimObj.text).trim();
+      if (normalizedInterim && normalizedInterim !== this.lastInterimText) {
+        if (!this.currentUtteranceId) {
+          this.currentUtteranceId = `utt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        }
+        this.lastInterimText = normalizedInterim;
+        if (this.onInterim) {
+          try {
+            this.onInterim({
+              utteranceId: this.currentUtteranceId,
+              track: this.track,
+              speaker: this.speaker,
+              text: normalizedInterim,
+              rawText: interimObj.text,
+              languageCode: interimObj.languageCode || null,
+              model: this.model
+            });
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 2. Finalized utterance (accepted from both active session and draining old session during rollover)
+    const finalObj = sc.inputTranscription;
+    if (finalObj && typeof finalObj.text === 'string') {
+      const normalizedFinal = normalizeRoofingTranscript(finalObj.text).trim();
+      if (!normalizedFinal) return;
+
+      const nowMs = Date.now();
+      // Guard against duplicate delivery across a rollover boundary within 500ms
+      if (normalizedFinal === this.lastFinalText && (nowMs - this.lastFinalAtMs) < 500) {
+        return;
+      }
+
+      this.lastFinalText = normalizedFinal;
+      this.lastFinalAtMs = nowMs;
+      if (generation === this.activeGeneration) {
+        this.lastInterimText = '';
+        this.currentUtteranceId = null;
+        this.hasUnfinalizedAudio = false;
+      }
+
+      if (this.onFinal) {
+        const finalPromise = Promise.resolve(
+          this.onFinal({
+            track: this.track,
+            speaker: this.speaker,
+            text: normalizedFinal,
+            rawText: finalObj.text,
+            languageCode: finalObj.languageCode || null,
+            model: this.model
+          })
+        ).catch((err) => {
+          if (this.logger && typeof this.logger.warn === 'function') {
+            this.logger.warn(`[LiveTrackTranscriber:${this.track}] onFinal error:`, err.message);
+          }
+        }).finally(() => {
+          const idx = this.inFlightFinalPromises.indexOf(finalPromise);
+          if (idx !== -1) this.inFlightFinalPromises.splice(idx, 1);
+        });
+        this.inFlightFinalPromises.push(finalPromise);
+      }
+    }
+  }
+
+  async _openLiveSession(generation) {
+    const callbacks = {
+      onopen: () => {},
+      onmessage: (msg) => this._handleServerMessage(msg, generation),
+      onerror: (err) => {
+        if (generation !== this.activeGeneration || this.closed || this.draining) return;
+        if (this.logger && typeof this.logger.warn === 'function') {
+          this.logger.warn(`[LiveTrackTranscriber:${this.track}] Live API error:`, (err && err.message) || String(err));
+        }
+      },
+      onclose: () => {
+        // Ignore close events for already-superseded generations or intentional shutdown
+        if (generation !== this.activeGeneration || this.closed || this.draining || this.rollingOver) {
+          return;
+        }
+        this.activeSession = null;
+        this._clearRolloverTimer();
+      }
+    };
+
+    const primaryConfig = buildLiveTranscribeConfig({
+      useExtendedConfig: !this.usedMinimalConfig,
+      customVocabulary: this.customVocabulary,
+      transcriptionMode: this.transcriptionMode,
+      vadSilenceDurationMs: this.vadSilenceDurationMs,
+      vadPrefixPaddingMs: this.vadPrefixPaddingMs
+    });
+
+    try {
+      return await this.aiClient.live.connect({
+        model: this.model,
+        config: primaryConfig,
+        callbacks
+      });
+    } catch (primaryErr) {
+      if (this.usedMinimalConfig) {
+        throw primaryErr;
+      }
+      // Graceful Developer API fallback: retry once with minimal supported config
+      this.usedMinimalConfig = true;
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(
+          `[LiveTrackTranscriber:${this.track}] Extended inputAudioTranscription config rejected (${primaryErr.message}); retrying with minimal config.`
+        );
+      }
+      return await this.aiClient.live.connect({
+        model: this.model,
+        config: buildLiveTranscribeConfig({ useExtendedConfig: false }),
+        callbacks
+      });
+    }
+  }
+
+  _sendFrameToSession(session, { pcmBuffer, liveMimeType, forceFlush = false }) {
+    if (!session || typeof session.sendRealtimeInput !== 'function') return false;
+    session.sendRealtimeInput({
+      audio: {
+        mimeType: liveMimeType,
+        data: pcmBuffer.toString('base64')
+      }
+    });
+    this.framesStreamed += 1;
+    this.hasUnfinalizedAudio = true;
+    if (forceFlush) {
+      try {
+        session.sendRealtimeInput({ audioStreamEnd: true });
+        this.hasUnfinalizedAudio = false;
+      } catch (_) {}
+    }
+    return true;
+  }
+
+  async ensureConnected() {
+    if (this.closed || this.draining || this.degraded) return false;
+    if (this.activeSession) return true;
+    if (this.connectingPromise) return await this.connectingPromise;
+
+    this.connectingPromise = (async () => {
+      const nextGen = this.activeGeneration + 1;
+      try {
+        const session = await this._openLiveSession(nextGen);
+        if (this.closed || this.draining) {
+          try { session.close(); } catch (_) {}
+          return false;
+        }
+        this.activeGeneration = nextGen;
+        this.activeSession = session;
+        this._scheduleRollover();
+
+        // Flush any buffered frames captured during handshake
+        const queued = this.pendingFrames.splice(0, this.pendingFrames.length);
+        for (const frame of queued) {
+          if (!this.activeSession || this.closed || this.draining) break;
+          try {
+            this._sendFrameToSession(this.activeSession, frame);
+          } catch (_) {}
+        }
+        return true;
+      } catch (err) {
+        this.degraded = true;
+        this.pendingFrames = [];
+        if (this.logger && typeof this.logger.warn === 'function') {
+          this.logger.warn(`[LiveTrackTranscriber:${this.track}] Live STT connect failed; degrading to fallback:`, err.message);
+        }
+        if (this.onDegraded) {
+          try { this.onDegraded(err); } catch (_) {}
+        }
+        return false;
+      } finally {
+        this.connectingPromise = null;
+      }
+    })();
+
+    return await this.connectingPromise;
+  }
+
+  async sendAudio({ pcmBuffer, liveMimeType, forceFlush = false }) {
+    if (this.closed || this.draining || this.degraded) return false;
+    if (!pcmBuffer || !Buffer.isBuffer(pcmBuffer) || pcmBuffer.length === 0) return false;
+
+    if (!this.activeSession) {
+      if (this.pendingFrames.length >= MAX_LIVE_STT_PENDING_FRAMES) {
+        this.pendingFrames.shift();
+      }
+      this.pendingFrames.push({ pcmBuffer, liveMimeType, forceFlush });
+      return await this.ensureConnected();
+    }
+
+    try {
+      return this._sendFrameToSession(this.activeSession, { pcmBuffer, liveMimeType, forceFlush });
+    } catch (err) {
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(`[LiveTrackTranscriber:${this.track}] sendRealtimeInput error:`, err.message);
+      }
+      this.activeSession = null;
+      this._clearRolloverTimer();
+      return false;
+    }
+  }
+
+  /**
+   * Proactive make-before-break seamless rollover (default 9 minutes, under the 10-minute cap).
+   * Opens the replacement session BEFORE closing the outgoing session so zero audio frames drop.
+   */
+  async rollover(reason = 'scheduled_9m_cap') {
+    if (this.closed || this.draining || this.degraded || this.rollingOver || !this.activeSession) {
+      return false;
+    }
+    this.rollingOver = true;
+    this._clearRolloverTimer();
+
+    const oldSession = this.activeSession;
+    const nextGen = this.activeGeneration + 1;
+
+    try {
+      const nextSession = await this._openLiveSession(nextGen);
+      if (this.closed || this.draining) {
+        try { nextSession.close(); } catch (_) {}
+        return false;
+      }
+
+      // Atomic swap so incoming PCM frames immediately stream to the new session
+      this.activeGeneration = nextGen;
+      this.activeSession = nextSession;
+      this.rolloverCount += 1;
+      this._scheduleRollover();
+
+      if (this.onRollover) {
+        try {
+          this.onRollover({
+            track: this.track,
+            reason,
+            rolloverCount: this.rolloverCount,
+            generation: nextGen,
+            model: this.model
+          });
+        } catch (_) {}
+      }
+
+      // Flush trailing speech on outgoing session, wait briefly for finalization, then close
+      try {
+        if (typeof oldSession.sendRealtimeInput === 'function') {
+          oldSession.sendRealtimeInput({ audioStreamEnd: true });
+        }
+      } catch (_) {}
+
+      const drainMs = Number.isFinite(this.rolloverDrainMs) && this.rolloverDrainMs > 0 ? this.rolloverDrainMs : 0;
+      if (drainMs === 0) {
+        try { oldSession.close(); } catch (_) {}
+      } else {
+        this.drainingSessions.push(oldSession);
+        const timer = setTimeout(() => {
+          const sIdx = this.drainingSessions.indexOf(oldSession);
+          if (sIdx !== -1) this.drainingSessions.splice(sIdx, 1);
+          const tIdx = this.drainTimers.indexOf(timer);
+          if (tIdx !== -1) this.drainTimers.splice(tIdx, 1);
+          try { oldSession.close(); } catch (_) {}
+        }, drainMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        this.drainTimers.push(timer);
+      }
+
+      return true;
+    } catch (err) {
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(`[LiveTrackTranscriber:${this.track}] Seamless rollover failed; retaining active session:`, err.message);
+      }
+      return false;
+    } finally {
+      this.rollingOver = false;
+    }
+  }
+
+  async stopAndClose() {
+    if (this.closed) {
+      return { trailingInterimText: '', framesStreamed: this.framesStreamed, rolloverCount: this.rolloverCount };
+    }
+    this.draining = true;
+    this._clearRolloverTimer();
+    this.pendingFrames = [];
+
+    if (this.connectingPromise) {
+      await this.connectingPromise.catch(() => {});
+    }
+
+    const sess = this.activeSession;
+    this.activeSession = null;
+
+    if (sess) {
+      if (this.hasUnfinalizedAudio && typeof sess.sendRealtimeInput === 'function') {
+        try {
+          sess.sendRealtimeInput({ audioStreamEnd: true });
+        } catch (_) {}
+        const drainMs = Number.isFinite(this.stopDrainMs) && this.stopDrainMs > 0 ? this.stopDrainMs : 0;
+        if (drainMs > 0) {
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, drainMs);
+            if (typeof t.unref === 'function') t.unref();
+          });
+        }
+      }
+      try { sess.close(); } catch (_) {}
+    }
+
+    this.closed = true;
+    this._clearDrainTimers();
+    if (this.inFlightFinalPromises.length > 0) {
+      await Promise.allSettled([...this.inFlightFinalPromises]);
+    }
+
+    const trailingInterimText = this.lastInterimText && this.lastInterimText !== this.lastFinalText
+      ? this.lastInterimText
+      : '';
+    this.lastInterimText = '';
+    this.currentUtteranceId = null;
+
+    return {
+      trailingInterimText,
+      framesStreamed: this.framesStreamed,
+      rolloverCount: this.rolloverCount
+    };
+  }
+}
+
+// ============================================================================
+// 6B. FAST SILENT DYNAMIC AI COACHING ENGINE (NUANCED CALLER QUESTIONS)
+// ============================================================================
+
+const NUANCED_COACHING_CUE_REGEX = /(\?|\b(?:how|what|why|when|where|can\s+you|do\s+you|will\s+you|could\s+you|is\s+there|does\s+it|warranty|solar|skylight|financing|payment|monthly|permit|hoa|timeline|schedule|how\s+long|metal\s+roof|flat\s+roof|tpo|epdm|commercial|repair|patch|ventilation|ridge\s+vent|soffit|fascia|ice\s+dam|snow\s+load|attic|chimney|flashing|valley|layer|tear[\s-]*off|disposal|magnet|nails|crew|subcontractor|licensed|insured|reference|review|worried|concern|unsure|hesitant|compare|difference|transferable|workmanship)\b)/i;
+
+function shouldTriggerDynamicCoaching(text = '') {
+  const clean = String(text || '').trim();
+  if (clean.length < 18) return false;
+  const wordCount = clean.split(/\s+/).filter(Boolean).length;
+  if (wordCount < 4) return false;
+  return NUANCED_COACHING_CUE_REGEX.test(clean);
+}
+
+/**
+ * Generates a fast, strictly SILENT (`silentOnly: true`, `neverSpeakAloud: true`)
+ * dynamic AI coaching hint when a caller raises a nuanced roofing question not matched
+ * by static deterministic regex playbooks.
+ * Benchmark-verified optimal config: `gemini-3.8-flash` + `thinkingConfig: { thinkingBudget: 0 }`.
+ */
+async function generateDynamicCoachingHint({
+  aiClient = null,
+  callerText = '',
+  recentTurns = [],
+  dossier = null,
+  model = LIVE_COACHING_MODEL,
+  thinkingConfig = LIVE_COACHING_THINKING_CONFIG,
+  timeoutMs = DEFAULT_DYNAMIC_COACHING_TIMEOUT_MS,
+  logger = null
+} = {}) {
+  const cleanCallerText = normalizeRoofingTranscript(String(callerText || '')).trim();
+  if (!cleanCallerText || !aiClient || !aiClient.models || typeof aiClient.models.generateContent !== 'function') {
+    return null;
+  }
+
+  const startedAtMs = Date.now();
+  const compactRecent = (recentTurns || [])
+    .slice(-6)
+    .map((t) => `[${String(t.speaker || 'caller').toUpperCase()}]: ${t.text}`)
+    .join('\n');
+
+  const prompt = `You are RHIVE Construction's silent real-time sales co-pilot whispering a 1-sentence coaching card on screen for the human roofing specialist (REP EYES ONLY).
+Caller DISC Profile: ${dossier?.discProfile || 'S'}
+Wasatch Front Context: ${dossier?.wasatchCity ? `${dossier.wasatchCity}, UT` : 'Utah Wasatch Front'}${Array.isArray(dossier?.stormNotes) && dossier.stormNotes.length ? ` | Notes: ${dossier.stormNotes[0]}` : ''}
+Recent Turns:
+${compactRecent || `[CALLER]: ${cleanCallerText}`}
+Latest Caller Utterance: "${cleanCallerText}"
+
+STRICT RHIVE 18-INVARIANT GUARDRAILS (VIOLATION = INSTANT REJECTION):
+- NEVER use banned words: "help", "helping", "happy to", "VIP", "VIP protocol", "fast-pass", "concierge", "AI Roofing Specialist".
+- NEVER mention "$78" or per-sheet slat board dollar amounts aloud (I-05).
+- NEVER ask preferred shingle material (I-07; baseline is commercial-grade Owens Corning Duration w/ SureNail 130 MPH; optional Class 4 Duration FLEX).
+- NEVER ask gutter linear footage (I-10; ask front, back, or all the way around).
+- Utah UPPA (I-09): NEVER negotiate insurance claims or waive deductibles; offer objective scope-of-work documentation.
+- Standard residential replacements use remote aerial scans (I-06); active leaks prioritize $150 credited tarp mobilization.
+- NEVER reveal CRM/Drive dossier details aloud (I-16).
+- Keep "script" natural, concise (1 crisp sentence <= 32 words), tailored to caller DISC profile.
+
+Return ONLY valid JSON:
+{
+  "shouldCoach": true or false,
+  "title": "Short 3-6 word rep card title",
+  "discTag": "D" | "I" | "S" | "C" | "UPPA",
+  "severity": "low" | "medium" | "high",
+  "coachingBullets": ["tactical rep bullet 1", "tactical rep bullet 2"],
+  "script": "1-sentence compliant spoken response for the rep",
+  "invariantIds": ["I-06"]
+}`;
+
+  const invokeModel = async (includeThinking) => {
+    const config = {
+      responseMimeType: 'application/json',
+      temperature: 0.2
+    };
+    if (includeThinking && thinkingConfig) {
+      config.thinkingConfig = thinkingConfig;
+    }
+    return await aiClient.models.generateContent({
+      model,
+      contents: prompt,
+      config
+    });
+  };
+
+  let timeoutTimer = null;
+  try {
+    const requestPromise = invokeModel(true).catch(async (err) => {
+      if (err && /thinkingConfig|thinkingBudget|thinking/i.test(String(err.message || ''))) {
+        return await invokeModel(false);
+      }
+      throw err;
+    });
+
+    const resp = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? await Promise.race([
+          requestPromise,
+          new Promise((_, reject) => {
+            timeoutTimer = setTimeout(() => reject(new Error('dynamic_coaching_timeout')), timeoutMs);
+            if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
+          })
+        ])
+      : await requestPromise;
+
+    const rawText = resp?.text || resp?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const parsed = safeJsonParse(String(rawText || '').trim());
+    if (!parsed || parsed.shouldCoach === false) {
+      return null;
+    }
+
+    const script = normalizeRoofingTranscript(String(parsed.script || '')).trim();
+    if (!script) return null;
+
+    // Hard 18-Invariant compliance gate: never surface a non-compliant AI script to the rep
+    const invCheck = validateHintInvariantCompliance(script);
+    if (!invCheck.compliant) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn('[CopilotStreamBridge DynamicCoaching] Blocked non-compliant AI script:', invCheck.violations);
+      }
+      return null;
+    }
+
+    const validDiscTags = ['D', 'I', 'S', 'C', 'UPPA'];
+    const validSeverities = ['low', 'medium', 'high', 'critical'];
+    const discTag = validDiscTags.includes(String(parsed.discTag || '').toUpperCase())
+      ? String(parsed.discTag).toUpperCase()
+      : (dossier?.discProfile || 'S');
+    const severity = validSeverities.includes(String(parsed.severity || '').toLowerCase())
+      ? String(parsed.severity).toLowerCase()
+      : 'medium';
+    const coachingBullets = Array.isArray(parsed.coachingBullets)
+      ? parsed.coachingBullets.map((b) => String(b || '').trim()).filter(Boolean).slice(0, 3)
+      : [];
+    const invariantIds = Array.isArray(parsed.invariantIds)
+      ? parsed.invariantIds.map((id) => String(id || '').trim()).filter((id) => /^I-\d{2}$/i.test(id))
+      : [];
+
+    return buildHintCard(
+      {
+        playbookId: 'dynamic_ai_coaching',
+        category: 'dynamic_ai_coaching',
+        title: String(parsed.title || 'Live AI Coaching Suggestion').trim().slice(0, 80),
+        discTag,
+        severity,
+        invariantIds,
+        coachingBullets,
+        script,
+        source: 'gemini_dynamic_coaching',
+        modelUsed: model,
+        latencyMs: Date.now() - startedAtMs
+      },
+      {
+        trigger: cleanCallerText.slice(0, 140),
+        triggeredByTrack: 'caller',
+        nowMs: Date.now()
+      }
+    );
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function' && err && err.message !== 'dynamic_coaching_timeout') {
+      logger.warn('[CopilotStreamBridge DynamicCoaching] Degraded silently:', err.message);
+    }
+    return null;
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
+}
+
+// ============================================================================
+// 6C. BUFFERED GEMINI FLASH AUDIO TRANSCRIPTION (WEBM/OPUS & TEST MOCK FALLBACK)
 // ============================================================================
 
 async function transcribeBufferedAudioWithGemini({
@@ -1275,7 +2062,7 @@ async function transcribeBufferedAudioWithGemini({
   }
 
   try {
-    const prompt = `Transcribe this short live phone call audio segment for R-HIVE Construction (CallSid: ${callSid}, Track: ${track}).
+    const prompt = `Transcribe this short live phone call audio segment for RHIVE Construction (CallSid: ${callSid}, Track: ${track}).
 Return ONLY valid JSON:
 {"text": "exact spoken words or empty string if silence/noise", "hasSpeech": true or false}
 Never invent roofing words not actually spoken.`;
@@ -1491,7 +2278,7 @@ async function analyzePostCallSession({
       .map((t) => `[${t.speaker.toUpperCase()}]: ${t.text}`)
       .join('\n');
 
-    const prompt = `Summarize this completed R-HIVE Construction sales/service phone call strictly from the transcript below (ZERO hallucinations, Invariant I-18).
+    const prompt = `Summarize this completed RHIVE Construction sales/service phone call strictly from the transcript below (ZERO hallucinations, Invariant I-18).
 Caller: ${dossier?.name || callerPhone || 'Unknown'}
 Address: ${dossier?.wasatchFrontAddress || 'Not specified'}
 Transcript:
@@ -1578,7 +2365,7 @@ function buildGuardedAutopilotDrafts({
         fromNumber: fromE164,
         contactName,
         callSid,
-        draftBody: `${greeting} this is R-HIVE Construction confirming your urgent leak stabilization request${propertyLabel}. Emergency tarp mobilization is $150 credited 100% toward permanent repair or covered under insurance mitigation in our experience. Reply CONFIRM to lock our next arrival window.`,
+        draftBody: `${greeting} this is RHIVE Construction confirming your urgent leak stabilization request${propertyLabel}. Emergency tarp mobilization is $150 credited 100% toward permanent repair or covered under insurance mitigation in our experience. Reply CONFIRM to lock our next arrival window.`,
         rationale: 'Post-call Guarded Autopilot SMS draft for active leak emergency stabilization (Invariant I-09 compliant).',
         confidence: 0.94,
         assignedToUid: assignedUid || authenticatedUid,
@@ -1599,7 +2386,7 @@ function buildGuardedAutopilotDrafts({
         fromNumber: fromE164,
         contactName,
         callSid,
-        draftBody: `${greeting} thank you for speaking with R-HIVE Construction${propertyLabel}. Per Utah UPPA standards, we are preparing your objective storm scope-of-work documentation so you can share clear findings directly with your adjuster. Reply with your preferred inspection window.`,
+        draftBody: `${greeting} thank you for speaking with RHIVE Construction${propertyLabel}. Per Utah UPPA standards, we are preparing your objective storm scope-of-work documentation so you can share clear findings directly with your adjuster. Reply with your preferred inspection window.`,
         rationale: 'Post-call Guarded Autopilot SMS draft for Utah UPPA storm/insurance inspection follow-up (Invariant I-09 compliant).',
         confidence: 0.92,
         assignedToUid: assignedUid || authenticatedUid,
@@ -1620,7 +2407,7 @@ function buildGuardedAutopilotDrafts({
         fromNumber: fromE164,
         contactName,
         callSid,
-        draftBody: `${greeting} thank you for talking with R-HIVE Construction${propertyLabel}. Here is access to the certified quote featuring our commercial-grade Owens Corning Duration SureNail baseline (plus optional Duration FLEX Class 4 hail armor): https://rhiveconstruction.com/quote`,
+        draftBody: `${greeting} thank you for talking with RHIVE Construction${propertyLabel}. Here is access to the certified quote featuring our commercial-grade Owens Corning Duration SureNail baseline (plus optional Duration FLEX Class 4 hail armor): https://rhiveconstruction.com/quote`,
         rationale: 'Post-call Guarded Autopilot certified quote link SMS draft (Invariants I-07 & I-11 compliant).',
         confidence: 0.91,
         assignedToUid: assignedUid || authenticatedUid,
@@ -1662,7 +2449,7 @@ function buildGuardedAutopilotDrafts({
         fromNumber: fromE164,
         contactName,
         callSid,
-        draftBody: `${greeting} thank you for connecting with R-HIVE Construction${propertyLabel}. We captured all your project details—reply right here anytime with photos or questions and our team will take care of next steps right away.`,
+        draftBody: `${greeting} thank you for connecting with RHIVE Construction${propertyLabel}. We captured all your project details—reply right here anytime with photos or questions and our team will take care of next steps right away.`,
         rationale: 'Post-call Guarded Autopilot personalized follow-up SMS recap.',
         confidence: 0.89,
         assignedToUid: assignedUid || authenticatedUid,
@@ -1718,7 +2505,11 @@ class CopilotSession {
       repFrames: 0,
       mixedFrames: 0,
       totalBytes: 0,
-      sttTranscriptions: 0
+      sttTranscriptions: 0,
+      liveStreamFrames: 0,
+      liveInterimEvents: 0,
+      liveRollovers: 0,
+      liveSttModel: null
     };
     this.audioBuffers = {
       caller: [],
@@ -1735,6 +2526,11 @@ class CopilotSession {
       rep: false,
       mixed: false
     };
+    this.liveTrackTranscribers = Object.create(null);
+    this.liveTrackDegraded = Object.create(null);
+    this.dynamicCoachingInFlight = false;
+    this.lastDynamicCoachingAtMs = 0;
+    this.pendingDynamicCoachingPromise = null;
 
     this.finalized = false;
     this.finalizingPromise = null;
@@ -1821,7 +2617,7 @@ class CopilotSession {
       ''
     ).trim() || null;
     this.direction = String(msg.direction || customParams.direction || 'inbound').trim();
-    this.clientType = String(msg.clientType || (isTwilioEnvelope ? 'twilio_failover' : 'web')).trim();
+    this.clientType = String(msg.clientType || msg.client || (isTwilioEnvelope ? 'twilio_failover' : 'web')).trim();
     this.mimeType = String(msg.mimeType || (isTwilioEnvelope ? 'audio/basic' : 'audio/webm')).trim();
     const incomingTokens = [];
     if (Array.isArray(msg.fcmTokens)) incomingTokens.push(...msg.fcmTokens);
@@ -1858,11 +2654,153 @@ class CopilotSession {
       sourceMode: this.sourceMode,
       zeroTax: isZeroTax,
       twilioMediaStreamCostUsd: isZeroTax ? 0 : null,
+      liveTranscribeModel: this.opts.liveTranscribeModel || LIVE_TRANSCRIBE_MODEL,
+      liveCoachingModel: this.opts.liveCoachingModel || LIVE_COACHING_MODEL,
       dossier: this.dossier,
       emittedAt: new Date().toISOString()
     });
 
     return this.dossier;
+  }
+
+  canUseLiveSttForFormat(format, track) {
+    if (!format || !format.streamable) return false;
+    if (this.opts.enableLiveStt === false) return false;
+    if (typeof this.opts.transcribeAudio === 'function') return false;
+    if (this.liveTrackDegraded[track]) return false;
+    const aiClient = this.opts.aiClient;
+    return Boolean(aiClient && aiClient.live && typeof aiClient.live.connect === 'function');
+  }
+
+  getOrCreateLiveTrackTranscriber(track) {
+    if (this.liveTrackTranscribers[track]) {
+      return this.liveTrackTranscribers[track];
+    }
+
+    const speaker = track === 'mixed' ? 'caller' : this.normalizeTrack(track);
+    const transcriber = new LiveTrackTranscriber({
+      track,
+      speaker,
+      aiClient: this.opts.aiClient,
+      model: this.opts.liveTranscribeModel || LIVE_TRANSCRIBE_MODEL,
+      rolloverMs: this.opts.liveSttRolloverMs ?? DEFAULT_LIVE_STT_ROLLOVER_MS,
+      rolloverDrainMs: this.opts.liveSttRolloverDrainMs ?? DEFAULT_LIVE_STT_ROLLOVER_DRAIN_MS,
+      stopDrainMs: this.opts.liveSttStopDrainMs ?? DEFAULT_LIVE_STT_STOP_DRAIN_MS,
+      customVocabulary: this.opts.customVocabulary || RHIVE_CUSTOM_VOCABULARY,
+      transcriptionMode: this.opts.liveTranscriptionMode || 'SMART',
+      vadSilenceDurationMs: this.opts.liveSttVadSilenceMs ?? DEFAULT_LIVE_STT_VAD_SILENCE_MS,
+      vadPrefixPaddingMs: this.opts.liveSttVadPrefixMs ?? DEFAULT_LIVE_STT_VAD_PREFIX_MS,
+      logger: this.opts.logger,
+      onInterim: (evt) => {
+        if (this.finalized) return;
+        this.audioStats.liveInterimEvents += 1;
+        const resolvedSpeaker = evt.speaker || speaker;
+        const speakerName = resolvedSpeaker === 'rep'
+          ? (this.authUser?.displayName || 'RHIVE Rep')
+          : ((this.dossier && this.dossier.name && this.dossier.name !== 'Unknown Caller') ? this.dossier.name : 'Caller');
+        const ts = new Date().toISOString();
+        this.sendJson({
+          type: 'transcript_interim',
+          event: 'transcript_interim',
+          callSid: this.callSid || this.sessionId,
+          isFinal: false,
+          track: resolvedSpeaker,
+          speaker: resolvedSpeaker,
+          speakerName,
+          text: evt.text,
+          languageCode: evt.languageCode || null,
+          model: evt.model,
+          timestamp: ts,
+          line: {
+            id: evt.utteranceId,
+            track: resolvedSpeaker,
+            speaker: resolvedSpeaker,
+            speakerName,
+            text: evt.text,
+            isFinal: false,
+            source: 'gemini_transcribe_live',
+            timestamp: ts
+          }
+        });
+      },
+      onFinal: async (evt) => {
+        this.audioStats.sttTranscriptions += 1;
+        await this.handleTranscriptTurn({
+          track: evt.speaker || speaker,
+          text: evt.text,
+          isFinal: true,
+          source: 'gemini_transcribe_live'
+        });
+      },
+      onRollover: (evt) => {
+        this.audioStats.liveRollovers += 1;
+        if (typeof this.opts.onLiveSttRollover === 'function') {
+          try { this.opts.onLiveSttRollover(evt, this); } catch (_) {}
+        }
+      },
+      onDegraded: () => {
+        this.liveTrackDegraded[track] = true;
+      }
+    });
+
+    this.liveTrackTranscribers[track] = transcriber;
+    this.audioStats.liveSttModel = transcriber.model;
+    return transcriber;
+  }
+
+  shouldRunDynamicCoaching(cleanText) {
+    if (this.finalized || this.opts.enableDynamicCoaching === false) return false;
+    const aiClient = this.opts.aiClient;
+    if (!aiClient || !aiClient.models || typeof aiClient.models.generateContent !== 'function') {
+      return false;
+    }
+    if (this.dynamicCoachingInFlight) return false;
+    const cooldownMs = this.opts.dynamicCoachingCooldownMs ?? DEFAULT_DYNAMIC_COACHING_COOLDOWN_MS;
+    if (Date.now() - this.lastDynamicCoachingAtMs < cooldownMs) return false;
+    return shouldTriggerDynamicCoaching(cleanText);
+  }
+
+  triggerDynamicCoachingNonBlocking(callerTurn) {
+    this.dynamicCoachingInFlight = true;
+    this.lastDynamicCoachingAtMs = Date.now();
+    const recentSnapshot = this.turns.slice(-6);
+
+    const task = (async () => {
+      try {
+        const hint = await generateDynamicCoachingHint({
+          aiClient: this.opts.aiClient,
+          callerText: callerTurn.text,
+          recentTurns: recentSnapshot,
+          dossier: this.dossier,
+          model: this.opts.liveCoachingModel || LIVE_COACHING_MODEL,
+          thinkingConfig: this.opts.liveCoachingThinkingConfig !== undefined
+            ? this.opts.liveCoachingThinkingConfig
+            : LIVE_COACHING_THINKING_CONFIG,
+          timeoutMs: this.opts.dynamicCoachingTimeoutMs ?? DEFAULT_DYNAMIC_COACHING_TIMEOUT_MS,
+          logger: this.opts.logger
+        });
+
+        if (!hint || this.finalized) return null;
+        this.hintsTriggered.push(hint);
+        this.sendJson({
+          type: 'copilot_hint',
+          event: 'copilot_hint',
+          callSid: this.callSid,
+          silentOnly: true,
+          neverSpeakAloud: true,
+          dynamicAi: true,
+          hint
+        });
+        return hint;
+      } catch (_) {
+        return null;
+      } finally {
+        this.dynamicCoachingInFlight = false;
+      }
+    })();
+
+    this.pendingDynamicCoachingPromise = task;
+    return task;
   }
 
   async handleTranscriptTurn({ track, text, isFinal = true, timestamp = null, source = 'client_transcript' }) {
@@ -1922,10 +2860,15 @@ class CopilotSession {
       });
     }
 
+    // Non-blocking silent dynamic AI coaching when caller raises nuanced questions not matched by static regex rules
+    if (hints.length === 0 && speaker === 'caller' && this.shouldRunDynamicCoaching(cleanText)) {
+      this.triggerDynamicCoachingNonBlocking(turn);
+    }
+
     return { turn, hints };
   }
 
-  async handleAudioFrame({ track = 'caller', buffer, mimeType = null, forceFlush = false }) {
+  async handleAudioFrame({ track = 'caller', buffer, mimeType = null, encoding = null, sampleRate = null, forceFlush = false }) {
     if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) return null;
 
     const normalizedTrack = track === 'mixed' ? 'mixed' : this.normalizeTrack(track);
@@ -1934,6 +2877,27 @@ class CopilotSession {
     else this.audioStats.callerFrames += 1;
     this.audioStats.totalBytes += buffer.length;
 
+    const resolvedMime = mimeType || this.mimeType;
+    const liveFormat = parseLiveAudioFormat(resolvedMime, { encoding, sampleRate });
+
+    // 1. Primary ultra-low-latency streaming path: Gemini Transcribe Live 1 (`gemini-transcribe-live-1`)
+    if (this.canUseLiveSttForFormat(liveFormat, normalizedTrack)) {
+      const prepared = prepareLivePcmChunk(buffer, liveFormat);
+      if (prepared && prepared.pcmBuffer.length > 0) {
+        const transcriber = this.getOrCreateLiveTrackTranscriber(normalizedTrack);
+        const streamed = await transcriber.sendAudio({
+          pcmBuffer: prepared.pcmBuffer,
+          liveMimeType: prepared.liveMimeType,
+          forceFlush
+        });
+        if (streamed) {
+          this.audioStats.liveStreamFrames += 1;
+          return { liveStreamed: true, track: normalizedTrack, model: transcriber.model };
+        }
+      }
+    }
+
+    // 2. Clean fallback path: buffered Gemini Flash STT (WebM/Opus, injected test mocks, or degraded live STT)
     // Enforce bounded rolling buffer so long calls never bloat Cloud Run RAM
     if (this.audioBufferBytes[normalizedTrack] + buffer.length > MAX_AUDIO_BUFFER_BYTES) {
       this.audioBuffers[normalizedTrack] = [];
@@ -1947,7 +2911,7 @@ class CopilotSession {
     if (!hasSttBackend) return null;
 
     if ((forceFlush || this.audioBufferBytes[normalizedTrack] >= flushThreshold) && !this.sttInFlight[normalizedTrack]) {
-      return await this.flushAudioTrackToStt(normalizedTrack, mimeType || this.mimeType);
+      return await this.flushAudioTrackToStt(normalizedTrack, resolvedMime);
     }
 
     return null;
@@ -2012,7 +2976,9 @@ class CopilotSession {
         type: 'copilot_ready',
         event: 'copilot_ready',
         sessionId: this.sessionId,
-        zeroTax: true
+        zeroTax: true,
+        liveTranscribeModel: this.opts.liveTranscribeModel || LIVE_TRANSCRIBE_MODEL,
+        liveCoachingModel: this.opts.liveCoachingModel || LIVE_COACHING_MODEL
       });
       return;
     }
@@ -2049,6 +3015,8 @@ class CopilotSession {
           track: mediaObj.track || msg.track || 'caller',
           buffer: audioBuf,
           mimeType: mediaObj.mimeType || msg.mimeType || (msg.media ? 'audio/basic' : this.mimeType),
+          encoding: mediaObj.encoding || msg.encoding || null,
+          sampleRate: mediaObj.sampleRate || msg.sampleRate || null,
           forceFlush: Boolean(msg.isFinal || msg.flush)
         });
       }
@@ -2109,6 +3077,26 @@ class CopilotSession {
     this.finalizingPromise = (async () => {
       this.finalized = true;
       this.endedAtMs = Date.now();
+
+      // Cleanly drain & shut down all active per-track Gemini Transcribe Live 1 sessions
+      const liveTrackKeys = Object.keys(this.liveTrackTranscribers);
+      for (const trackKey of liveTrackKeys) {
+        const transcriber = this.liveTrackTranscribers[trackKey];
+        Reflect.deleteProperty(this.liveTrackTranscribers, trackKey);
+        if (!transcriber) continue;
+        try {
+          const closeRes = await transcriber.stopAndClose();
+          if (closeRes && closeRes.trailingInterimText) {
+            this.audioStats.sttTranscriptions += 1;
+            await this.handleTranscriptTurn({
+              track: trackKey === 'mixed' ? 'caller' : trackKey,
+              text: closeRes.trailingInterimText,
+              isFinal: true,
+              source: 'gemini_transcribe_live_flush'
+            });
+          }
+        } catch (_) {}
+      }
 
       // If client disconnected before sending `start` and sent zero data, nothing to persist.
       if (!this.started && this.turns.length === 0 && !this.callSid) {
@@ -2371,6 +3359,23 @@ function createCopilotStreamBridge(options = {}) {
     resolveUserFcmTokens,
     audioFlushBytes: options.audioFlushBytes ?? DEFAULT_AUDIO_FLUSH_BYTES,
     hintCooldownMs: options.hintCooldownMs ?? DEFAULT_HINT_COOLDOWN_MS,
+    liveTranscribeModel: options.liveTranscribeModel || LIVE_TRANSCRIBE_MODEL,
+    liveCoachingModel: options.liveCoachingModel || LIVE_COACHING_MODEL,
+    liveCoachingThinkingConfig: options.liveCoachingThinkingConfig !== undefined
+      ? options.liveCoachingThinkingConfig
+      : LIVE_COACHING_THINKING_CONFIG,
+    enableLiveStt: options.enableLiveStt !== false,
+    enableDynamicCoaching: options.enableDynamicCoaching !== false,
+    liveSttRolloverMs: options.liveSttRolloverMs ?? DEFAULT_LIVE_STT_ROLLOVER_MS,
+    liveSttRolloverDrainMs: options.liveSttRolloverDrainMs ?? DEFAULT_LIVE_STT_ROLLOVER_DRAIN_MS,
+    liveSttStopDrainMs: options.liveSttStopDrainMs ?? DEFAULT_LIVE_STT_STOP_DRAIN_MS,
+    liveSttVadSilenceMs: options.liveSttVadSilenceMs ?? DEFAULT_LIVE_STT_VAD_SILENCE_MS,
+    liveSttVadPrefixMs: options.liveSttVadPrefixMs ?? DEFAULT_LIVE_STT_VAD_PREFIX_MS,
+    liveTranscriptionMode: options.liveTranscriptionMode || 'SMART',
+    customVocabulary: options.customVocabulary || RHIVE_CUSTOM_VOCABULARY,
+    dynamicCoachingCooldownMs: options.dynamicCoachingCooldownMs ?? DEFAULT_DYNAMIC_COACHING_COOLDOWN_MS,
+    dynamicCoachingTimeoutMs: options.dynamicCoachingTimeoutMs ?? DEFAULT_DYNAMIC_COACHING_TIMEOUT_MS,
+    onLiveSttRollover: typeof options.onLiveSttRollover === 'function' ? options.onLiveSttRollover : null,
     onSessionStart: options.onSessionStart || null,
     onSessionFinalized: options.onSessionFinalized || null,
     logger
@@ -2621,9 +3626,14 @@ function createCopilotStreamBridge(options = {}) {
 module.exports = {
   COPILOT_WS_PATH,
   COPILOT_SUBPROTOCOL,
+  LIVE_TRANSCRIBE_MODEL,
+  LIVE_COACHING_MODEL,
+  LIVE_COACHING_THINKING_CONFIG,
+  DEFAULT_LIVE_STT_ROLLOVER_MS,
   COACHING_PLAYBOOKS,
   FORBIDDEN_SPOKEN_PATTERNS,
   CopilotSession,
+  LiveTrackTranscriber,
   createCopilotStreamBridge,
   createFirestoreStore,
   createMemoryStore,
@@ -2636,6 +3646,12 @@ module.exports = {
   detectObjectionHints,
   evaluateRepCompliance,
   validateHintInvariantCompliance,
+  decodeMuLawToPcm16,
+  parseLiveAudioFormat,
+  prepareLivePcmChunk,
+  buildLiveTranscribeConfig,
+  shouldTriggerDynamicCoaching,
+  generateDynamicCoachingHint,
   transcribeBufferedAudioWithGemini,
   buildFallbackPostCallAnalysis,
   analyzePostCallSession,

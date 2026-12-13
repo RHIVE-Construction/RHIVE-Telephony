@@ -101,6 +101,7 @@ function createInMemorySwarmStore() {
     telephony_numbers: new Map(),
     cost_guard_snapshots: new Map(),
     tech_radar_seen: new Map(),
+    tech_radar_model_benchmarks: new Map(),
     telephony_rules: new Map()
   };
 
@@ -779,6 +780,38 @@ function createSwarmOrchestrator({
       };
     }
 
+    // Defense-in-depth Pre-Production Debug Gate lock for `model_upgrade` proposals:
+    // A model upgrade may NEVER reach live production or emit a promotion Card v2
+    // if its sandbox benchmark / debug gate did not pass 100% (`readyForLivePromotion === true`).
+    if (
+      String(proposalInput.category || '').trim().toLowerCase() === 'model_upgrade' &&
+      proposalInput.debugGateResult &&
+      proposalInput.debugGateResult.readyForLivePromotion !== true
+    ) {
+      const reasons = Array.isArray(proposalInput.debugGateResult.failureReasons)
+        ? proposalInput.debugGateResult.failureReasons
+        : ['Pre-production debug gate did not pass 100%.'];
+      await logEvent({
+        eventType: 'MODEL_UPGRADE_BLOCKED_IN_DEBUG_GATE',
+        agent: proposalInput.plannerAgent || 'TechRadarModelDiscovery',
+        tier: BLAST_RADIUS_TIERS.TIER_2,
+        mode: policy.mode,
+        details: {
+          candidateModel: proposalInput.debugGateResult.candidateModel || proposalInput.candidateModel || null,
+          targetRole: proposalInput.debugGateResult.targetRole || proposalInput.targetRole || null,
+          status: proposalInput.debugGateResult.status || 'BLOCKED_IN_DEBUG_GATE',
+          failureReasons: reasons
+        }
+      });
+      return {
+        accepted: false,
+        blocked: true,
+        reason: 'MODEL_UPGRADE_DEBUG_GATE_FAILED',
+        status: 'BLOCKED_IN_DEBUG_GATE',
+        failureReasons: reasons
+      };
+    }
+
     const blast = evaluateBlastRadiusPolicy(proposalInput);
     const proposalId =
       proposalInput.id || `prop_${nowFn()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1053,9 +1086,11 @@ function createSwarmOrchestrator({
     const waves = await resolvedStore.listActive('porting_waves');
     const events = await resolvedStore.listActive('swarm_events');
     const costSnapshots = await resolvedStore.listActive('cost_guard_snapshots');
+    const modelBenchmarks = await resolvedStore.listActive('tech_radar_model_benchmarks');
 
     events.sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
     costSnapshots.sort((a, b) => String(b.dateKey || b.id || '').localeCompare(String(a.dateKey || a.id || '')));
+    modelBenchmarks.sort((a, b) => new Date(b.evaluatedAt || b.updatedAt || 0) - new Date(a.evaluatedAt || a.updatedAt || 0));
 
     const pendingProposals = proposals.filter((p) => p.status === 'pending');
 
@@ -1075,12 +1110,18 @@ function createSwarmOrchestrator({
       agents: [
         { name: 'PortMaster', role: '24/7 Cloud Porting & Carrier Shield', lock: jobs.find((j) => j.lockKey === 'port-sentinel') || null },
         { name: 'CostGuard', role: 'Daily FinOps & Zero-Tax Watchdog', lock: jobs.find((j) => j.lockKey === 'cost-guard') || null },
-        { name: 'TechRadar', role: 'Vendor Changelog & API Impact Watchdog', lock: jobs.find((j) => j.lockKey === 'tech-radar') || null },
+        { name: 'TechRadar', role: 'Model Discovery, Sandbox Benchmark, Debug Gate & Changelog Watchdog', lock: jobs.find((j) => j.lockKey === 'tech-radar') || null },
         { name: 'AquaHarvester', role: '18-Invariant MAPE-K Trajectory Planner', lock: jobs.find((j) => j.lockKey === 'mapek-optimize') || null },
         { name: 'GoldfishRedTeam', role: 'Stateless Zero-Context Verifier', status: 'standby_independent' }
       ],
       portingWaves: waves,
       latestCostSnapshot: costSnapshots[0] || null,
+      modelDiscoveryReport: {
+        totalEvaluated: modelBenchmarks.length,
+        passedDebugGateCount: modelBenchmarks.filter((b) => b.readyForLivePromotion === true).length,
+        blockedInDebugGateCount: modelBenchmarks.filter((b) => b.status === 'BLOCKED_IN_DEBUG_GATE').length,
+        latestEvaluations: modelBenchmarks.slice(0, 10)
+      },
       pendingProposalsCount: pendingProposals.length,
       pendingProposals: pendingProposals.slice(0, 20),
       recentEvents: events.slice(0, 25),

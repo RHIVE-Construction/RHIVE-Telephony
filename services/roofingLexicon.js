@@ -5,15 +5,15 @@
  * ============================================================================
  * Sub-millisecond domain homophone correction for Utah street coordinates,
  * Wasatch Front municipalities, roofing systems, and trade partners, plus
- * IPA-anchored vocal token ("R-hive" / "R-hive's" /ˈɑɹˌhaɪvz/) -> written brand ("R-HIVE") mapping.
+ * IPA-anchored vocal token ("R Hive" / "R Hive's" /ˈɑɹˌhaɪvz/) -> written brand ("RHIVE" / "RHIVE Construction") mapping.
  */
 
 const LEXICON_REPLACEMENTS = [
-  // 1. Brand Phonetics ("R-hive" / "R-hive's" & G2P wire "Ar-hive" / "Ar-hive's" -> crisp "R-HIVE" written transcript)
-  { pattern: /\b(?:r[\s-]+hive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s|arhive'?s|archive'?s|rive'?s|rye[\s-]*hive'?s|ry[\s-]*hive'?s|re[\s-]*hive'?s)(?=\s+(?:ai\s+roof(?:ing)?|roof(?:ing)?|construction|project|specialist|team|certified))/gi, replacement: "R-HIVE's" },
-  { pattern: /\b(?:arhive|archive|r[\s-]+hive|arr?[\s-]+hive|are[\s-]+hive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\s+(?:roofing|construction)\b/gi, replacement: 'R-HIVE Construction' },
-  { pattern: /\b(?:r[\s-]+hive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s)\b/gi, replacement: "R-HIVE's" },
-  { pattern: /\b(?:r[\s-]+hive|arr?[\s-]+hive|are[\s-]+hive|arhive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\b/gi, replacement: 'R-HIVE' },
+  // 1. Brand Phonetics (Spoken "R Hive" / "R Hive's" & G2P wire "Arr Hive" -> crisp "RHIVE" / "RHIVE Construction" written transcript)
+  { pattern: /\b(?:r[\s-]+hive'?s|rhive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s|arhive'?s|archive'?s|rive'?s|rye[\s-]*hive'?s|ry[\s-]*hive'?s|re[\s-]*hive'?s)(?=\s+(?:ai\s+roof(?:ing)?|roof(?:ing)?|construction|project|specialist|team|certified))/gi, replacement: "RHIVE's" },
+  { pattern: /\b(?:arhive|archive|r[\s-]+hive|rhive|arr?[\s-]+hive|are[\s-]+hive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\s+(?:roofing|construction)\b/gi, replacement: 'RHIVE Construction' },
+  { pattern: /\b(?:r[\s-]+hive'?s|rhive'?s|arr?[\s-]+hive'?s|are[\s-]+hive'?s)\b/gi, replacement: "RHIVE's" },
+  { pattern: /\b(?:r[\s-]+hive|rhive|arr?[\s-]+hive|are[\s-]+hive|arhive|rye[\s-]*hive|ry[\s-]*hive|re[\s-]*hive)\b/gi, replacement: 'RHIVE' },
 
   // 2. Roofing Materials & Engineering Systems
   { pattern: /\b(?:owens|owen'?s|owns)\s+(?:corning|cornering)\s+duration\s+flex\b/gi, replacement: 'Owens Corning Duration FLEX' },
@@ -89,8 +89,8 @@ const SPECIALIST_SUBAGENTS = {
   intake_greeter: {
     id: 'intake_greeter',
     title: 'Front-Desk AI Roof Specialist',
-    focus: 'Sub-20-word warm greeting ("R-hive\'s AI Roof Specialist" /ˈɑɹˌhaɪvz/), rapid caller intent classification, and zero-friction routing.',
-    directive: 'Keep turns <= 18 words, pronounce "R-hive" (/ˈɑɹˌhaɪv/) and "R-hive\'s" (/ˈɑɹˌhaɪvz/) crisply (never "rive"), use official title "AI Roof Specialist", classify caller intent within 1 turn, and transition seamlessly into estimator, emergency storm, or commercial/AP-AR specialist focus.'
+    focus: 'Sub-20-word warm greeting ("R Hive\'s AI Roof Specialist" /ˈɑɹˌhaɪvz/, written RHIVE Construction), rapid caller intent classification, and zero-friction routing.',
+    directive: 'Keep turns <= 18 words, pronounce RHIVE aloud as "R Hive" (/ˈɑɹˌhaɪv/) and "R Hive\'s" (/ˈɑɹˌhaɪvz/) crisply (never "rive"), write brand strictly as "RHIVE" / "RHIVE Construction", use official title "AI Roof Specialist", classify caller intent within 1 turn, and transition seamlessly into estimator, emergency storm, or commercial/AP-AR specialist focus.'
   },
   residential_storm_estimator: {
     id: 'residential_storm_estimator',
@@ -130,24 +130,70 @@ const NON_BLOCKING_TOOL_SCHEDULING = {
 };
 
 /**
- * Acoustic Wire Adapter (Grapheme-to-Phoneme Lock for Gemini 3.8 Live Native Audio):
- * Canonical UI/prompts stay "R-hive" / "R-hive's", while at the exact WebSocket wire
- * boundary into `gemini-3.8-live` (`Laomedeia`), `R-hive's` / `R Hive's` can slip into
- * "rive's" and hyphenated `Ar-hive's` can elide into "Arv's"/"Archives". Space-separated
- * double-r `Arr Hive` / `Arr Hive's` scored 3/3 verbatim `"R Hive's"` / `"R-Hive's"` on 8kHz PSTN.
+ * Acoustic Wire Adapter (Grapheme-to-Phoneme Lock for Gemini Live Native Audio):
+ * Canonical written UI/SMS/docs always read "RHIVE" / "RHIVE Construction", while spoken TTS/SSML
+ * uses "R Hive" (/ˈɑɹˌhaɪv/) and the 8kHz Gemini Live WebSocket wire maps to space-separated
+ * `Arr Hive` / `Arr Hive's` so native audio never elides into "rive's" or "Archives".
  */
 function applyG2pBrandLock(text) {
   if (!text || typeof text !== 'string') return text || '';
   return text
     .replace(/\b([a-z0-9._%+-]+)@rhiveconstruction\.com\b/gi, '$1 at Arr Hive construction dot com')
     .replace(/\b(?:https?:\/\/)?(?:www\.)?rhiveconstruction\.com\b/gi, 'Arr Hive construction dot com')
-    .replace(/(\b)r-?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "Arr Hive's" : 'Arr Hive'));
+    .replace(/(\b)r[\s-]?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "Arr Hive's" : 'Arr Hive'));
 }
+
+function toSpokenBrandPhonetics(text) {
+  if (!text || typeof text !== 'string') return text || '';
+  return text
+    .replace(/\b([a-z0-9._%+-]+)@rhiveconstruction\.com\b/gi, '$1 at R Hive construction dot com')
+    .replace(/\b(?:https?:\/\/)?(?:www\.)?rhiveconstruction\.com\b/gi, 'R Hive construction dot com')
+    .replace(/(\b)r[\s-]?hive('s)?(\b)(?!@|\.[a-z])/gi, (_, _b1, poss) => (poss ? "R Hive's" : 'R Hive'));
+}
+
+const RHIVE_CUSTOM_VOCABULARY = Object.freeze([
+  'RHIVE',
+  'RHIVE Construction',
+  'R Hive',
+  'Owens Corning',
+  'Owens Corning Duration',
+  'Owens Corning Duration FLEX',
+  'SureNail',
+  'TPO membrane',
+  'EPDM',
+  'ice and water shield',
+  'counter-flashing',
+  'drip edge',
+  'ridge vent',
+  'soffit',
+  'fascia',
+  'slat decking',
+  'Utah UPPA',
+  'MeasureCall',
+  'Wasatch Front',
+  'Tooele',
+  'Oquirrh',
+  'Holladay',
+  'Lehi',
+  'Bountiful',
+  'South Jordan',
+  'Draper',
+  'Gentile Street',
+  'UNPHC',
+  'Utah Nonprofit Housing Corporation',
+  'Dominguez Park',
+  'PPC-Utah',
+  'ABC Supply',
+  'SRS Distribution',
+  'Wadman Corp'
+]);
 
 module.exports = {
   normalizeRoofingTranscript,
   normalizeRoofingWithReport,
   applyG2pBrandLock,
+  toSpokenBrandPhonetics,
+  RHIVE_CUSTOM_VOCABULARY,
   SPECIALIST_SUBAGENTS,
   NON_BLOCKING_TOOL_SCHEDULING
 };

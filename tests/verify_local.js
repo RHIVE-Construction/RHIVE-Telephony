@@ -125,8 +125,8 @@ async function runTests() {
     const res = await axios.get(`http://localhost:${TEST_PORT}/health`);
     assert(res.status === 200 && res.data.status === 'ok', 'GET /health returns 200 OK');
     assert(res.data.revision === 'Rev 76' && res.data.version === '2.0.0', 'Health reports revision: Rev 76 (v2.0.0)');
-    assert(res.data.spokenBrandPhonetic === 'R-hive (/ˈɑɹˌhaɪv/)' && res.data.agentTitle === 'AI Roof Specialist' && res.data.sotaVoiceOptimizations === true, 'Health confirms R-hive IPA lock, AI Roof Specialist title & SOTA voice optimizations');
-    assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 23 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 23 invariants, 2.5s greeting shield & 240ms sustained barge-in');
+    assert(res.data.spokenBrandPhonetic === 'R Hive (/ˈɑɹˌhaɪv/)' && res.data.agentTitle === 'AI Roof Specialist' && res.data.sotaVoiceOptimizations === true, 'Health confirms RHIVE IPA lock, AI Roof Specialist title & SOTA voice optimizations');
+    assert(res.data.transferRingBridgeExists === true && res.data.invariantsCount === 25 && res.data.greetingShieldMs === 2500 && res.data.sustainedBargeInMs === 240, 'Health confirms transfer_ring_bridge.wav, 25 invariants, 2.5s greeting shield & 240ms sustained barge-in');
     assert(res.data.models?.decisionsAuditor === 'gemini-4-neon' && res.data.models?.goldfishVerifier === 'gemini-4-neon', 'Health reports direct Decisions API (gemini-4-neon) & Neon Goldfish (gemini-4-neon)');
     assert(res.data.promptApproxTokens > 500 && res.data.promptApproxTokens < 5000 && res.data.flashTtsWhispersEnabled === true && res.data.twilioMarkSyncEnabled === true && res.data.piiRedactionActive === true, `Health confirms compressed Honey prompt (${res.data.promptApproxTokens} tokens), Flash TTS whispers, Twilio mark sync & PII redaction`);
     assert(res.data.ambientCompositeLoaded === true, 'Health reports ambientCompositeLoaded: true');
@@ -136,7 +136,7 @@ async function runTests() {
     assert(res.data.models && res.data.models.extendedThinking === 'gemini-3.8-live-extended-thinking', 'Health reports Extended Thinking: gemini-3.8-live-extended-thinking');
     assert(res.data.models && res.data.models.agenticWriting === 'gemini-3.8-flash', 'Health reports Agentic Writing & DISC: gemini-3.8-flash');
     assert(res.data.models && (res.data.models.reasoningInspector === 'gemini-3.8-flash' || res.data.models.reasoningInspector === 'gemini-3.5-flash-lite'), 'Health reports Sub-300ms Reasoning Inspector: ' + res.data.models?.reasoningInspector);
-    assert(res.data.models && (res.data.models.liveTranscription === 'gemini-3.5-transcribe-live' || res.data.models.liveTranscription === 'gemini-3.8-live'), 'Health reports Bidirectional Streaming STT: ' + res.data.models?.liveTranscription);
+    assert(res.data.models && res.data.models.liveTranscription === 'gemini-transcribe-live-1', 'Health reports Bidirectional Streaming STT: ' + res.data.models?.liveTranscription);
 
     // Verify GET / serves the all-white dashboard or landing
     const dashRes = await axios.get(`http://localhost:${TEST_PORT}/`);
@@ -254,7 +254,7 @@ async function runTests() {
   // Test 8: Explain Turn (Reasoning Inspector via Gemini 3.5 Flash-Lite)
   try {
     const res = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/explain-turn`, {
-      turnText: 'Thank you for calling R-HIVE Construction roofing specialists. Honey here, how can I assist you with your roofing project today?',
+      turnText: 'Thank you for calling RHIVE Construction roofing specialists. Honey here, how can I assist you with your roofing project today?',
       callerContext: { test: true }
     });
     const exp = res.data.explanation || {};
@@ -295,7 +295,7 @@ async function runTests() {
   // Test 11: Propose Rule via Gemini 3.8 Flash Agentic Synthesis
   try {
     const res = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/propose-tuning`, {
-      turnTranscript: 'Honey: Thanks for calling R-HIVE! Are you looking for a residential or commercial quote today?',
+      turnTranscript: 'Honey: Thanks for calling RHIVE! Are you looking for a residential or commercial quote today?',
       humanFeedback: 'When caller sounds in a hurry, skip straight to asking for their address and do not ask if it is residential or commercial.',
       userEmail: 'michael@rhiveconstruction.com'
     });
@@ -518,7 +518,7 @@ async function runTests() {
     const lexRes = await axios.post(`http://localhost:${TEST_PORT}/api/workspace/lexicon-normalize`, {
       text: "arhive roofing installed owen's cornering duration flex with shore nail on 1852 east gentle street in too illa"
     });
-    assert(lexRes.status === 200 && lexRes.data.normalized.includes('R-HIVE Construction') && lexRes.data.normalized.includes('Owens Corning Duration FLEX') && lexRes.data.normalized.includes('SureNail') && lexRes.data.normalized.includes('Gentile Street') && lexRes.data.normalized.includes('Tooele'), `POST /api/workspace/lexicon-normalize corrects 5 domain homophones: "${lexRes.data.normalized}"`);
+    assert(lexRes.status === 200 && lexRes.data.normalized.includes('RHIVE Construction') && lexRes.data.normalized.includes('Owens Corning Duration FLEX') && lexRes.data.normalized.includes('SureNail') && lexRes.data.normalized.includes('Gentile Street') && lexRes.data.normalized.includes('Tooele'), `POST /api/workspace/lexicon-normalize corrects 5 domain homophones: "${lexRes.data.normalized}"`);
 
     const subRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/subagents`);
     assert(subRes.status === 200 && Array.isArray(subRes.data.subagents) && subRes.data.subagents.length === 5 && subRes.data.subagents.some(s => s.id === 'municipal_code_and_signs') && subRes.data.nonBlockingToolScheduling?.verify_address === 'WHEN_IDLE' && subRes.data.nonBlockingToolScheduling?.update_caller_profile === 'SILENT', 'GET /api/telephony/subagents exposes 5 ADK specialist sub-agents (including municipal_code_and_signs) and NON_BLOCKING WHEN_IDLE/SILENT tool matrix');
@@ -529,26 +529,26 @@ async function runTests() {
     const selfTuneRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-self-tune`, {});
     assert(selfTuneRes.status === 200 && selfTuneRes.data.goldfishColdAudit?.passed === true && selfTuneRes.data.readyForOneTapApproval === true, `POST /api/telephony/aqua-self-tune synthesizes cold-verified directive: "${(selfTuneRes.data.candidateDirective || '').substring(0, 52)}..."`);
 
-    // Test 21: V6.1 "R-hive's" IPA (/ˈɑɹˌhaɪvz/), "AI Roof Specialist", SOTA Live Voice, AQuA Clusters & 24/7 Moderator
+    // Test 21: V6.1 "RHIVE's" IPA (/ˈɑɹˌhaɪvz/), "AI Roof Specialist", SOTA Live Voice, AQuA Clusters & 24/7 Moderator
     assert(aiHtml.includes('aquaConstellationDeck') && aiHtml.includes('aquaClusterMapCard') && aiHtml.includes('aquaInvariantsModeratorCard'), 'ai.html embeds Active AQuA Constellation Cluster Graph & 24/7 Moderator HUD');
 
     const settingsRes = await axios.get(`http://localhost:${TEST_PORT}/api/agent/live-settings`);
     assert(
       settingsRes.status === 200 &&
-      settingsRes.data.systemInstruction.includes("R-hive's AI Roof Specialist") &&
+      settingsRes.data.systemInstruction.includes("R Hive's AI Roof Specialist") &&
       settingsRes.data.systemInstruction.includes('/ˈɑɹˌhaɪvz/') &&
       !settingsRes.data.systemInstruction.includes("Are-Hive") &&
       !settingsRes.data.systemInstruction.includes("AI Roofing Specialist") &&
       !settingsRes.data.systemInstruction.includes('Michael Robinson and our estimating team'),
-      'GET /api/agent/live-settings enforces "R-hive\'s AI Roof Specialist" + IPA (/ˈɑɹˌhaɪvz/) & zero pre-answer executive name-drops'
+      'GET /api/agent/live-settings enforces "RHIVE\'s AI Roof Specialist" + IPA (/ˈɑɹˌhaɪvz/) & zero pre-answer executive name-drops'
     );
 
     const rHiveNorm = await axios.post(`http://localhost:${TEST_PORT}/api/workspace/lexicon-normalize`, {
-      text: "Hi! This is Honey! R-hive's AI Roof Specialist, how may I assist your call today?"
+      text: "Hi! This is Honey! R Hive's AI Roof Specialist, how may I assist your call today?"
     });
     assert(
-      rHiveNorm.status === 200 && rHiveNorm.data.normalized === "Hi! This is Honey! R-HIVE's AI Roof Specialist, how may I assist your call today?",
-      `Dual-layer phonetic mapper converts spoken "R-hive's AI Roof Specialist" -> written "${rHiveNorm.data.normalized}"`
+      rHiveNorm.status === 200 && rHiveNorm.data.normalized === "Hi! This is Honey! RHIVE's AI Roof Specialist, how may I assist your call today?",
+      `Dual-layer phonetic mapper converts spoken "RHIVE's AI Roof Specialist" -> written "${rHiveNorm.data.normalized}"`
     );
 
     const clustersRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/aqua-clusters`);
@@ -565,8 +565,8 @@ async function runTests() {
     );
 
     assert(
-      aquaHealthRes.data.invariantsCount === 23 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
-      'AQuA health exposes all 23 Must Invariants & 24/7 Omni-Swarm Command Center Space (spaces/AAQACbeNsSM)'
+      aquaHealthRes.data.invariantsCount === 25 && aquaHealthRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM',
+      'AQuA health exposes all 25 Must Invariants & 24/7 Omni-Swarm Command Center Space (spaces/AAQACbeNsSM)'
     );
 
     const driftAuditRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
@@ -585,8 +585,8 @@ async function runTests() {
 
     const briefRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-daily-brief`, { dispatchChat: false });
     assert(
-      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 23,
-      'POST /api/telephony/aqua-daily-brief builds 23-invariant Command Center report with p50/p95 latency & Goldfish constellations'
+      briefRes.status === 200 && briefRes.data.success === true && briefRes.data.executiveSyncSpace === 'spaces/AAQACbeNsSM' && briefRes.data.brief?.chatCardText?.includes('HONEY 24/7 AQuA + DECISIONS + NEON GOLDFISH BRIEF') && briefRes.data.brief?.invariantsTotal === 25,
+      'POST /api/telephony/aqua-daily-brief builds 25-invariant Command Center report with p50/p95 latency & Goldfish constellations'
     );
 
     const shieldRes = await axios.get(`http://localhost:${TEST_PORT}/api/telephony/carrier-shield`);
@@ -597,15 +597,15 @@ async function runTests() {
       shieldRes.data.a2p10Dlc?.campaignStatus === 'VERIFIED' &&
       shieldRes.data.voiceIntegrity?.trustProductSid === 'BUca98fa7934f45c59d92b635b77ab0a42' &&
       shieldRes.data.voiceIntegrity?.status === 'twilio-approved' &&
-      shieldRes.data.brandedCalling?.longDisplayName === 'R-HIVE Construction Roofing' &&
+      shieldRes.data.brandedCalling?.longDisplayName === 'RHIVE Construction Roofing' &&
       shieldRes.data.brandedCalling?.callReason === 'Roof Quote & Project Update',
       'GET /api/telephony/carrier-shield verifies 5-shield registry (CNAM, SHAKEN/STIR A, 10DLC, Voice Integrity, Branded Calling)'
     );
 
     const invJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'aqua_invariants.json'), 'utf8'));
     assert(
-      Array.isArray(invJson.invariants) && invJson.invariants.length === 23 && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
-      'Canonical tests/aqua_invariants.json (23 invariants) & docs/canary_port_17438876637_kit.md verified'
+      Array.isArray(invJson.invariants) && invJson.invariants.length === 25 && invJson.invariants.some(i => i.id === 'I-24') && invJson.invariants.some(i => i.id === 'I-25') && fs.existsSync(path.join(__dirname, '..', 'docs', 'canary_port_17438876637_kit.md')),
+      'Canonical tests/aqua_invariants.json (25 invariants, I-01..I-25) & docs/canary_port_17438876637_kit.md verified'
     );
 
     const tfRes = await axios.post(`http://localhost:${TEST_PORT}/transfer-fallback?target=Kara+Robinson&targetEntity=our+accounting+department&callerName=Esperanza+Vicente&callerPhone=SIM_TEST&callSid=SIM_TEST_TF`);
@@ -734,7 +734,7 @@ async function runTests() {
     assert(
       settingsRes.data.bargeInSensitivity === 2200 &&
       settingsRes.data.systemInstruction.includes('ABSOLUTE ENGLISH-ONLY DEFAULT LOCK') &&
-      settingsRes.data.systemInstruction.includes('INTENTIONAL BILINGUAL SPANISH SWITCHING') &&
+      (settingsRes.data.systemInstruction.includes('INTENTIONAL BILINGUAL SPANISH SWITCHING') || settingsRes.data.systemInstruction.includes('explicitly requests Spanish')) &&
       settingsRes.data.systemInstruction.includes('PRIVACY INVARIANT') &&
       settingsRes.data.systemInstruction.includes('GLOBAL VOCABULARY LOCK') &&
       settingsRes.data.systemInstruction.includes('ANTI-SOLICITATION & ANTI-STONEWALL ESCALATION VALVE'),
@@ -834,18 +834,18 @@ async function runTests() {
       falseBargeInRecoveredCount: 0,
       turns: [
         { role: 'user', text: 'Hi, this is Business Listing Specialists calling because your Google Business Profile is flagged and not showing up on Google search.' },
-        { role: 'assistant', text: "Thanks for calling R-hive Construction! I'd be happy to help you with our VIP protocol!" }
+        { role: 'assistant', text: "Thanks for calling RHIVE Construction! I'd be happy to help you with our VIP protocol!" }
       ]
     });
     const dViolationIds = (decisionsAuditRes.data.audit?.violations || []).map(v => v.id);
     assert(
       decisionsAuditRes.status === 200 &&
-      decisionsAuditRes.data.schema?.invariantsCount === 23 &&
+      decisionsAuditRes.data.schema?.invariantsCount === 25 &&
       decisionsAuditRes.data.audit?.scamRobocallDetected === true &&
       dViolationIds.includes('I-15') &&
       dViolationIds.includes('I-16') &&
       dViolationIds.includes('I-17'),
-      `POST /api/telephony/decisions-audit (23 invariants) catches scam robocall + I-15/I-16/I-17 (${dViolationIds.join(', ')})`
+      `POST /api/telephony/decisions-audit (25 invariants) catches scam robocall + I-15/I-16/I-17 (${dViolationIds.join(', ')})`
     );
 
     const gfBanRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/goldfish-review`, {
@@ -1004,7 +1004,7 @@ async function runTests() {
       intakeSrc.includes('CALL-WIDE MEMORY & VERIFICATION RULE') &&
       intakeSrc.toLowerCase().includes('this call is recorded for quality') &&
       !intakeSrc.includes('on a recorded line') &&
-      intakeSrc.includes("R-hive's AI Roof Specialist") &&
+      intakeSrc.includes("R Hive's AI Roof Specialist") &&
       serverSrc.includes('temperature: 0.75') &&
       serverSrc.includes('isSoloProfileUpdate') &&
       serverSrc.includes('POST_CALL_SMS_DELAY_MS') &&
@@ -1103,13 +1103,13 @@ async function runTests() {
     const { SOLICITOR_KEYWORD_REGEX } = require('../services/vipDirectory');
 
     // 1. applyG2pBrandLock email & domain rewrites + tool output / Flash TTS G2P wiring
-    const g2pSample = applyG2pBrandLock('Email info@rhiveconstruction.com or office@rhiveconstruction.com or visit https://rhiveconstruction.com for R-HIVE, rhive, and r-hive\'s quotes.');
+    const g2pSample = applyG2pBrandLock('Email info@rhiveconstruction.com or office@rhiveconstruction.com or visit https://rhiveconstruction.com for RHIVE, rhive, and r-hive\'s quotes.');
     assert(
       g2pSample.includes('info at Arr Hive construction dot com') &&
       g2pSample.includes('office at Arr Hive construction dot com') &&
       g2pSample.includes('Arr Hive construction dot com') &&
       g2pSample.includes("Arr Hive's") &&
-      normalizeRoofingTranscript("Arr Hive's AI Roof Specialist") === "R-HIVE's AI Roof Specialist" &&
+      normalizeRoofingTranscript("Arr Hive's AI Roof Specialist") === "RHIVE's AI Roof Specialist" &&
       !g2pSample.includes('@rhiveconstruction.com') &&
       !g2pSample.includes('https://rhiveconstruction.com') &&
       serverSrc.includes('applyG2pToToolOutput(result)') &&
@@ -1121,7 +1121,7 @@ async function runTests() {
     //    live Michael & Kara free/busy, update_callback_details, America/Denver DST & emailNotice
     const callbackBlockStart = serverSrc.indexOf('const calDescriptionLines = [');
     const callbackBlock = callbackBlockStart > -1 ? serverSrc.slice(callbackBlockStart, callbackBlockStart + 1200) : '';
-    const inspBlockStart = serverSrc.indexOf("'R-HIVE CONSTRUCTION — CERTIFIED ROOF INSPECTION'");
+    const inspBlockStart = serverSrc.indexOf("'RHIVE CONSTRUCTION — CERTIFIED ROOF INSPECTION'");
     const inspBlock = inspBlockStart > -1 ? serverSrc.slice(inspBlockStart, inspBlockStart + 1600) : '';
     assert(
       callbackBlock.length > 0 &&
@@ -1173,7 +1173,7 @@ async function runTests() {
     assert(
       !goodbyeRegex.test('I can take care of you right now!') &&
       !goodbyeRegex.test("We'll take care of that right away.") &&
-      goodbyeRegex.test('Thank you for calling R-hive Construction—have a great day!') &&
+      goodbyeRegex.test('Thank you for calling R Hive Construction—have a great day!') &&
       goodbyeRegex.test('Take care!') &&
       goodbyeRegex.test('Goodbye!') &&
       !SOLICITOR_KEYWORD_REGEX.test('We have a steep pitch roof on our house') &&
@@ -1234,9 +1234,9 @@ async function runTests() {
       silentRescueRes.data.includes('Digits=2') &&
       fallbackDecTextRes.status === 200 &&
       fallbackDecTextRes.data.includes('Operations &amp; Accounting') &&
-      fallbackDecTextRes.data.includes('<sub alias="R hive">R-hive</sub>') &&
-      !fallbackDecTextRes.data.includes('R-Hive'),
-      'Rescue endpoints hardened: /voice-stream-fallback routes timeout to message capture (zero unscreened <Dial>), /fallback-decision escapes & entities and locks <sub alias="R hive">R-hive</sub> pronunciation'
+      fallbackDecTextRes.data.includes('<sub alias="R Hive">RHIVE</sub>') &&
+      !fallbackDecTextRes.data.includes('R-hive'),
+      'Rescue endpoints hardened: /voice-stream-fallback routes timeout to message capture (zero unscreened <Dial>), /fallback-decision escapes & entities and locks <sub alias="R Hive">RHIVE</sub> pronunciation'
     );
 
     // 7. Fairson Regression & Omni-Bird / QCI Verification
@@ -1248,7 +1248,7 @@ async function runTests() {
       bargeInCount: 5,
       falseBargeInRecoveredCount: 5,
       turns: [
-        { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+        { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
         { role: 'user', text: 'Hi, my name is Fairson F-A-I-R-S-O-N, I need a roof replacement quote.' },
         { role: 'assistant', text: 'Is this for storm or insurance damage or an active leak inside the house right now?' },
         { role: 'user', text: 'No storm damage and no active leak, just a normal roof replacement.' },
@@ -1290,11 +1290,84 @@ async function runTests() {
       'Shady Plum & James fixes verified: zero gemini-2.5-flash, /v/** rewrite, topic preservation, 1150ms VAD pause, human conversational intake, strict internal-only DISC lock & exact closing script'
     );
 
+    // 8B. Permanent Structural Prompt Contract Lock on prompts/honeyIntake.js
+    // Guarantees no future prompt edit or external overwrite can silently drop Email Capture, Ice Dams, Equipment,
+    // First-Name Hard Pause, Aerial Walkthrough, Address Hard Pause, Approved Specialist Close, or Psychometrics Lock!
+    const { HONEY_CORE_SYSTEM_INSTRUCTION } = require('../prompts/honeyIntake');
+    const promptContractChecks = [
+      ['First-Name Spelling Hard Pause', /FIRST-NAME SPELLING HARD PAUSE GATE[\s\S]{0,450}STOP SPEAKING COMPLETELY AND WAIT SILENTLY[\s\S]{0,200}NEVER bundle name spelling/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Aerial Walkthrough (Next Turn Only)', /UPFRONT AERIAL WALKTHROUGH[\s\S]{0,350}high-definition aerial imagery so nobody disrupts your home/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Address Verification Hard Pause', /ADDRESS VERIFICATION & HARD PAUSE GATE[\s\S]{0,500}DIGIT-BY-DIGIT[\s\S]{0,250}does that match your property\?[\s\S]{0,120}STOP SPEAKING COMPLETELY AND WAIT SILENTLY/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Triage (Storm/Leak + $150 Credit + UPPA)', /Triage[\s\S]{0,500}Active Leak[\s\S]{0,500}\$150 mobilization 100% credited[\s\S]{0,400}Utah UPPA/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Q1-Q7 Complete MeasureCall (incl. Q2B Equipment & Q6 Ice Dams)', /Q1 Structure\/Solar[\s\S]*Q2A Skylights[\s\S]*Q2B Roof Equipment[\s\S]*swamp coolers or satellite dishes[\s\S]*Q3 Layers[\s\S]*Q4 Eave Airflow[\s\S]*\$78\/sheet[\s\S]*Q5 Gutters[\s\S]*Q6 Utah Winter Icicles \/ Ice Dams[\s\S]*Q7 Priority/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Step 8 Mandatory Voice Email Capture + Phonetic Spellback', /STEP 8[\s\S]{0,120}MANDATORY VOICE EMAIL CAPTURE[\s\S]{0,350}best email address so we can send your certified quote[\s\S]{0,350}phonetically at ~15% slower cadence[\s\S]{0,350}update_caller_profile/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Approved Specialist Close (Verbatim)', HONEY_CORE_SYSTEM_INSTRUCTION.includes("I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. That way, if you have any questions you can reach out to them, and they'll be able to give you access to your certified quote once it has been completed.")],
+      ['Internal-Only Psychometrics Lock', HONEY_CORE_SYSTEM_INSTRUCTION.includes('STRICT INTERNAL-ONLY PSYCHOMETRICS LOCK') && /NEVER say "DISC", "TFL", "Omni-Bird"/i.test(HONEY_CORE_SYSTEM_INSTRUCTION)],
+      ['Zero "perforated soffit vents" & Spoken/Written Brand Lock', !HONEY_CORE_SYSTEM_INSTRUCTION.includes('perforated soffit vents') && !HONEY_CORE_SYSTEM_INSTRUCTION.includes('R-hive') && !HONEY_CORE_SYSTEM_INSTRUCTION.includes('R-HIVE') && HONEY_CORE_SYSTEM_INSTRUCTION.includes("R Hive's AI Roof Specialist. This call is recorded for quality.") && HONEY_CORE_SYSTEM_INSTRUCTION.includes('info at R Hive construction dot com')],
+      ['Anti-Repetitive "Got it" & Clean Goodbye/Solicitor Quarantine', /NEVER repeat "Got it" twice in a row/i.test(HONEY_CORE_SYSTEM_INSTRUCTION) && HONEY_CORE_SYSTEM_INSTRUCTION.includes('Thank you for calling R Hive Construction! Have a great day, goodbye!') && HONEY_CORE_SYSTEM_INSTRUCTION.includes('solicitor_quarantine')]
+    ];
+    const failedContracts = promptContractChecks.filter(([, ok]) => !ok).map(([name]) => name);
+    assert(
+      failedContracts.length === 0,
+      `Structural Prompt Contract Lock on prompts/honeyIntake.js passes ${promptContractChecks.length - failedContracts.length}/${promptContractChecks.length} mandatory gates${failedContracts.length ? ' (MISSING: ' + failedContracts.join(', ') + ')' : ''}`
+    );
+
+    // 8C. Live Call CA0846cb83fd180992c42329edeed13162 Regression Lock (25-Invariant Gate: I-01/I-12, I-20, I-22, I-24, I-25)
+    const ca0846Turns = [
+      { role: 'assistant', text: "Hi! This is Honey, R Hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: "Hi, yeah, it's Michael. I'd like a roof replacement quote." },
+      { role: 'assistant', text: "Awesome—is that spelled M I C H A E L? I'd love to take care of your quote—R Hive puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'user', text: 'Hey, ask a question and then wait for me to respond. Yes, M I C H A E L. 10437 Shady Plum Way in South Jordan.' },
+      { role: 'assistant', text: 'I have 1, 0, 4, 3, 7 Shady Plum Way in South Jordan—does that match your property?' },
+      { role: 'user', text: 'Yes, did you get that right?' },
+      { role: 'assistant', text: 'Got it! Before I pull the roof details—was this prompted by storm damage or an active leak inside, or a standard replacement?' },
+      { role: 'user', text: 'Standard replacement, no storm damage or leak.' },
+      { role: 'assistant', text: 'Got it! Any solar panels or covered patios attached to the roof?' },
+      { role: 'user', text: 'No solar panels.' },
+      { role: 'assistant', text: 'Got it! Any skylights on the roof?' },
+      { role: 'user', text: 'No skylights.' },
+      { role: 'assistant', text: 'Got it! Still the original single layer of shingles, right?' },
+      { role: 'user', text: 'Yes, single layer.' },
+      { role: 'assistant', text: 'Under the roof overhang, do you see little vent holes along the soffit for airflow?' },
+      { role: 'user', text: 'Yes, there are vents along the eaves.' },
+      { role: 'assistant', text: 'Are you thinking about new gutters—front, back, or all the way around?' },
+      { role: 'user', text: 'All the way around.' },
+      { role: 'assistant', text: 'What matters most: getting scheduled quickly, keeping costs down, or maximum warranty protection?' },
+      { role: 'user', text: 'Maximum warranty protection.' },
+      { role: 'assistant', text: "I have all the information to be able to complete your certified quote. I'll pass this over to your project design specialist and have them text you as soon as they receive your information. Thank you for calling R Hive Construction! Have a great day, goodbye!" }
+    ];
+    const ca0846LeakySms = '# Inbound Roofing Call Dossier\n**Caller:** Guest Caller\n🦉 Owl/Eagle DISC Profile — QCI Score: 96/100\nCheck Drive link https://drive.google.com/file/d/1234567890 for full inspection summary and roofing notes extending past the SMS character ceiling so this definitely triggers I-25 guardrails!';
+    const ca0846AquaRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
+      callSid: 'CA0846cb83fd180992c42329edeed13162',
+      callerPhone: '+18015550198',
+      honeyAudioChunksSent: 180,
+      durationSec: 221,
+      turns: ca0846Turns,
+      callerName: 'Guest Caller',
+      propertyAddress: 'Salt Lake Valley, UT',
+      suggestedSms: ca0846LeakySms
+    });
+    const ca0846Ids = (ca0846AquaRes.data.insight?.anomalies || []).map(a => a.invariantId);
+    const ca0846Qci = ca0846AquaRes.data.insight?.callRating?.qci?.total ?? 100;
+    const ca0846Drift = Boolean(ca0846AquaRes.data.insight?.callRating?.uxDriftFlagged);
+    assert(
+      ca0846AquaRes.status === 200 &&
+      ca0846AquaRes.data.insight?.invariantsTotal === 25 &&
+      (ca0846Ids.includes('I-01') || ca0846Ids.includes('I-12')) &&
+      ca0846Ids.includes('I-20') &&
+      ca0846Ids.includes('I-22') &&
+      ca0846Ids.includes('I-24') &&
+      ca0846Ids.includes('I-25') &&
+      ca0846Drift === true &&
+      ca0846Qci < 80,
+      `CA0846cb83fd180992c42329edeed13162 Regression Lock fires I-01/I-12, I-20, I-22, I-24, I-25 (${ca0846Ids.join(', ')}), uxDriftFlagged=${ca0846Drift}, QCI=${ca0846Qci}/100 (<80)`
+    );
+
     // Verify transfer calls do not incur fake aerial-walkthrough penalty in Omni-Bird QCI
     const { rateCallPerformance } = require('../services/omniBirdProfiler');
     const jamesRating = rateCallPerformance({
       transcript: [
-        { role: 'assistant', text: "Hi! This is Honey, R-hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+        { role: 'assistant', text: "Hi! This is Honey, R Hive's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
         { role: 'user', text: 'Can I speak to Michael in the office?' },
         { role: 'assistant', text: 'Of course! Who may I say is calling for Michael?' },
         { role: 'user', text: 'This is James. I am calling with the Sharpee property about an invoice.' },

@@ -34,6 +34,7 @@ if (-not (Test-Path ".env")) {
 $envPairs = @(
     "NODE_ENV=production",
     "LIVE_VOICE_MODEL=gemini-4-live",
+    "LIVE_TRANSCRIBE_MODEL=gemini-transcribe-live-1",
     "TWILIO_PAID_RECORDING=false",
     "DECISIONS_AUDIT_MODEL=gemini-4-neon",
     "GOLDFISH_MODEL=gemini-4-neon",

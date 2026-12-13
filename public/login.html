@@ -2,62 +2,366 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>RHIVE Sovereign OS | Executive Sign-In</title>
-  <meta name="theme-color" content="#ffffff">
-  <link rel="icon" type="image/png" href="/rhive-logo-white.png">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+  <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+  <title>RHIVE Construction | Sign In</title>
+  <meta name="theme-color" content="#ffffff" id="metaThemeColor">
+  <link rel="icon" type="image/png" sizes="64x64" href="/icons/rhive-phone-favicon-64.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/rhive-phone-icon-192.png">
+  <link rel="apple-touch-icon" sizes="192x192" href="/icons/rhive-phone-icon-192.png">
 
-  <!-- Instant Cache & Stale Service Worker Eradication Protocol (Purges EPA/Omni) -->
   <script>
-    (function purgeStalePWA() {
+    (function initThemeAndCleanSW() {
+      try {
+        var saved = localStorage.getItem('rhive_theme');
+        var mode = (saved === 'dark' || saved === 'light') ? saved : 'light';
+        document.documentElement.setAttribute('data-theme', mode);
+      } catch (_) {
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistrations().then(function(regs) {
-          for (var i = 0; i < regs.length; i++) {
-            regs[i].unregister();
-          }
-        });
-      }
-      if ('caches' in window) {
-        caches.keys().then(function(names) {
-          for (var i = 0; i < names.length; i++) {
-            caches.delete(names[i]);
-          }
+          for (var i = 0; i < regs.length; i++) regs[i].unregister();
         });
       }
     })();
   </script>
 
-  <!-- Tailwind CSS CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          colors: {
-            'rhive-pink': '#ec028b',
-            'rhive-blue': '#08137C',
-            'rhive-gold': '#F59E0B'
-          },
-          boxShadow: {
-            'subtle-card': '0 4px 20px -2px rgba(8, 19, 124, 0.08), 0 2px 6px -1px rgba(0, 0, 0, 0.04)',
-            'pink-glow': '0 0 25px -3px rgba(236, 2, 139, 0.35)'
-          }
-        }
-      }
+  <style>
+    :root, html[data-theme="light"] {
+      --bg-page: #f8fafc;
+      --bg-card: #ffffff;
+      --bg-input: #ffffff;
+      --bg-btn-secondary: #ffffff;
+      --bg-btn-secondary-hover: #f1f5f9;
+      --text-primary: #0f172a;
+      --text-secondary: #64748b;
+      --text-muted: #94a3b8;
+      --border-subtle: #e2e8f0;
+      --border-focus: #D9027D;
+      --brand-pink: #D9027D;
+      --brand-pink-hover: #bf026e;
+      --shadow-card: 0 12px 32px -8px rgba(15, 23, 42, 0.08), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+      --alert-err-bg: #fff1f2;
+      --alert-err-border: #fecdd3;
+      --alert-err-text: #be123c;
+      --alert-ok-bg: #f0f9ff;
+      --alert-ok-border: #bae6fd;
+      --alert-ok-text: #0369a1;
     }
-  </script>
 
-  <!-- Firebase App & Auth SDK (v10.14.0) -->
+    html[data-theme="dark"] {
+      --bg-page: #09090b;
+      --bg-card: #121215;
+      --bg-input: #09090b;
+      --bg-btn-secondary: #18181b;
+      --bg-btn-secondary-hover: #27272a;
+      --text-primary: #f4f4f5;
+      --text-secondary: #a1a1aa;
+      --text-muted: #71717a;
+      --border-subtle: #27272a;
+      --border-focus: #D9027D;
+      --brand-pink: #D9027D;
+      --brand-pink-hover: #bf026e;
+      --shadow-card: 0 20px 45px -12px rgba(0, 0, 0, 0.65);
+      --alert-err-bg: rgba(244, 63, 94, 0.12);
+      --alert-err-border: rgba(244, 63, 94, 0.35);
+      --alert-err-text: #fda4af;
+      --alert-ok-bg: rgba(14, 165, 233, 0.12);
+      --alert-ok-border: rgba(14, 165, 233, 0.35);
+      --alert-ok-text: #bae6fd;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg-page);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 24px;
+      transition: background-color 0.18s ease, color 0.18s ease;
+    }
+
+    .topbar {
+      width: 100%;
+      max-width: 420px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+    }
+
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-btn-secondary);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .theme-btn:hover {
+      background: var(--bg-btn-secondary-hover);
+      color: var(--text-primary);
+    }
+
+    .card-wrap {
+      width: 100%;
+      max-width: 400px;
+      margin: auto;
+      padding: 16px 0;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 20px;
+      padding: 36px 32px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .brand-mark {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: #09090b;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+      margin: 0 auto 18px auto;
+    }
+
+    .brand-mark img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      text-align: center;
+      margin-bottom: 6px;
+    }
+
+    .subtitle {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      text-align: center;
+      margin-bottom: 24px;
+    }
+
+    .alert {
+      display: none;
+      border-radius: 12px;
+      padding: 11px 13px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      margin-bottom: 18px;
+      border: 1px solid transparent;
+    }
+
+    .alert.show {
+      display: block;
+    }
+
+    .alert.error {
+      background: var(--alert-err-bg);
+      border-color: var(--alert-err-border);
+      color: var(--alert-err-text);
+    }
+
+    .alert.info {
+      background: var(--alert-ok-bg);
+      border-color: var(--alert-ok-border);
+      color: var(--alert-ok-text);
+    }
+
+    .google-btn {
+      width: 100%;
+      height: 44px;
+      border-radius: 12px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-btn-secondary);
+      color: var(--text-primary);
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .google-btn:hover:not(:disabled) {
+      background: var(--bg-btn-secondary-hover);
+    }
+
+    .google-btn:disabled,
+    .submit-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 20px 0;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .divider::before,
+    .divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border-subtle);
+    }
+
+    .field {
+      margin-bottom: 14px;
+    }
+
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    label {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 6px;
+    }
+
+    .field-header label {
+      margin-bottom: 0;
+    }
+
+    .forgot-link {
+      background: none;
+      border: none;
+      color: var(--brand-pink);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+
+    .forgot-link:hover {
+      text-decoration: underline;
+    }
+
+    .input-wrap {
+      position: relative;
+    }
+
+    input[type="email"],
+    input[type="password"],
+    input[type="text"] {
+      width: 100%;
+      height: 42px;
+      border-radius: 11px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      padding: 0 13px;
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .input-wrap input {
+      padding-right: 54px;
+    }
+
+    input::placeholder {
+      color: var(--text-muted);
+    }
+
+    input:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px rgba(217, 2, 125, 0.14);
+    }
+
+    .toggle-pw {
+      position: absolute;
+      right: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 4px 6px;
+    }
+
+    .submit-btn {
+      width: 100%;
+      height: 44px;
+      margin-top: 6px;
+      border-radius: 12px;
+      border: none;
+      background: var(--brand-pink);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+
+    .submit-btn:hover:not(:disabled) {
+      background: var(--brand-pink-hover);
+    }
+
+    .footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      padding: 8px 0;
+    }
+  </style>
+
   <script type="module">
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.0/firebase-app.js';
-    import { getAuth, signInWithPopup, GoogleAuthProvider } from 'https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js';
+    import {
+      getAuth,
+      signInWithPopup,
+      signInWithRedirect,
+      getRedirectResult,
+      GoogleAuthProvider
+    } from 'https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js';
 
     const firebaseConfig = {
       apiKey: "AIzaSyCGzack1aR1tqLEBFIHRjL2JkgUyfGRPQI",
       authDomain: "rhive-quantum-quoter.firebaseapp.com",
       projectId: "rhive-quantum-quoter",
-      storageBucket: "rhive-quantum-quoter.firebasestorage.app",
-      messagingSenderId: "910835773728",
       appId: "1:910835773728:web:b48e537f3a653a2c96a745"
     };
 
@@ -66,311 +370,281 @@
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
 
-    window.authInstance = auth;
-    window.googleProvider = provider;
-    window.signInWithPopup = signInWithPopup;
+    window.__rhiveGoogleAuth = {
+      auth,
+      provider,
+      signInWithPopup,
+      signInWithRedirect
+    };
+
+    getRedirectResult(auth)
+      .then(function(result) {
+        if (result && result.user && typeof window.__completeGoogleIdTokenSignIn === 'function') {
+          window.__completeGoogleIdTokenSignIn(result.user);
+        }
+      })
+      .catch(function(err) {
+        if (err && err.message && typeof window.__showLoginAlert === 'function') {
+          window.__showLoginAlert('Unable to complete Google sign-in. Please try again.', true);
+        }
+      });
   </script>
 </head>
-<body class="min-h-screen bg-slate-50 flex flex-col justify-between p-4 sm:p-6 text-slate-900 font-sans selection:bg-pink-100 selection:text-rhive-pink">
-
-  <!-- Executive Header Brand -->
-  <header class="w-full max-w-md mx-auto flex items-center justify-between py-2">
-    <div class="flex items-center space-x-2.5">
-      <div class="w-9 h-9 rounded-[12px] bg-black flex items-center justify-center p-1.5 shadow-sm">
-        <img src="/rhive-logo-white.png" alt="RHIVE Logo" class="w-full h-full object-contain">
-      </div>
-      <div>
-        <h1 class="text-sm font-black tracking-tight uppercase text-slate-900">RHIVE Sovereign OS</h1>
-        <p class="text-[10px] font-mono text-slate-400">Telephony &bull; Gemini Live &bull; Executive Gate</p>
-      </div>
-    </div>
-    <span class="text-[9px] font-mono px-2 py-0.5 bg-pink-100 text-rhive-pink font-bold rounded-full">PRIVATE VAULT</span>
+<body>
+  <header class="topbar">
+    <button type="button" id="themeToggleBtn" class="theme-btn" aria-label="Toggle color theme">
+      <span id="themeIcon">🌙</span>
+      <span id="themeLabel">Dark</span>
+    </button>
   </header>
 
-  <!-- Main Executive Card -->
-  <main class="w-full max-w-md mx-auto my-auto py-4">
-    <div class="bg-white border-2 border-slate-200 rounded-[24px] p-6 sm:p-8 shadow-subtle-card space-y-6">
-      
-      <!-- Brand Title & Welcome -->
-      <div class="text-center space-y-2">
-        <div class="inline-flex p-3 bg-slate-50 border border-slate-200 rounded-[16px] text-rhive-pink mb-1 shadow-sm">
-          <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
-          </svg>
-        </div>
-        <h2 class="text-2xl font-black tracking-tight text-slate-900">Executive Authorization</h2>
-        <p class="text-xs text-slate-500 leading-relaxed font-sans">
-          Protected executive environment. Sign in with your RHIVE identity.
-        </p>
+  <main class="card-wrap">
+    <div class="card">
+      <div class="brand-mark">
+        <img src="/rhive-logo-white.png" alt="RHIVE Construction">
       </div>
+      <h1>Sign in</h1>
+      <p class="subtitle">Continue to your RHIVE account</p>
 
-      <!-- Live Error / Notification Banner -->
-      <div id="statusBanner" class="hidden rounded-[14px] p-3 text-xs font-mono"></div>
+      <div id="statusBanner" class="alert" role="alert"></div>
 
-      <!-- 1-Click Fast Pass for Michael (Work & Personal) -->
-      <div class="space-y-2">
-        <button onclick="handleInstantClearance('michael@rhiveconstruction.com')" class="w-full py-3 px-4 bg-gradient-to-r from-rhive-pink to-pink-600 hover:from-pink-600 hover:to-pink-700 text-white font-mono font-bold text-xs uppercase tracking-wider rounded-[14px] shadow-pink-glow transition flex items-center justify-center space-x-2 cursor-pointer">
-          <span>⚡</span>
-          <span>1-Click Sign-In: Work (michael@rhiveconstruction.com)</span>
-        </button>
-        <button onclick="handleInstantClearance('mjrob14@gmail.com')" class="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-mono font-bold text-xs uppercase tracking-wider rounded-[14px] shadow-sm transition flex items-center justify-center space-x-2 cursor-pointer">
-          <span>⚡</span>
-          <span>1-Click Sign-In: Personal (mjrob14@gmail.com)</span>
-        </button>
-      </div>
+      <button type="button" id="googleSignInBtn" class="google-btn">
+        <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+        </svg>
+        <span>Continue with Google</span>
+      </button>
 
-      <!-- Access Key Banner -->
-      <div class="p-3 bg-amber-50 border-2 border-amber-200 rounded-[14px] flex items-center justify-between font-mono text-xs">
-        <div>
-          <span class="text-amber-800 font-bold uppercase text-[10px] block">Executive Access Key:</span>
-          <span class="text-slate-900 font-extrabold text-sm tracking-widest select-all">rhive2026</span>
-        </div>
-        <button type="button" onclick="quickFillPasskey()" class="px-2.5 py-1 bg-amber-200 hover:bg-amber-300 text-amber-900 font-bold text-[10px] uppercase rounded-[8px] transition">
-          Auto Fill
-        </button>
-      </div>
+      <div class="divider">or</div>
 
-      <!-- Executive Email & Passkey Form -->
-      <form id="emailLoginForm" class="space-y-3.5" onsubmit="handleEmailAuthSubmit(event)">
-        <div class="space-y-1">
-          <label class="text-[10px] font-mono uppercase font-bold text-slate-600 tracking-wider">Executive Work Email</label>
-          <input type="email" id="emailInput" value="michael@rhiveconstruction.com" placeholder="name@rhiveconstruction.com" required
-                 class="w-full bg-slate-50 border-2 border-slate-200 rounded-[12px] px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-rhive-pink transition">
+      <form id="credentialsForm" novalidate>
+        <div class="field">
+          <label for="emailInput">Email</label>
+          <input
+            type="email"
+            id="emailInput"
+            name="email"
+            autocomplete="username"
+            placeholder="Email address"
+            required
+          >
         </div>
 
-        <div class="space-y-1">
-          <label class="text-[10px] font-mono uppercase font-bold text-slate-600 tracking-wider">Executive Passkey</label>
-          <div class="relative">
-            <input type="password" id="passkeyInput" value="rhive2026" placeholder="Enter executive passkey..." autocomplete="current-password" required
-                   class="w-full bg-slate-50 border-2 border-slate-200 rounded-[12px] px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-rhive-pink transition">
-            <button type="button" onclick="togglePasskeyVisibility()" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 text-xs font-mono">
-              👁️
-            </button>
+        <div class="field">
+          <div class="field-header">
+            <label for="passwordInput">Password</label>
+            <a
+              href="https://app.rhiveconstruction.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="forgot-link"
+            >Forgot password?</a>
+          </div>
+          <div class="input-wrap">
+            <input
+              type="password"
+              id="passwordInput"
+              name="password"
+              autocomplete="current-password"
+              placeholder="Password"
+              required
+            >
+            <button type="button" id="togglePwBtn" class="toggle-pw" aria-label="Show password">Show</button>
           </div>
         </div>
 
-        <button type="submit" class="w-full py-2.5 px-4 bg-black hover:bg-slate-800 text-white font-mono font-bold text-xs uppercase tracking-wider rounded-[12px] transition flex items-center justify-center space-x-1.5 shadow-sm">
-          <span>SIGN IN TO SOVEREIGN OS</span>
-          <span>&rarr;</span>
-        </button>
+        <button type="submit" id="submitBtn" class="submit-btn">Sign in</button>
       </form>
-
-      <!-- Divider -->
-      <div class="relative flex items-center justify-center">
-        <div class="border-t border-slate-200 w-full"></div>
-        <span class="bg-white px-3 text-[10px] font-mono uppercase text-slate-400">or sign in with google</span>
-      </div>
-
-      <!-- Google Sign In Button Container -->
-      <div class="space-y-2">
-        <button type="button" id="googleSignInBtn" onclick="handleGoogleSignInClick()" class="w-full py-3 px-4 bg-white hover:bg-slate-50 border-2 border-slate-200 hover:border-slate-300 text-slate-800 font-mono font-bold text-xs uppercase tracking-wider rounded-[14px] shadow-sm transition flex items-center justify-center space-x-3 cursor-pointer">
-          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-            <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-            <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-            <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-            <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-          </svg>
-          <span>Sign In with Google</span>
-        </button>
-      </div>
-
-      <!-- Whitelisted Personnel Quick-Select Grid -->
-      <div class="bg-slate-50 border border-slate-200 rounded-[16px] p-3 space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="text-[10px] font-mono uppercase tracking-wider font-bold text-slate-500">Authorized Personnel Whitelist</span>
-          <span class="text-[9px] font-mono text-emerald-600 font-bold bg-emerald-50 px-1.5 py-0.5 rounded-full border border-emerald-200">Active</span>
-        </div>
-        <div class="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
-          <button type="button" onclick="quickSelectUser('michael@rhiveconstruction.com')" class="p-2 bg-white hover:bg-pink-50 border border-slate-200 hover:border-rhive-pink rounded-[10px] text-left transition flex flex-col">
-            <span class="font-bold text-slate-900 truncate">Michael (Work)</span>
-            <span class="text-[9px] text-rhive-pink font-semibold">michael@rhive...</span>
-          </button>
-          <button type="button" onclick="quickSelectUser('mjrob14@gmail.com')" class="p-2 bg-white hover:bg-pink-50 border border-slate-200 hover:border-rhive-pink rounded-[10px] text-left transition flex flex-col">
-            <span class="font-bold text-slate-900 truncate">Michael (Personal)</span>
-            <span class="text-[9px] text-rhive-pink font-semibold">mjrob14@gmail...</span>
-          </button>
-          <button type="button" onclick="quickSelectUser('kara@rhiveconstruction.com')" class="p-2 bg-white hover:bg-pink-50 border border-slate-200 hover:border-rhive-pink rounded-[10px] text-left transition flex flex-col">
-            <span class="font-bold text-slate-900 truncate">Kara Robinson</span>
-            <span class="text-[9px] text-slate-400">President (Ops)</span>
-          </button>
-          <button type="button" onclick="quickSelectUser('sheena@rhiveconstruction.com')" class="p-2 bg-white hover:bg-pink-50 border border-slate-200 hover:border-rhive-pink rounded-[10px] text-left transition flex flex-col">
-            <span class="font-bold text-slate-900 truncate">Sheena</span>
-            <span class="text-[9px] text-slate-400">Lead Estimator</span>
-          </button>
-        </div>
-      </div>
-
     </div>
   </main>
 
-  <!-- Footer -->
-  <footer class="w-full max-w-md mx-auto text-center py-2 text-[10px] font-mono text-slate-400 space-y-0.5">
-    <div>RHIVE SOVEREIGN TELEPHONY OS &bull; REV 82</div>
-    <div class="text-[9px] text-slate-300">Honey AI &bull; Full-Duplex WebRTC &bull; Google Contacts Sync</div>
+  <footer class="footer">
+    &copy; RHIVE Construction
   </footer>
 
   <script>
-    function showStatus(text, isError = false) {
-      const banner = document.getElementById('statusBanner');
-      banner.textContent = text;
-      banner.className = `rounded-[14px] p-3 text-xs font-mono ${
-        isError 
-          ? 'bg-rose-50 text-rose-700 border border-rose-200' 
-          : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-      }`;
-      banner.classList.remove('hidden');
-    }
+    (function() {
+      var themeBtn = document.getElementById('themeToggleBtn');
+      var themeIcon = document.getElementById('themeIcon');
+      var themeLabel = document.getElementById('themeLabel');
+      var metaTheme = document.getElementById('metaThemeColor');
+      var banner = document.getElementById('statusBanner');
+      var form = document.getElementById('credentialsForm');
+      var emailInput = document.getElementById('emailInput');
+      var passwordInput = document.getElementById('passwordInput');
+      var togglePwBtn = document.getElementById('togglePwBtn');
+      var submitBtn = document.getElementById('submitBtn');
+      var googleBtn = document.getElementById('googleSignInBtn');
 
-    function togglePasskeyVisibility() {
-      const input = document.getElementById('passkeyInput');
-      input.type = input.type === 'password' ? 'text' : 'password';
-    }
-
-    function quickFillPasskey() {
-      document.getElementById('passkeyInput').value = 'rhive2026';
-      showStatus('Passkey filled: rhive2026. Ready to sign in.', false);
-    }
-
-    function quickSelectUser(email) {
-      document.getElementById('emailInput').value = email;
-      document.getElementById('passkeyInput').value = 'rhive2026';
-      showStatus(`Selected: ${email}. Ready to sign in.`, false);
-    }
-
-    function getReturnUrl() {
-      const params = new URLSearchParams(window.location.search);
-      return params.get('return') || '/dialer';
-    }
-
-    async function handleInstantClearance(email) {
-      document.getElementById('emailInput').value = email || 'michael@rhiveconstruction.com';
-      document.getElementById('passkeyInput').value = 'rhive2026';
-      await handleEmailAuthSubmit();
-    }
-
-    async function handleInstantSuperAdmin() {
-      await handleInstantClearance('michael@rhiveconstruction.com');
-    }
-
-    async function handleEmailAuthSubmit(e) {
-      if (e) e.preventDefault();
-      const email = document.getElementById('emailInput').value.trim();
-      const passkey = document.getElementById('passkeyInput').value.trim();
-
-      if (!email || !passkey) {
-        showStatus('Please enter both work email and executive passkey', true);
-        return;
+      function syncThemeUi() {
+        var current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        themeIcon.textContent = current === 'dark' ? '☀️' : '🌙';
+        themeLabel.textContent = current === 'dark' ? 'Light' : 'Dark';
+        if (metaTheme) metaTheme.setAttribute('content', current === 'dark' ? '#09090b' : '#f8fafc');
       }
 
-      try {
-        showStatus('Authenticating executive clearance...', false);
-        const res = await fetch('/api/auth/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, passkey })
-        });
-        const data = await res.json();
-        if (data.authorized) {
-          localStorage.setItem('rhive_auth_token', data.token);
-          localStorage.setItem('rhive_user', JSON.stringify({
-            email: data.email,
-            name: data.name,
-            role: data.role,
-            permissions: data.permissions
-          }));
-          showStatus(`Clearance Granted: Welcome ${data.name}! Launching Sovereign OS...`, false);
-          setTimeout(() => {
-            window.location.href = getReturnUrl();
-          }, 450);
-        } else {
-          showStatus(data.error || 'Authentication rejected. Verify email and passkey.', true);
-        }
-      } catch (err) {
-        showStatus('Connection failed: ' + err.message, true);
+      syncThemeUi();
+
+      themeBtn.addEventListener('click', function() {
+        var current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        var next = current === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('rhive_theme', next); } catch (_) {}
+        syncThemeUi();
+      });
+
+      togglePwBtn.addEventListener('click', function() {
+        var isPw = passwordInput.type === 'password';
+        passwordInput.type = isPw ? 'text' : 'password';
+        togglePwBtn.textContent = isPw ? 'Hide' : 'Show';
+        togglePwBtn.setAttribute('aria-label', isPw ? 'Hide password' : 'Show password');
+      });
+
+      function showAlert(message, isError) {
+        banner.textContent = message;
+        banner.className = 'alert show ' + (isError ? 'error' : 'info');
       }
-    }
+      window.__showLoginAlert = showAlert;
 
-    async function handleGoogleSignInClick() {
-      const btn = document.getElementById('googleSignInBtn');
-      if (btn) btn.disabled = true;
+      function getReturnUrl() {
+        try {
+          var params = new URLSearchParams(window.location.search);
+          var ret = params.get('return');
+          if (ret && ret.startsWith('/') && !ret.startsWith('//') && ret !== '/login') {
+            return ret;
+          }
+        } catch (_) {}
+        return '/dialer';
+      }
 
-      try {
-        if (!window.authInstance || !window.googleProvider || !window.signInWithPopup) {
-          showStatus('Initializing Google Identity service, please retry in 1 second...', false);
-          if (btn) btn.disabled = false;
+      function persistAndRedirect(data) {
+        localStorage.setItem('rhive_auth_token', data.token);
+        localStorage.setItem('rhive_user', JSON.stringify({
+          email: data.email,
+          name: data.name,
+          role: data.role,
+          permissions: data.permissions
+        }));
+        window.location.replace(getReturnUrl());
+      }
+
+      form.addEventListener('submit', async function(e) {
+        e.preventDefault();
+        var email = (emailInput.value || '').trim();
+        var password = passwordInput.value || '';
+
+        if (!email || !password) {
+          showAlert('Please enter your email address and password.', true);
           return;
         }
 
-        showStatus('Opening Google Sign-In popup...', false);
-        const result = await window.signInWithPopup(window.authInstance, window.googleProvider);
-        const user = result.user;
-        showStatus(`Verifying ${user.email} with RHIVE Authority...`, false);
-        const idToken = await user.getIdToken();
+        submitBtn.disabled = true;
+        googleBtn.disabled = true;
+        showAlert('Signing in...', false);
 
-        const res = await fetch('/api/auth/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-            idToken: idToken,
-            email: user.email,
-            name: user.displayName
-          })
-        });
-        const data = await res.json();
-        if (data.authorized) {
-          localStorage.setItem('rhive_auth_token', data.token);
-          localStorage.setItem('rhive_user', JSON.stringify({
-            email: data.email,
-            name: data.name,
-            role: data.role,
-            permissions: data.permissions
-          }));
-          showStatus(`Clearance Confirmed: Welcome ${data.name}! Redirecting...`, false);
-          setTimeout(() => {
-            window.location.href = getReturnUrl();
-          }, 400);
-        } else {
-          showStatus(data.error || 'Google account not authorized on RHIVE whitelist', true);
-          if (btn) btn.disabled = false;
-        }
-      } catch (err) {
-        console.error('Google Sign-in error:', err);
-        if (btn) btn.disabled = false;
-        if (err.code === 'auth/popup-closed-by-user') {
-          showStatus('Sign-in cancelled by user.', true);
-        } else {
-          showStatus('Google Sign-in: ' + (err.message || err.code), true);
-        }
-      }
-    }
-
-    // Auto-check auth on load
-    window.addEventListener('DOMContentLoaded', () => {
-      const params = new URLSearchParams(window.location.search);
-      const urlPasskey = params.get('passkey');
-      const urlEmail = params.get('email');
-      if (urlPasskey === 'rhive2026' || urlPasskey === 'RHIVE2026') {
-        document.getElementById('emailInput').value = urlEmail || 'michael@rhiveconstruction.com';
-        document.getElementById('passkeyInput').value = urlPasskey;
-        handleEmailAuthSubmit();
-        return;
-      }
-
-      const existingToken = localStorage.getItem('rhive_auth_token');
-      const existingUser = localStorage.getItem('rhive_user');
-      if (existingToken && existingUser) {
         try {
-          const user = JSON.parse(existingUser);
-          showStatus(`Active session detected for ${user.name || user.email}. Redirecting...`, false);
-          setTimeout(() => {
-            window.location.href = getReturnUrl();
-          }, 300);
-        } catch (e) {
-          localStorage.removeItem('rhive_auth_token');
-          localStorage.removeItem('rhive_user');
+          var res = await fetch('/api/auth/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: email, password: password })
+          });
+          var data = await res.json();
+          if (res.ok && data && data.authorized) {
+            persistAndRedirect(data);
+            return;
+          }
+          showAlert((data && data.error) || 'Invalid email or password.', true);
+        } catch (_) {
+          showAlert('Unable to reach sign-in service. Please try again.', true);
+        } finally {
+          submitBtn.disabled = false;
+          googleBtn.disabled = false;
+        }
+      });
+
+      async function completeGoogleUser(user) {
+        submitBtn.disabled = true;
+        googleBtn.disabled = true;
+        showAlert('Signing in...', false);
+        try {
+          var idToken = await user.getIdToken();
+          var res = await fetch('/api/auth/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              idToken: idToken,
+              email: user.email,
+              name: user.displayName
+            })
+          });
+          var data = await res.json();
+          if (res.ok && data && data.authorized) {
+            persistAndRedirect(data);
+            return;
+          }
+          showAlert((data && data.error) || 'This Google account does not have access.', true);
+        } catch (_) {
+          showAlert('Google sign-in verification failed. Please try again.', true);
+        } finally {
+          submitBtn.disabled = false;
+          googleBtn.disabled = false;
         }
       }
-    });
+      window.__completeGoogleIdTokenSignIn = completeGoogleUser;
+
+      googleBtn.addEventListener('click', async function() {
+        var g = window.__rhiveGoogleAuth;
+        if (!g || !g.auth) {
+          showAlert('Initializing Google sign-in, please try again in a moment.', false);
+          return;
+        }
+        googleBtn.disabled = true;
+        submitBtn.disabled = true;
+        try {
+          var result = await g.signInWithPopup(g.auth, g.provider);
+          if (result && result.user) {
+            await completeGoogleUser(result.user);
+            return;
+          }
+        } catch (err) {
+          var code = (err && err.code) || '';
+          if (code === 'auth/popup-blocked') {
+            await g.signInWithRedirect(g.auth, g.provider);
+            return;
+          }
+          if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+            showAlert('Google sign-in was cancelled.', true);
+          } else {
+            showAlert('Google sign-in could not be completed. Please try again.', true);
+          }
+        } finally {
+          googleBtn.disabled = false;
+          submitBtn.disabled = false;
+        }
+      });
+
+      // Redirect automatically if an active valid session already exists (unless ?logout=1)
+      var params = new URLSearchParams(window.location.search);
+      if (params.get('logout') === '1') {
+        localStorage.removeItem('rhive_auth_token');
+        localStorage.removeItem('rhive_user');
+      } else {
+        var existingToken = localStorage.getItem('rhive_auth_token');
+        var existingUser = localStorage.getItem('rhive_user');
+        if (existingToken && existingUser) {
+          try {
+            JSON.parse(existingUser);
+            window.location.replace(getReturnUrl());
+          } catch (_) {
+            localStorage.removeItem('rhive_auth_token');
+            localStorage.removeItem('rhive_user');
+          }
+        }
+      }
+    })();
   </script>
 </body>
 </html>

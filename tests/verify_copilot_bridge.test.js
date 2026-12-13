@@ -193,11 +193,20 @@ const WebSocket = loadTestWebSocket();
 const {
   COPILOT_WS_PATH,
   COPILOT_SUBPROTOCOL,
+  LIVE_TRANSCRIBE_MODEL,
+  LIVE_COACHING_MODEL,
+  LIVE_COACHING_THINKING_CONFIG,
+  DEFAULT_LIVE_STT_ROLLOVER_MS,
   COACHING_PLAYBOOKS,
   createCopilotStreamBridge,
   createMemoryStore,
-  validateHintInvariantCompliance
+  validateHintInvariantCompliance,
+  decodeMuLawToPcm16,
+  parseLiveAudioFormat,
+  buildLiveTranscribeConfig,
+  shouldTriggerDynamicCoaching
 } = require('../src/voice/copilotStreamBridge');
+const { RHIVE_CUSTOM_VOCABULARY } = require('../services/roofingLexicon');
 
 const vipDirectory = require('../services/vipDirectory');
 
@@ -1128,6 +1137,655 @@ async function main() {
       assert.ok(callDoc);
       assert.strictEqual(callDoc.isDeleted, false);
       assert.ok(!/Owens Corning|1 Layer/i.test(callDoc.aiSummary), 'Silent call MUST NOT hallucinate roofing specs (Invariant I-18)');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 10: Gemini Transcribe Live 1 Persistent Per-Track Streaming (16kHz, 8kHz & Mu-Law)
+  //          + Interim & Final Captions + Instant `copilot_hint` + Clean Shutdown
+  // --------------------------------------------------------------------------
+  await runTest('Streams 16kHz/8kHz PCM16 & decoded mu-law over persistent per-track gemini-transcribe-live-1 sessions with interim+final events & instant copilot_hint', async () => {
+    assert.strictEqual(LIVE_TRANSCRIBE_MODEL, process.env.LIVE_TRANSCRIBE_MODEL || 'gemini-transcribe-live-1');
+    assert.strictEqual(LIVE_COACHING_MODEL, process.env.LIVE_COACHING_MODEL || 'gemini-3.8-flash');
+    assert.deepStrictEqual(LIVE_COACHING_THINKING_CONFIG, { thinkingBudget: 0 });
+    assert.strictEqual(DEFAULT_LIVE_STT_ROLLOVER_MS, 9 * 60 * 1000);
+    assert.ok(Array.isArray(RHIVE_CUSTOM_VOCABULARY) && RHIVE_CUSTOM_VOCABULARY.includes('RHIVE Construction'));
+    assert.ok(RHIVE_CUSTOM_VOCABULARY.includes('Owens Corning Duration FLEX'));
+
+    const liveSessions = [];
+    const mockAiClient = {
+      live: {
+        async connect({ model, config, callbacks }) {
+          const rec = {
+            id: `live_sess_${liveSessions.length + 1}`,
+            model,
+            config,
+            callbacks,
+            inputs: [],
+            closed: false,
+            sendRealtimeInput(payload) {
+              this.inputs.push(payload);
+            },
+            close() {
+              this.closed = true;
+              if (callbacks && typeof callbacks.onclose === 'function') {
+                callbacks.onclose({ code: 1000, reason: 'closed' });
+              }
+            }
+          };
+          liveSessions.push(rec);
+          return rec;
+        }
+      }
+    };
+
+    const store = createMemoryStore();
+    const bridge = createCopilotStreamBridge({
+      store,
+      verifyFirebaseIdToken: createMockVerifier(),
+      aiClient: mockAiClient,
+      liveSttStopDrainMs: 10,
+      logger: { warn() {}, log() {} }
+    });
+    const srv = await startHttpServer(bridge);
+
+    try {
+      const client = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+
+      // Android Pixel start frame (`audio/pcm;rate=16000`)
+      client.ws.send(JSON.stringify({
+        event: 'start',
+        callSid: 'CA_LIVE_STT_01',
+        callerPhone: '+18015551111',
+        rhiveNumber: '+18398676637',
+        assignedUid: 'uid_michael',
+        mimeType: 'audio/pcm;rate=16000',
+        client: 'android_pixel'
+      }));
+      const dossierEvt = await client.waitFor((m) => m.type === 'caller_dossier');
+      assert.strictEqual(dossierEvt.liveTranscribeModel, LIVE_TRANSCRIBE_MODEL);
+      assert.strictEqual(dossierEvt.liveCoachingModel, LIVE_COACHING_MODEL);
+
+      // Stream 2 consecutive 16kHz PCM16 frames on `caller` track -> single persistent session
+      const pcmChunk = Buffer.alloc(640, 0x05);
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        encoding: 'pcm16',
+        sampleRate: 16000,
+        mimeType: 'audio/pcm;rate=16000',
+        payload: pcmChunk.toString('base64')
+      }));
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        encoding: 'pcm16',
+        sampleRate: 16000,
+        mimeType: 'audio/pcm;rate=16000',
+        payload: pcmChunk.toString('base64')
+      }));
+
+      // Stream 8kHz PCM16 on `rep` track -> separate persistent session
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'rep',
+        mimeType: 'audio/pcm;rate=8000',
+        payload: Buffer.alloc(320, 0x07).toString('base64')
+      }));
+
+      // Stream G.711 mu-law (`audio/basic`) on `caller` track -> decoded to 16kHz PCM16 (4x bytes!)
+      const muLawFrame = Buffer.alloc(160, 0x3f);
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        media: { track: 'inbound', payload: muLawFrame.toString('base64') }
+      }));
+
+      await waitMs(40);
+      assert.strictEqual(liveSessions.length, 2, 'Expected 2 persistent per-track Live sessions (caller + rep)');
+
+      const callerLive = liveSessions[0];
+      const repLive = liveSessions[1];
+      assert.strictEqual(callerLive.model, LIVE_TRANSCRIBE_MODEL);
+      assert.deepStrictEqual(callerLive.config.responseModalities, ['TEXT']);
+      assert.strictEqual(
+        callerLive.config.inputAudioTranscription.languageCodes,
+        undefined,
+        'MUST NEVER send languageCodes (throws on Gemini Developer API)'
+      );
+      assert.ok(Array.isArray(callerLive.config.inputAudioTranscription.customVocabulary));
+      assert.strictEqual(callerLive.config.inputAudioTranscription.mode, 'SMART');
+      assert.strictEqual(callerLive.config.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 450);
+
+      // Verify caller received 2x 16kHz PCM chunks + 1x decoded mu-law (160B -> 640B 16kHz PCM16)
+      assert.strictEqual(callerLive.inputs.length, 3);
+      assert.strictEqual(callerLive.inputs[0].audio.mimeType, 'audio/pcm;rate=16000');
+      assert.strictEqual(callerLive.inputs[2].audio.mimeType, 'audio/pcm;rate=16000');
+      assert.strictEqual(Buffer.from(callerLive.inputs[2].audio.data, 'base64').length, muLawFrame.length * 4);
+
+      // Verify rep received 8kHz PCM directly
+      assert.strictEqual(repLive.inputs.length, 1);
+      assert.strictEqual(repLive.inputs[0].audio.mimeType, 'audio/pcm;rate=8000');
+
+      // 1. Emit interim caption from Gemini Transcribe Live 1 -> client gets `transcript_interim` (`isFinal: false`)
+      callerLive.callbacks.onmessage({
+        serverContent: {
+          interimInputTranscription: { text: 'Can you negotiate with my State Farm adjuster in to willa' }
+        }
+      });
+      const interimEvt = await client.waitFor((m) => m.type === 'transcript_interim', 'transcript_interim');
+      assert.strictEqual(interimEvt.event, 'transcript_interim');
+      assert.strictEqual(interimEvt.isFinal, false);
+      assert.strictEqual(interimEvt.speaker, 'caller');
+      assert.ok(interimEvt.text.includes('Tooele'), `Expected lexicon normalization on interim, got: ${interimEvt.text}`);
+
+      // 2. Emit finalized utterance -> feeds handleTranscriptTurn -> emits final `transcript` AND instant UPPA `copilot_hint`
+      callerLive.callbacks.onmessage({
+        serverContent: {
+          inputTranscription: {
+            text: 'Can you negotiate with my State Farm adjuster in to willa and waive our deductible?',
+            languageCode: 'en'
+          }
+        }
+      });
+
+      const finalLineEvt = await client.waitFor(
+        (m) => m.type === 'transcript' && m.line && m.line.source === 'gemini_transcribe_live',
+        'live final transcript'
+      );
+      assert.strictEqual(finalLineEvt.line.isFinal, true);
+      assert.strictEqual(finalLineEvt.line.speaker, 'caller');
+      assert.ok(finalLineEvt.line.text.includes('Tooele'));
+
+      const uppaHint = await client.waitFor(
+        (m) => m.type === 'copilot_hint' && m.hint && m.hint.category === 'insurance_uppa',
+        'instant UPPA copilot_hint'
+      );
+      assert.strictEqual(uppaHint.silentOnly, true);
+      assert.strictEqual(uppaHint.neverSpeakAloud, true);
+      assert.strictEqual(client.binaryFrames.length, 0, 'Must never transmit audio aloud to caller');
+
+      // 3. Stop call -> verify audioStreamEnd + clean shutdown of both Live sessions + persisted telemetry
+      client.ws.send(JSON.stringify({ event: 'stop' }));
+      await client.waitFor((m) => m.type === 'post_call_summary', 'live stt post_call_summary');
+
+      assert.strictEqual(callerLive.closed, true, 'Caller Live session must close cleanly on stop');
+      assert.strictEqual(repLive.closed, true, 'Rep Live session must close cleanly on stop');
+      assert.ok(repLive.inputs.some((i) => i.audioStreamEnd === true), 'Active track with unfinalized audio must send audioStreamEnd before close');
+
+      const transcriptDoc = await store.getDoc('call_transcripts', 'CA_LIVE_STT_01');
+      assert.ok(transcriptDoc);
+      assert.strictEqual(transcriptDoc.turns.length, 1, 'Interim caption must NOT create duplicate turns');
+      assert.strictEqual(transcriptDoc.audioStats.liveStreamFrames, 4);
+      assert.strictEqual(transcriptDoc.audioStats.liveInterimEvents, 1);
+      assert.strictEqual(transcriptDoc.audioStats.liveSttModel, LIVE_TRANSCRIBE_MODEL);
+
+      await client.closeAndWait();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 11: Graceful Developer API Config Fallback & WebM/Opus Buffered Fallback
+  // --------------------------------------------------------------------------
+  await runTest('Gracefully falls back to minimal inputAudioTranscription config if rejected, and routes WebM/Opus to buffered STT', async () => {
+    const connectConfigs = [];
+    let liveClosedCount = 0;
+    let bufferedCalls = 0;
+
+    const mockAiClient = {
+      live: {
+        async connect({ model, config, callbacks }) {
+          connectConfigs.push(JSON.parse(JSON.stringify(config)));
+          if (config.inputAudioTranscription && (config.inputAudioTranscription.customVocabulary || config.inputAudioTranscription.mode)) {
+            throw new Error('Unsupported extended inputAudioTranscription parameter on strict endpoint');
+          }
+          return {
+            model,
+            config,
+            callbacks,
+            sendRealtimeInput() {},
+            close() { liveClosedCount += 1; }
+          };
+        }
+      },
+      models: {
+        async generateContent() {
+          bufferedCalls += 1;
+          return {
+            text: JSON.stringify({
+              hasSpeech: true,
+              text: "We need Owens Corning Duration FLEX on our Bountiful home."
+            })
+          };
+        }
+      }
+    };
+
+    const bridge = createCopilotStreamBridge({
+      store: createMemoryStore(),
+      verifyFirebaseIdToken: createMockVerifier(),
+      aiClient: mockAiClient,
+      audioFlushBytes: 24,
+      liveSttStopDrainMs: 0,
+      logger: { warn() {}, log() {} }
+    });
+    const srv = await startHttpServer(bridge);
+
+    try {
+      // 11a. Strict endpoint rejects extended config -> auto-retries with minimal `{ responseModalities:['TEXT'], inputAudioTranscription:{} }`
+      const c1 = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+      c1.ws.send(JSON.stringify({ event: 'start', callSid: 'CA_CONFIG_FALLBACK', callerPhone: '+18015552222', mimeType: 'audio/pcm;rate=16000' }));
+      await c1.waitFor((m) => m.type === 'caller_dossier');
+      c1.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        mimeType: 'audio/pcm;rate=16000',
+        payload: Buffer.alloc(160, 0x09).toString('base64')
+      }));
+      await waitMs(35);
+      assert.strictEqual(connectConfigs.length, 2, 'Expected 1 extended attempt + 1 minimal fallback attempt');
+      assert.deepStrictEqual(connectConfigs[1], {
+        responseModalities: ['TEXT'],
+        inputAudioTranscription: {}
+      });
+      await c1.closeAndWait();
+      await waitMs(25);
+      assert.strictEqual(liveClosedCount, 1);
+
+      // 11b. WebM/Opus audio MUST bypass Live API and use transcribeBufferedAudioWithGemini fallback
+      const beforeLiveConnects = connectConfigs.length;
+      const c2 = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+      c2.ws.send(JSON.stringify({
+        type: 'copilot.start',
+        callSid: 'CA_WEBM_FALLBACK',
+        callerPhone: '+18015553333',
+        mimeType: 'audio/webm;codecs=opus'
+      }));
+      await c2.waitFor((m) => m.type === 'caller_dossier');
+      c2.ws.send(Buffer.alloc(48, 0x42));
+      const webmLine = await c2.waitFor((m) => m.type === 'transcript' && m.line && m.line.source === 'gemini_flash_stt', 'webm buffered transcript');
+      assert.ok(webmLine.line.text.includes('Owens Corning Duration FLEX'));
+      assert.strictEqual(connectConfigs.length, beforeLiveConnects, 'WebM/Opus must NOT open a gemini-transcribe-live-1 session');
+      assert.ok(bufferedCalls >= 1, 'WebM/Opus must route through transcribeBufferedAudioWithGemini');
+      await c2.closeAndWait();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 12: Proactive Seamless Session Rollover (Timer + `goAway`) & Zero-Drop Continuity
+  // --------------------------------------------------------------------------
+  await runTest('Performs make-before-break proactive rollover & reactive goAway rollover without dropping frames or trailing finals', async () => {
+    const liveSessions = [];
+    const rolloverEvents = [];
+    const lifecycleLog = [];
+
+    const mockAiClient = {
+      live: {
+        async connect({ callbacks }) {
+          const idx = liveSessions.length + 1;
+          lifecycleLog.push(`open:${idx}`);
+          const sess = {
+            idx,
+            callbacks,
+            inputs: [],
+            closed: false,
+            sendRealtimeInput(p) {
+              this.inputs.push(p);
+            },
+            close() {
+              if (!this.closed) {
+                this.closed = true;
+                lifecycleLog.push(`close:${idx}`);
+              }
+            }
+          };
+          liveSessions.push(sess);
+          return sess;
+        }
+      }
+    };
+
+    const store = createMemoryStore();
+    const bridge = createCopilotStreamBridge({
+      store,
+      verifyFirebaseIdToken: createMockVerifier(),
+      aiClient: mockAiClient,
+      liveSttRolloverMs: 120,
+      liveSttRolloverDrainMs: 30,
+      liveSttStopDrainMs: 10,
+      onLiveSttRollover: (evt) => rolloverEvents.push(evt),
+      logger: { warn() {}, log() {} }
+    });
+    const srv = await startHttpServer(bridge);
+
+    try {
+      const client = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+
+      client.ws.send(JSON.stringify({
+        event: 'start',
+        callSid: 'CA_LIVE_ROLLOVER_01',
+        callerPhone: '+18015554444',
+        mimeType: 'audio/pcm;rate=16000'
+      }));
+      await client.waitFor((m) => m.type === 'caller_dossier');
+
+      // Frame 1 opens Session #1
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        mimeType: 'audio/pcm;rate=16000',
+        payload: Buffer.alloc(320, 0x01).toString('base64')
+      }));
+      await waitMs(25);
+      assert.strictEqual(liveSessions.length, 1);
+
+      // Wait for scheduled proactive rollover (120ms) -> Session #2 opens BEFORE Session #1 closes!
+      await waitMs(115);
+      assert.strictEqual(liveSessions.length, 2, `Expected proactive rollover to open session #2, got ${liveSessions.length}`);
+      assert.strictEqual(rolloverEvents[0].reason, 'scheduled_9m_cap');
+
+      // Emit a late finalized utterance on draining Session #1 right before drain completes -> MUST still be captured!
+      liveSessions[0].callbacks.onmessage({
+        serverContent: {
+          inputTranscription: { text: 'First utterance finalized cleanly across rollover seam.', languageCode: 'en' }
+        }
+      });
+      await client.waitFor(
+        (m) => m.type === 'transcript' && m.line && m.line.text.includes('rollover seam'),
+        'draining rollover transcript'
+      );
+
+      // Wait for Session #1 drain close (30ms)
+      await waitMs(40);
+      assert.strictEqual(liveSessions[0].closed, true, 'Old session #1 must close after drain window');
+      assert.ok(
+        lifecycleLog.indexOf('open:2') < lifecycleLog.indexOf('close:1'),
+        `Make-before-break violated! Lifecycle log: ${JSON.stringify(lifecycleLog)}`
+      );
+      assert.ok(liveSessions[0].inputs.some((i) => i.audioStreamEnd === true), 'Old session #1 must receive audioStreamEnd');
+
+      // Frame 2 must route seamlessly to the active replacement session (not closed Session #1)
+      const activeIdxBeforeFrame2 = liveSessions.length - 1;
+      const beforeCount = liveSessions[activeIdxBeforeFrame2].inputs.length;
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        mimeType: 'audio/pcm;rate=16000',
+        payload: Buffer.alloc(320, 0x02).toString('base64')
+      }));
+      await waitMs(20);
+      assert.strictEqual(
+        liveSessions[activeIdxBeforeFrame2].inputs.length,
+        beforeCount + 1,
+        'Post-rollover audio frame must flow seamlessly into the replacement Live session'
+      );
+
+      // Trigger reactive rollover via server `goAway` on current active session
+      const sessionsBeforeGoAway = liveSessions.length;
+      liveSessions[sessionsBeforeGoAway - 1].callbacks.onmessage({ goAway: { timeLeft: '20s' } });
+      await waitMs(35);
+      assert.ok(liveSessions.length > sessionsBeforeGoAway, 'Server goAway must trigger reactive seamless rollover');
+      assert.ok(rolloverEvents.some((e) => e.reason === 'server_go_away'));
+
+      client.ws.send(JSON.stringify({ event: 'stop' }));
+      await client.waitFor((m) => m.type === 'post_call_summary');
+
+      const doc = await store.getDoc('call_transcripts', 'CA_LIVE_ROLLOVER_01');
+      assert.ok(doc.audioStats.liveRollovers >= 2, `Expected >=2 rollovers recorded, got ${doc.audioStats.liveRollovers}`);
+      assert.strictEqual(liveSessions[liveSessions.length - 1].closed, true, 'Latest active session must close cleanly on stop');
+
+      await client.closeAndWait();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 13: Fast Strictly-SILENT, Non-Blocking Dynamic AI Coaching & 18-Invariant Gate
+  // --------------------------------------------------------------------------
+  await runTest('Fires non-blocking silent dynamic AI coaching (gemini-3.8-flash, thinkingBudget:0) on nuanced questions while enforcing 18-invariant & fallback gates', async () => {
+    assert.strictEqual(shouldTriggerDynamicCoaching('Okay thanks'), false, 'Short backchannels must not trigger dynamic AI coaching');
+    assert.strictEqual(
+      shouldTriggerDynamicCoaching('How does your crew handle detaching solar panels without voiding warranty?'),
+      true
+    );
+
+    const llmRequests = [];
+    let responseMode = 'compliant';
+
+    const mockAiClient = {
+      models: {
+        async generateContent(req) {
+          llmRequests.push(req);
+          await waitMs(35); // Deliberately async to verify non-blocking turn emission!
+
+          if (responseMode === 'reject_thinking' && req.config && req.config.thinkingConfig) {
+            throw new Error('thinkingConfig not supported on legacy endpoint');
+          }
+          if (responseMode === 'outage') {
+            throw new Error('Simulated 503 outage');
+          }
+          if (responseMode === 'non_compliant') {
+            return {
+              text: JSON.stringify({
+                shouldCoach: true,
+                title: 'Bad Draft',
+                discTag: 'C',
+                severity: 'high',
+                coachingBullets: ['Quote $78 per sheet'],
+                script: 'We are happy to help and slat boards are $78 per sheet.'
+              })
+            };
+          }
+          return {
+            text: JSON.stringify({
+              shouldCoach: true,
+              title: 'Solar Detach Warranty Assurance',
+              discTag: 'S',
+              severity: 'medium',
+              coachingBullets: [
+                'Coordinate licensed solar technicians for detach and reset.',
+                'Reassure homeowner their solar warranty stays intact.'
+              ],
+              script: 'We coordinate directly with certified solar technicians to detach and reset your panels so your existing solar warranty remains protected.',
+              invariantIds: ['I-06']
+            })
+          };
+        }
+      }
+    };
+
+    const bridge = createCopilotStreamBridge({
+      store: createMemoryStore(),
+      verifyFirebaseIdToken: createMockVerifier(),
+      aiClient: mockAiClient,
+      dynamicCoachingCooldownMs: 0,
+      logger: { warn() {}, log() {} }
+    });
+    const srv = await startHttpServer(bridge);
+
+    try {
+      const client = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+
+      client.ws.send(JSON.stringify({
+        event: 'start',
+        callSid: 'CA_DYNAMIC_COACH_01',
+        callerPhone: '+18015556666',
+        assignedUid: 'uid_michael'
+      }));
+      await client.waitFor((m) => m.type === 'caller_dossier');
+
+      // 13a. Nuanced caller question -> transcript returns IMMEDIATELY (non-blocking), dynamic hint arrives asynchronously!
+      const t0 = Date.now();
+      client.ws.send(JSON.stringify({
+        event: 'transcript',
+        track: 'caller',
+        text: 'We have solar panels on our south roof — how do you handle detach and reset without voiding warranty?'
+      }));
+      const turnEvt = await client.waitFor((m) => m.type === 'transcript' && m.line.speaker === 'caller', 'immediate turn');
+      const turnElapsedMs = Date.now() - t0;
+      assert.ok(turnElapsedMs < 30, `handleTranscriptTurn must be non-blocking (expected <30ms before 35ms LLM, took ${turnElapsedMs}ms)`);
+      assert.ok(turnEvt.line.text.includes('solar panels'));
+
+      const dynHint = await client.waitFor((m) => m.type === 'copilot_hint' && m.dynamicAi === true, 'dynamic AI hint');
+      assert.strictEqual(dynHint.silentOnly, true);
+      assert.strictEqual(dynHint.neverSpeakAloud, true);
+      assert.strictEqual(dynHint.hint.playbookId, 'dynamic_ai_coaching');
+      assert.strictEqual(dynHint.hint.source, 'gemini_dynamic_coaching');
+      assert.strictEqual(dynHint.hint.modelUsed, LIVE_COACHING_MODEL);
+      assert.strictEqual(validateHintInvariantCompliance(dynHint.hint.script).compliant, true);
+      assert.strictEqual(client.binaryFrames.length, 0, 'Dynamic AI coaching must remain strictly SILENT');
+
+      // Verify winning benchmark config was used
+      assert.strictEqual(llmRequests.length, 1);
+      assert.strictEqual(llmRequests[0].model, LIVE_COACHING_MODEL);
+      assert.strictEqual(llmRequests[0].config.responseMimeType, 'application/json');
+      assert.deepStrictEqual(llmRequests[0].config.thinkingConfig, { thinkingBudget: 0 });
+
+      // 13b. Static playbook match MUST take precedence (zero redundant dynamic LLM call!)
+      client.ws.send(JSON.stringify({
+        event: 'transcript',
+        track: 'caller',
+        text: 'Can you waive our deductible on this State Farm hail claim?'
+      }));
+      await client.waitFor((m) => m.type === 'copilot_hint' && m.hint.category === 'insurance_uppa', 'static UPPA');
+      await waitMs(50);
+      assert.strictEqual(llmRequests.length, 1, 'Static playbook match must NOT trigger a redundant dynamic AI coaching call');
+
+      // 13c. Non-compliant LLM output ("happy to help" / "$78") MUST be blocked by 18-invariant gate!
+      responseMode = 'non_compliant';
+      const hintCountBefore = client.messages.filter((m) => m.type === 'copilot_hint').length;
+      client.ws.send(JSON.stringify({
+        event: 'transcript',
+        track: 'caller',
+        text: 'How long does your installation crew take to finish a two-story roof tear off?'
+      }));
+      await waitMs(75);
+      const hintCountAfterBlocked = client.messages.filter((m) => m.type === 'copilot_hint').length;
+      assert.strictEqual(hintCountAfterBlocked, hintCountBefore, 'Non-compliant dynamic AI script MUST be blocked by invariant gate');
+
+      // 13d. Automatic retry without thinkingConfig if endpoint rejects thinkingConfig
+      responseMode = 'reject_thinking';
+      client.ws.send(JSON.stringify({
+        event: 'transcript',
+        track: 'caller',
+        text: 'Do you run a magnetic nail sweep across the driveway and lawn after cleanup?'
+      }));
+      await client.waitFor(
+        (m) => m.type === 'copilot_hint' && m.dynamicAi === true && m.hint.trigger.includes('magnetic nail sweep'),
+        'retry without thinkingConfig hint'
+      );
+
+      // 13e. Graceful silent degradation on LLM 503 outage
+      responseMode = 'outage';
+      client.ws.send(JSON.stringify({
+        event: 'transcript',
+        track: 'caller',
+        text: 'Does your workmanship warranty transfer if we sell the home next year?'
+      }));
+      await waitMs(75);
+      // Session remains alive and responsive to ping
+      client.ws.send(JSON.stringify({ type: 'ping' }));
+      await client.waitFor((m) => m.type === 'pong', 'pong after outage');
+
+      await client.closeAndWait();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 14: Mu-Law Decoder, Live Format Classifier & Abrupt-Stop Trailing Interim Flush
+  // --------------------------------------------------------------------------
+  await runTest('Decodes G.711 mu-law to PCM16 accurately, classifies live vs buffered audio formats, and flushes trailing interim captions on abrupt stop', async () => {
+    // 14a. Mu-Law codec checks
+    const mulawSample = Buffer.from([0x00, 0x7f, 0x80, 0xff]);
+    const pcm16k = decodeMuLawToPcm16(mulawSample, { upsampleTo16k: true });
+    const pcm8k = decodeMuLawToPcm16(mulawSample, { upsampleTo16k: false });
+    assert.strictEqual(pcm16k.length, mulawSample.length * 4);
+    assert.strictEqual(pcm8k.length, mulawSample.length * 2);
+    assert.ok(Math.abs(pcm8k.readInt16LE(0)) > 10000, '0x00 mu-law should decode to strong negative/positive PCM amplitude');
+    assert.strictEqual(decodeMuLawToPcm16(Buffer.alloc(0)).length, 0);
+
+    // 14b. Format classifier checks
+    assert.deepStrictEqual(parseLiveAudioFormat('audio/pcm;rate=16000'), { streamable: true, isMuLaw: false, inputRate: 16000, liveMimeType: 'audio/pcm;rate=16000' });
+    assert.deepStrictEqual(parseLiveAudioFormat('audio/pcm;rate=8000'), { streamable: true, isMuLaw: false, inputRate: 8000, liveMimeType: 'audio/pcm;rate=8000' });
+    assert.deepStrictEqual(parseLiveAudioFormat('audio/basic'), { streamable: true, isMuLaw: true, inputRate: 8000, liveMimeType: 'audio/pcm;rate=16000' });
+    assert.strictEqual(parseLiveAudioFormat('audio/webm;codecs=opus').streamable, false);
+
+    // 14c. Config builder never emits languageCodes
+    const extCfg = buildLiveTranscribeConfig({ useExtendedConfig: true });
+    assert.strictEqual(extCfg.inputAudioTranscription.languageCodes, undefined);
+    assert.deepStrictEqual(buildLiveTranscribeConfig({ useExtendedConfig: false }), {
+      responseModalities: ['TEXT'],
+      inputAudioTranscription: {}
+    });
+
+    // 14d. Trailing unfinalized interim text is flushed into call_transcripts on abrupt stop
+    let liveSess = null;
+    const store = createMemoryStore();
+    const bridge = createCopilotStreamBridge({
+      store,
+      verifyFirebaseIdToken: createMockVerifier(),
+      aiClient: {
+        live: {
+          async connect({ callbacks }) {
+            liveSess = { callbacks, sendRealtimeInput() {}, close() {} };
+            return liveSess;
+          }
+        }
+      },
+      liveSttStopDrainMs: 10,
+      logger: { warn() {}, log() {} }
+    });
+    const srv = await startHttpServer(bridge);
+
+    try {
+      const client = await connectWsAndCollect(srv.wsUrl, undefined, {
+        headers: { Authorization: 'Bearer valid-michael-token' }
+      });
+      client.ws.send(JSON.stringify({ event: 'start', callSid: 'CA_TRAILING_FLUSH', callerPhone: '+18015558888', mimeType: 'audio/pcm;rate=16000' }));
+      await client.waitFor((m) => m.type === 'caller_dossier');
+      client.ws.send(JSON.stringify({
+        event: 'media',
+        track: 'caller',
+        mimeType: 'audio/pcm;rate=16000',
+        payload: Buffer.alloc(160, 0x05).toString('base64')
+      }));
+      await waitMs(25);
+
+      liveSess.callbacks.onmessage({
+        serverContent: {
+          interimInputTranscription: { text: 'We are calling from holiday, ut about a skylight leak' }
+        }
+      });
+      await client.waitFor((m) => m.type === 'transcript_interim');
+
+      // Stop abruptly before any final `inputTranscription` arrives
+      client.ws.send(JSON.stringify({ event: 'stop' }));
+      await client.waitFor((m) => m.type === 'post_call_summary');
+
+      const doc = await store.getDoc('call_transcripts', 'CA_TRAILING_FLUSH');
+      assert.strictEqual(doc.turns.length, 1);
+      assert.strictEqual(doc.turns[0].source, 'gemini_transcribe_live_flush');
+      assert.ok(doc.turns[0].text.includes('Holladay, UT'), `Expected flushed lexicon normalization, got: ${doc.turns[0].text}`);
+
+      await client.closeAndWait();
     } finally {
       await srv.close();
     }

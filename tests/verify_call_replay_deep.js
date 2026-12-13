@@ -346,7 +346,7 @@ async function runDeepReplaySuite() {
         'Unaccepted /transfer-completed (no-answer) cleanly redirects caller back to /transfer-fallback'
       );
 
-      // E. Free custom Welcome-home-to-R-hive hold music verified
+      // E. Free custom Welcome-home-to-RHIVE hold music verified
       const holdTwiml = await axios.post(`http://localhost:${TEST_PORT}/hold-music?option=3&callSid=SIM_REPLAY_1`);
       const holdMp3 = await axios.get(`http://localhost:${TEST_PORT}/audio/rhive_hold_option3_operations.mp3`, { responseType: 'arraybuffer' });
       check(
@@ -354,7 +354,7 @@ async function runDeepReplaySuite() {
         holdTwiml.data.includes('/audio/rhive_hold_option3_operations.mp3') &&
         holdMp3.status === 200 &&
         holdMp3.data.length > 500000,
-        `Self-hosted custom R-hive Lyria hold music serves free from Cloud Run (${holdMp3.data.length} bytes, $0 Twilio cost)`
+        `Self-hosted custom RHIVE Lyria hold music serves free from Cloud Run (${holdMp3.data.length} bytes, $0 Twilio cost)`
       );
 
       // F. Greeting, Light/Friendly tone, JustCall routing lock, Department alignment, Admin Summary & Option A extra details
@@ -374,14 +374,15 @@ async function runDeepReplaySuite() {
       const { applyG2pBrandLock } = require('../services/roofingLexicon');
       check(
         intakeSrc.toLowerCase().includes('this call is recorded for quality') &&
-        intakeSrc.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
+        intakeSrc.includes("R Hive's AI Roof Specialist. This call is recorded for quality.") &&
         !intakeSrc.includes('on a recorded line') &&
         serverSrc.toLowerCase().includes('this call is recorded for quality') &&
-        serverSrc.includes("R-hive's AI Roof Specialist. This call is recorded for quality.") &&
+        serverSrc.includes("R Hive's AI Roof Specialist. This call is recorded for quality.") &&
         !serverSrc.includes('on a recorded line') &&
         serverSrc.includes("tone: 'light_warm_friendly'") &&
         serverSrc.includes('temperature: 0.75') &&
-        applyG2pBrandLock("R-hive's") === "Arr Hive's" &&
+        applyG2pBrandLock("R Hive's") === "Arr Hive's" &&
+        applyG2pBrandLock("RHIVE's") === "Arr Hive's" &&
         serverSrc.includes('alreadySpokeHandoff') &&
         serverSrc.includes('suppressPostToolTransferAudio') &&
         !intakeSrc.includes('Say "Of course! Hold for just a moment while I connect you right now."') &&
@@ -424,7 +425,7 @@ async function runDeepReplaySuite() {
       const leakCheckRating = rateCallPerformance({
         transcript: [
           { role: 'user', text: 'Can I get a quote?' },
-          { role: 'assistant', text: 'Based on your DISC profile as an Eagle, here is our fast plan at R-hive.' }
+          { role: 'assistant', text: 'Based on your DISC profile as an Eagle, here is our fast plan at RHIVE.' }
         ]
       });
       check(
