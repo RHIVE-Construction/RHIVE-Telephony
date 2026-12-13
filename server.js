@@ -6676,6 +6676,16 @@ class CallSession {
 
   dispatchPendingTransfer(drainMs = 450, triggerSource = 'turnComplete') {
     if (this.pendingTransferExecuted || !this.pendingTransferOptions) return;
+    if (!this.pendingTransferMarkSent && this.streamSid && this.twilioWs && this.twilioWs.readyState === WebSocket.OPEN) {
+      this.pendingTransferMarkSent = true;
+      try {
+        this.twilioWs.send(JSON.stringify({
+          event: 'mark',
+          streamSid: this.streamSid,
+          mark: { name: 'transfer_handoff_complete' }
+        }));
+      } catch (_) {}
+    }
     this.pendingTransferExecuted = true;
     this.suppressPostToolTransferAudio = false;
     this.pendingTransferAlreadyAnnounced = false;
@@ -6813,7 +6823,10 @@ class CallSession {
             const result = await this.executeTool(fc.name, fc.args);
             const isSoloProfileUpdate = toolCalls.length === 1 && fc.name === 'update_caller_profile';
             const isSoloSubagentSwitch = toolCalls.length === 1 && fc.name === 'switch_specialist_subagent';
-            const scheduling = (isSoloProfileUpdate || isSoloSubagentSwitch) ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name];
+            const needsImmediateFollowUp = Boolean(result?.vipFastPass || result?.wantsTransferNow);
+            const scheduling = isSoloProfileUpdate
+              ? (needsImmediateFollowUp ? 'WHEN_IDLE' : 'SILENT')
+              : (isSoloSubagentSwitch ? 'WHEN_IDLE' : NON_BLOCKING_TOOL_SCHEDULING[fc.name]);
             return {
               id: fc.id,
               name: fc.name,
@@ -6894,7 +6907,7 @@ class CallSession {
         }
       }
 
-      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio && !this.suppressPostHangupAudio) {
         const rawChunk = msg.serverContent.outputTranscription.text;
         const text = normalizeRoofingTranscript(rawChunk);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
@@ -6944,7 +6957,7 @@ class CallSession {
       }
 
       // 4. Real-Time Audio Streaming (24kHz Linear PCM -> 8kHz Mu-Law with Ambient -> Twilio)
-      if (msg.serverContent?.modelTurn?.parts && !this.suppressPostToolTransferAudio) {
+      if (msg.serverContent?.modelTurn?.parts && !this.suppressPostToolTransferAudio && !this.suppressPostHangupAudio) {
         this.isModelSpeaking = true;
         for (const part of msg.serverContent.modelTurn.parts) {
           if (part.inlineData && part.inlineData.data) {
@@ -7634,6 +7647,7 @@ class CallSession {
 
         return {
           profileUpdated: true,
+          wantsTransferNow: Boolean(wantsTransferNow),
           callerName: callerName || this.sessionData.callerName || null,
           email: normalizedEmail || this.sessionData.callerEmail || null,
           companyName: companyName || null,
@@ -7933,7 +7947,7 @@ class CallSession {
 
         // Event-driven carrier redirect: fires automatically 450ms after Gemini turnComplete finishes
         // speaking Honey's warm handoff phrase (with a safety timer ceiling so transfers never stall).
-        const safetyTimeoutMs = isAfterHoursCall ? 5500 : 4500;
+        const safetyTimeoutMs = isAfterHoursCall ? 8000 : 6000;
         console.log(`[CallSession ${this.callSid}] ⏳ Armed event-driven screened PSTN transfer (turnComplete+450ms, safety ceiling=${safetyTimeoutMs}ms) for handoff ("${handoffPhrase}").`);
         this.armPendingTransfer(transferOptions, safetyTimeoutMs, { alreadySpokeHandoff: false });
 
@@ -8459,8 +8473,17 @@ class CallSession {
 
         this.hangupReason = reason;
         this.goodbyePhrase = goodbyePhrase;
-        // Arm graceful hangup without cutting off speech: waits for turnComplete + 1500ms audio buffer drain
+        // Arm graceful hangup without cutting off speech: waits for turnComplete + audio buffer drain
         this.armGracefulHangup(reason);
+        const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
+        const alreadySpokeFarewell = Boolean(
+          lastTurn && lastTurn.role === 'assistant' &&
+          /(?:goodbye|have a (?:great|wonderful|good) day|have a good one|buh[- ]bye|take care|info@|info at)/i.test(lastTurn.text || '')
+        );
+        if (alreadySpokeFarewell) {
+          this.suppressPostHangupAudio = true;
+          this.onTurnCompleteForHangup(900);
+        }
 
         return {
           callTerminated: true,
@@ -8978,7 +9001,7 @@ class GeminiCallerSession {
         else this.conversationTurns.push({ role: 'honey', text });
       }
 
-      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio && !this.suppressPostHangupAudio) {
         const text = normalizeRoofingTranscript(msg.serverContent.outputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
         if (lastTurn && lastTurn.role === 'caller') lastTurn.text += text;
@@ -9326,7 +9349,7 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
         this.sendToClient({ event: 'transcript', role: 'user', text });
       }
 
-      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio) {
+      if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio && !this.suppressPostHangupAudio) {
         this.hasPendingToolCall = false;
         const text = normalizeRoofingTranscript(msg.serverContent.outputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
