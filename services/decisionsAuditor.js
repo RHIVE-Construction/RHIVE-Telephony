@@ -296,10 +296,11 @@ async function runMultimodalDecisionsAudit({
     });
   }
 
-  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall / Speakerphone Echo Loop
   if (qualitySignals.deadAirStallDetected) {
     deterministicViolations.push({
       id: 'I-14',
+      cluster: 'DEAD_AIR_NO_RESPONSE_STALL',
       status: 'FAIL',
       confidence: 0.99,
       audioEvidence: qualitySignals.deadAirStallReasons.join('; '),
@@ -313,6 +314,7 @@ async function runMultimodalDecisionsAudit({
   ) {
     deterministicViolations.push({
       id: 'I-14',
+      cluster: 'FALSE_BARGE_IN_OR_GREETING_CUTOFF',
       status: 'FAIL',
       confidence: 0.98,
       audioEvidence: falseBargeInRecoveredCount >= 2
@@ -321,15 +323,46 @@ async function runMultimodalDecisionsAudit({
       anchor: 'server.js#CallSession.handleInboundAudio'
     });
   }
+  if (qualitySignals.echoLoopDetected) {
+    deterministicViolations.push({
+      id: 'I-14',
+      cluster: 'ECHO_LOOP_TRANSCRIPT',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: `[ECHO_LOOP_TRANSCRIPT] ${qualitySignals.echoLoopReasons.join('; ')}`,
+      anchor: 'server.js#CallSession.handleGeminiMessage (inputTranscription echo filter)'
+    });
+  }
 
-  // I-15: Single-Session Continuity on Transfer Return (Zero Re-Greeting)
+  // I-15: Single-Session Continuity on Transfer Return, 24/7 Quote Protection & Zero Clipped Handoffs
   if (isFallbackResume && /\b(thanks for calling|thank you for calling|hi!?\s+this is honey!?\s+r[\s-]?hive'?s ai roof specialist)\b/i.test(fullHoneyText)) {
     deterministicViolations.push({
       id: 'I-15',
+      cluster: 'TRANSFER_BRIDGE_OR_FALLBACK_CONTINUITY_DRIFT',
       status: 'FAIL',
       confidence: 0.99,
       audioEvidence: 'Honey re-introduced herself as a brand new call when resuming after hold transfer fallback.',
       anchor: 'server.js#CallSession.initialize (transfer_fallback)'
+    });
+  }
+  if (qualitySignals.unrequestedQuoteTransferHijack) {
+    deterministicViolations.push({
+      id: 'I-15',
+      cluster: 'UNREQUESTED_QUOTE_TRANSFER_HIJACK',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: '[UNREQUESTED_QUOTE_TRANSFER_HIJACK] Caller asked for a roof/gutter/heat-cable quote without requesting a person/transfer, yet Honey hijacked the call into an unrequested transfer/hold.',
+      anchor: 'server.js#CallSession.executeTool (update_caller_profile & transfer_to_specialist)'
+    });
+  }
+  if (qualitySignals.clippedHandoffTurn) {
+    deterministicViolations.push({
+      id: 'I-15',
+      cluster: 'CLIPPED_HANDOFF_SENTENCE',
+      status: 'FAIL',
+      confidence: 0.99,
+      audioEvidence: `[CLIPPED_HANDOFF_SENTENCE] Honey assistant turn cut off mid-handoff: "${String(qualitySignals.clippedHandoffTurn).slice(0, 140)}"`,
+      anchor: 'server.js#CallSession.executeTool (transfer_to_specialist)'
     });
   }
 
@@ -568,10 +601,24 @@ Return ONLY valid JSON:
     }
   }
 
-  // Merge deterministic violations with any LLM verdicts
+  // Merge deterministic violations with any LLM verdicts (preserving all sub-clusters on multi-cluster invariant failures)
   const violationMap = new Map();
   for (const dv of deterministicViolations) {
-    violationMap.set(dv.id, dv);
+    const existing = violationMap.get(dv.id);
+    if (existing) {
+      const mergedClusters = Array.from(new Set([...(existing.clusters || (existing.cluster ? [existing.cluster] : [])), ...(dv.cluster ? [dv.cluster] : [])]));
+      violationMap.set(dv.id, {
+        ...existing,
+        clusters: mergedClusters,
+        confidence: Math.max(Number(existing.confidence || 0.95), Number(dv.confidence || 0.95)),
+        audioEvidence: `${existing.audioEvidence}; ${dv.audioEvidence}`
+      });
+    } else {
+      violationMap.set(dv.id, {
+        ...dv,
+        ...(dv.cluster ? { clusters: [dv.cluster] } : {})
+      });
+    }
   }
   for (const lv of llmVerdicts) {
     if (lv && lv.status === 'FAIL' && lv.id && !violationMap.has(lv.id)) {

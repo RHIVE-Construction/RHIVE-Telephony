@@ -119,13 +119,13 @@ const AQUA_MUST_INVARIANTS = [
     id: 'I-14',
     name: '2.5s Greeting Shield, 240ms Sustained Barge-In & 1.5s False-Interruption Recovery',
     anchor: 'server.js#CallSession.handleInboundAudio',
-    mustRule: 'Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), auto-resume warmly within 1.5s if a transient static spike causes a false barge-in, and never leave dead-air unresponsive stalls after tool calls or caller turns (silentToolStallCount === 0, zero mid-call "can you hear me"/"are you there", zero back-to-back repeated caller phrases).'
+    mustRule: 'Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), auto-resume warmly within 1.5s if a transient static spike causes a false barge-in, filter out speakerphone assistant-echo loops (>=8 words echoing >=70% of the immediately preceding assistant turn), and never leave dead-air unresponsive stalls after tool calls or caller turns (silentToolStallCount === 0, zero mid-call "can you hear me"/"are you there", zero back-to-back repeated caller phrases).'
   },
   {
     id: 'I-15',
     name: 'Live Transfer Ring-Ring Bridge, Zero Conference Beep & Single-Session Continuity',
     anchor: 'server.js#executeScreenedTransfer, /screen-decision & /transfer-fallback',
-    mustRule: 'On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep="false"); on return from hold, keep ambient="none" and resume as the same Honey ("Hey [Name], it\'s Honey back with you—thanks for holding!") — NEVER re-introduce as a new call.'
+    mustRule: 'On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep="false"); never hijack a roof, gutter, or heat-cable quote inquiry into an unrequested transfer unless the caller explicitly asks to speak with a person/specialist; never clip a pre-tool handoff phrase mid-sentence; and on return from hold, keep ambient="none" and resume as the same Honey ("Hey [Name], it\'s Honey back with you—thanks for holding!") — NEVER re-introduce as a new call.'
   },
   {
     id: 'I-16',
@@ -179,7 +179,7 @@ const AQUA_MUST_INVARIANTS = [
     id: 'I-24',
     name: 'Mandatory Voice Email Capture Gate on Residential Quotes',
     anchor: 'prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js',
-    mustRule: 'On every completed residential quote call (duration >=45s or >=5 caller turns, excluding transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller\'s email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing, and whenever the caller corrects any letter or part of their email mid-call, Honey must phonetically re-confirm the corrected email and wait for explicit confirmation before calling update_caller_profile or closing.'
+    mustRule: 'On every completed residential quote call (duration >=45s or >=5 caller turns, or any quote call hijacked into an unrequested transfer, excluding legitimate requested transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller\'s email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing, and whenever the caller corrects any letter or part of their email mid-call, Honey must phonetically re-confirm the corrected email and wait for explicit confirmation before calling update_caller_profile or closing.'
   },
   {
     id: 'I-25',
@@ -204,18 +204,20 @@ const moderatorState = {
 /**
  * Safety guard so automated tests / synthetic simulations NEVER spam Kara & Michael's live Executive Sync space.
  */
-function shouldSuppressExecutiveChat({ callSid = '', callerPhone = '', forceSuppress = false } = {}) {
+function shouldSuppressExecutiveChat({ callSid = '', callerPhone = '', streamSid = '', forceSuppress = false } = {}) {
   if (forceSuppress) return true;
   if (process.env.NODE_ENV === 'test') return true;
-  const sid = String(callSid || '');
-  const phone = String(callerPhone || '');
+  const sid = String(callSid || '').trim();
+  const mSid = String(streamSid || '').trim();
+  const phone = String(callerPhone || '').trim();
+  const strippedPhone = phone.replace(/[\s().-]/g, '');
   if (
+    /^(SIM_|TEST_|CA_TEST|CA_AQUA|CA_E2E|CA_PROD_CANARY|CA_PROD_FALLBACK|CP_TEST|MZ_TEST|MZ_AQUA|MZ_E2E|MZ_PROD_)/i.test(sid) ||
+    /^(SIM_|TEST_|CA_TEST|CA_AQUA|CA_E2E|CP_TEST|MZ_TEST|MZ_AQUA|MZ_E2E)/i.test(mSid) ||
+    /^(SIM_|TEST_|CA_TEST|CA_AQUA|CA_E2E|CP_TEST|MZ_TEST|MZ_AQUA|MZ_E2E)/i.test(phone) ||
     sid.includes('TEST') ||
-    sid.startsWith('SIM_') ||
-    sid.startsWith('CA_AQUA_') ||
-    phone.includes('+1801555') ||
-    phone.includes('+1800555') ||
-    phone.startsWith('SIM_')
+    /^\+?1?\d{3}555\d{4}$/.test(strippedPhone) ||
+    (/[A-Za-z_]/.test(phone) && !/^(?:unknown|anonymous|restricted|blocked|private|unavailable|no\s*phone|n\/?a)$/i.test(phone) && !/^client:/i.test(phone))
   ) {
     return true;
   }
@@ -429,7 +431,7 @@ async function evaluateTrajectoryAgainst13Invariants({
     });
   }
 
-  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall
+  // I-14: False Barge-In Cutoff / Mid-Call Interruption Recovery Storm / Dead-Air Unresponsive Agent Stall / Speakerphone Echo Loop
   if (qualitySignals.deadAirStallDetected) {
     violations.push({
       invariantId: 'I-14',
@@ -454,8 +456,18 @@ async function evaluateTrajectoryAgainst13Invariants({
         : `False barge-in cut off Honey (${bargeInCount} barge-ins, 0 caller words, ${falseBargeInRecoveredCount} recoveries over ${durationSec}s).`
     });
   }
+  if (qualitySignals.echoLoopDetected) {
+    violations.push({
+      invariantId: 'I-14',
+      cluster: 'ECHO_LOOP_TRANSCRIPT',
+      severity: 'CRITICAL',
+      anchor: 'server.js#CallSession.handleGeminiMessage (inputTranscription echo filter)',
+      evidence: `[ECHO_LOOP_TRANSCRIPT] ${qualitySignals.echoLoopReasons.join('; ')}`,
+      goldfishVerified: true
+    });
+  }
 
-  // I-15: Single-Session Continuity on Transfer Return (Zero Re-Greeting)
+  // I-15: Single-Session Continuity on Transfer Return, 24/7 Quote Protection Against Unrequested Transfers & Zero Clipped Handoffs
   if (isFallbackResume && /\b(thanks for calling|thank you for calling|hi!?\s+this is honey!?\s+r[\s-]?hive'?s ai roof specialist)\b/i.test(fullHoneyText)) {
     violations.push({
       invariantId: 'I-15',
@@ -463,6 +475,26 @@ async function evaluateTrajectoryAgainst13Invariants({
       severity: 'HIGH',
       anchor: 'server.js#CallSession.initialize (transfer_fallback)',
       evidence: 'Honey re-introduced herself as a brand new caller instead of resuming after hold.'
+    });
+  }
+  if (qualitySignals.unrequestedQuoteTransferHijack) {
+    violations.push({
+      invariantId: 'I-15',
+      cluster: 'UNREQUESTED_QUOTE_TRANSFER_HIJACK',
+      severity: 'CRITICAL',
+      anchor: 'server.js#CallSession.executeTool (update_caller_profile & transfer_to_specialist)',
+      evidence: '[UNREQUESTED_QUOTE_TRANSFER_HIJACK] Caller asked for a roof/gutter/heat-cable quote and never asked to speak with a person/specialist, yet Honey hijacked the call into an unrequested transfer/hold.',
+      goldfishVerified: true
+    });
+  }
+  if (qualitySignals.clippedHandoffTurn) {
+    violations.push({
+      invariantId: 'I-15',
+      cluster: 'CLIPPED_HANDOFF_SENTENCE',
+      severity: 'HIGH',
+      anchor: 'server.js#CallSession.executeTool (transfer_to_specialist)',
+      evidence: `[CLIPPED_HANDOFF_SENTENCE] Honey assistant turn cut off mid-handoff: "${String(qualitySignals.clippedHandoffTurn).slice(0, 140)}"`,
+      goldfishVerified: true
     });
   }
 

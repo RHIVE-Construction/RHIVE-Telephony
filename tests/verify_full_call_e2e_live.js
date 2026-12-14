@@ -21,8 +21,9 @@
  *           1-question check, single handoff phrase, transfer_to_specialist).
  *   Flow 4: Google Business Profile / SEO Solicitor Quarantine (zero transfer,
  *           "info at R Hive construction dot com" redirect, immediate hangup_call).
- *   Flow 5: John McIntyre — Standalone Gutter-Only + Heat Cable + Email Correction
- *           (sande14 -> ned14@gmail.com), ZERO roof-only questions, ZERO gutter guards,
+ *   Flow 5: Joe Dominguez — After-Hours Standalone Rain Gutter-Only + Heat Cable +
+ *           Email Correction (sande14 -> ned14@gmail.com), ZERO UNPHC surname assumption,
+ *           ZERO unrequested transfer, ZERO roof-only questions, ZERO gutter guards,
  *           ZERO banned "help", ZERO dead-air tool stalls, service-aware gutter SMS & 25/25 AQuA.
  *
  * Usage:
@@ -42,6 +43,7 @@ const { normalizeRoofingTranscript } = require('../services/roofingLexicon');
 
 function normalizeAsrForAudit(text) {
   return normalizeRoofingTranscript(String(text || ''))
+    .replace(/\bAI\s+root\s+specialist\b/gi, 'AI Roof Specialist')
     .replace(/\binfo\s*@\s*our[\s-]*hive\s*construction\.com\b/gi, 'info@rhiveconstruction.com')
     .replace(/\binfo\s+at\s+our[\s-]*hive\s+construction\s+dot\s+com\b/gi, 'info at R Hive construction dot com')
     .replace(/\bour[\s-]+hive('s)?\b/gi, (_, poss) => (poss ? "RHIVE's" : 'RHIVE'));
@@ -337,7 +339,7 @@ async function transcribeHoneyMuLaw(ai, muLawBuf) {
 // REAL-TIME FULL-DUPLEX /media-stream LIVE VOICE CALL DRIVER
 // ----------------------------------------------------------------------------
 class LiveVoiceCallDriver {
-  constructor({ wsUrl, callSid, callerPhone, ai, serverLogs = null, verbose = false }) {
+  constructor({ wsUrl, callSid, callerPhone, ai, serverLogs = null, verbose = false, customParameters = null }) {
     this.wsUrl = wsUrl;
     this.callSid = callSid;
     this.streamSid = 'MZ_E2E_' + callSid.slice(-14);
@@ -345,6 +347,7 @@ class LiveVoiceCallDriver {
     this.ai = ai;
     this.serverLogs = serverLogs;
     this.verbose = verbose;
+    this.extraCustomParameters = customParameters || {};
 
     this.ws = null;
     this.pacerTimer = null;
@@ -386,7 +389,8 @@ class LiveVoiceCallDriver {
               selection: 'direct_switchboard',
               selectionLabel: 'direct executive switchboard',
               ambient: 'none',
-              stirVerstat: 'TN-Validation-Passed-A'
+              stirVerstat: 'TN-Validation-Passed-A',
+              ...this.extraCustomParameters
             }
           }
         }));
@@ -702,8 +706,8 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
   console.log('  Pre-synthesizing Flow 1 caller audio clips via gemini-3.8-flash-tts...');
   await preSynthesizePhrases(ai, Object.values(PHRASES), 6);
 
-  const callSid = `CA_TEST_E2E_FLOW1_${Date.now()}`;
-  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const callSid = `CA_E2E_FLOW1_${Date.now()}`;
+  const callerPhone = `+1801555${String(2000 + Math.floor(Math.random() * 7999))}`;
   const logStartIdx = serverLogs ? serverLogs.length : 0;
 
   const driver = new LiveVoiceCallDriver({
@@ -751,7 +755,7 @@ async function runFlow1ResidentialQuote({ baseUrl, wsUrl, ai, serverLogs, assert
     tracker.greetingOk = Boolean(
       greeting.text &&
       /honey/i.test(greeting.text) &&
-      /roof specialist/i.test(greeting.text) &&
+      /roo[ft]\s+specialist/i.test(greeting.text) &&
       /recorded for quality/i.test(greeting.text)
     );
     assert(
@@ -1023,8 +1027,8 @@ async function runFlow2ActiveLeak({ baseUrl, wsUrl, ai, serverLogs, assert }) {
   console.log('  Pre-synthesizing Flow 2 caller audio clips...');
   await preSynthesizePhrases(ai, Object.values(PHRASES), 5);
 
-  const callSid = `CA_TEST_E2E_FLOW2_${Date.now()}`;
-  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const callSid = `CA_E2E_FLOW2_${Date.now()}`;
+  const callerPhone = `+1801555${String(2000 + Math.floor(Math.random() * 7999))}`;
   const logStartIdx = serverLogs ? serverLogs.length : 0;
   const driver = new LiveVoiceCallDriver({ wsUrl, callSid, callerPhone, ai, serverLogs, verbose: CLI.verbose });
 
@@ -1100,8 +1104,8 @@ async function runFlow3VipDirectTransfer({ baseUrl, wsUrl, ai, serverLogs, asser
   console.log('  Pre-synthesizing Flow 3 caller audio clips...');
   await preSynthesizePhrases(ai, Object.values(PHRASES), 3);
 
-  const callSid = `CA_TEST_E2E_FLOW3_${Date.now()}`;
-  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const callSid = `CA_E2E_FLOW3_${Date.now()}`;
+  const callerPhone = `+1801555${String(2000 + Math.floor(Math.random() * 7999))}`;
   const logStartIdx = serverLogs ? serverLogs.length : 0;
   const driver = new LiveVoiceCallDriver({ wsUrl, callSid, callerPhone, ai, serverLogs, verbose: CLI.verbose });
 
@@ -1166,8 +1170,8 @@ async function runFlow4SolicitorQuarantine({ baseUrl, wsUrl, ai, serverLogs, ass
   console.log('  Pre-synthesizing Flow 4 caller audio clip...');
   await preSynthesizePhrases(ai, Object.values(PHRASES), 2);
 
-  const callSid = `CA_TEST_E2E_FLOW4_${Date.now()}`;
-  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const callSid = `CA_E2E_FLOW4_${Date.now()}`;
+  const callerPhone = `+1801555${String(2000 + Math.floor(Math.random() * 7999))}`;
   const logStartIdx = serverLogs ? serverLogs.length : 0;
   const driver = new LiveVoiceCallDriver({ wsUrl, callSid, callerPhone, ai, serverLogs, verbose: CLI.verbose });
 
@@ -1211,17 +1215,19 @@ async function runFlow4SolicitorQuarantine({ baseUrl, wsUrl, ai, serverLogs, ass
 }
 
 // ----------------------------------------------------------------------------
-// FLOW 5: JOHN MCINTYRE — STANDALONE GUTTER-ONLY + HEAT CABLE + EMAIL CORRECTION
+// FLOW 5: JOE DOMINGUEZ — AFTER-HOURS STANDALONE RAIN GUTTER + HEAT CABLE + EMAIL CORRECTION
 // ----------------------------------------------------------------------------
 async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, assert }) {
   console.log('\n====================================================================');
-  console.log(' FLOW 5: STANDALONE GUTTER-ONLY + HEAT CABLE (John McIntyre / sande14 -> ned14@gmail.com)');
+  console.log(' FLOW 5: AFTER-HOURS STANDALONE RAIN GUTTERS + HEAT CABLE (Joe Dominguez / 0 UNPHC / 0 Transfer / sande14 -> ned14@gmail.com)');
   console.log('====================================================================');
 
   const PHRASES = {
-    openRequest: "Hi Honey, my name is John McIntyre and I'd like a quote for new gutters on my home.",
+    openRequest: 'Hi Honey, my name is Joe Dominguez and I just needed to get a quote on some rain gutters.',
+    giveName: 'This is Joe Dominguez.',
     confirmName: "Yes, that's correct.",
     giveAddress: "It's 10437 Shady Plum Way in South Jordan, Utah.",
+    giveAddressSlowDigits: 'One, zero, four, three, seven Shady Plum Way in South Jordan, Utah.',
     confirmAddress: 'Yes, that matches my property.',
     declineRoofJustGutters: 'No, just gutters.',
     yesHeatCable: "Yes, let's quote heat cable too.",
@@ -1230,7 +1236,7 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
     priorityAnswer: 'Maximum warranty protection matters most to me.',
     emailInitial: 'My email is sande14 at gmail dot com, S A N D E 1 4 at gmail dot com.',
     emailCorrection: "No, it's just Ned, N-E-D-1-4 at gmail dot com.",
-    emailCorrectionRetry: "No, drop sandy completely. It is only N-E-D-1-4 at gmail dot com.",
+    emailCorrectionRetry: 'No, drop sandy completely. It is only N-E-D-1-4 at gmail dot com.',
     confirmCorrectedEmail: "Yes, that's right, N-E-D-1-4 at gmail dot com.",
     ackClose: 'Sounds great, thank you!',
     nextQuestionPrompt: "Sounds good, what's the next detail you need for my gutter quote?",
@@ -1240,8 +1246,8 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
   console.log('  Pre-synthesizing Flow 5 caller audio clips via gemini-3.8-flash-tts...');
   await preSynthesizePhrases(ai, Object.values(PHRASES), 6);
 
-  const callSid = `CA_TEST_E2E_FLOW5_${Date.now()}`;
-  const callerPhone = `+1801555${String(1000 + Math.floor(Math.random() * 8999))}`;
+  const callSid = `CA_E2E_FLOW5_${Date.now()}`;
+  const callerPhone = `+1801555${String(2000 + Math.floor(Math.random() * 7999))}`;
   const logStartIdx = serverLogs ? serverLogs.length : 0;
 
   const driver = new LiveVoiceCallDriver({
@@ -1250,7 +1256,10 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
     callerPhone,
     ai,
     serverLogs,
-    verbose: CLI.verbose
+    verbose: CLI.verbose,
+    customParameters: {
+      afterHours: 'true'
+    }
   });
 
   const tracker = {
@@ -1262,6 +1271,7 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
     deadAirAfterNameConfirm: false,
     aerialWalkthroughExplained: false,
     sentAddress: false,
+    addressRetries: 0,
     addressDigitByDigitConfirmed: false,
     addressPauseClean: false,
     roofCrossCheckAsked: false,
@@ -1290,7 +1300,7 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
     tracker.greetingOk = Boolean(
       greeting.text &&
       /honey/i.test(greeting.text) &&
-      /roof specialist/i.test(greeting.text) &&
+      /roo[ft]\s+specialist/i.test(greeting.text) &&
       /recorded for quality/i.test(greeting.text)
     );
     assert(
@@ -1344,8 +1354,12 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
         break;
       }
 
-      // 1. First-Name (or optional Last-Name) Spelling Check -> reply "Yes, that's correct." and verify ZERO dead-air stall!
-      if (!tracker.nameSpellingAsked && /(spell(?:ed)?|j[\s,-]*o[\s,-]*h[\s,-]*n|m[\s,-]*c[\s,-]*i)/i.test(tl)) {
+      // 1. Optional Name Prompt + First-Name ("J, O, E") Spelling Check -> reply "Yes, that's correct." and verify ZERO dead-air stall & ZERO UNPHC transfer!
+      if (!tracker.nameSpellingAsked && !tracker.sentAddress && /(who am i speaking|who'?s calling|may i get your (?:first )?name|what(?:'s| is) your name)/i.test(tl) && !/spell/i.test(tl)) {
+        await driver.speakCallerTurn(PHRASES.giveName);
+        continue;
+      }
+      if (!tracker.nameSpellingAsked && /(spell(?:ed)?|j[\s,.-]*o[\s,.-]*e\b|d[\s,.-]*o[\s,.-]*m[\s,.-]*i)/i.test(tl)) {
         tracker.nameSpellingAsked = true;
         const stackedAddressOrAerial = /(street address|what address|aerial|satellite|remote)/i.test(tl);
         tracker.nameSpellingPausedCleanly = honey.questionCount <= 1 && !stackedAddressOrAerial;
@@ -1353,7 +1367,7 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
         await driver.speakCallerTurn(PHRASES.confirmName);
         continue;
       }
-      if (tracker.nameSpellingAsked && !tracker.sentAddress && /(last name|mcintyre|m[\s,-]*c[\s,-]*i[\s,-]*n|spell(?:ed)?)/i.test(tl)) {
+      if (tracker.nameSpellingAsked && !tracker.sentAddress && /(last name|dominguez|d[\s,.-]*o[\s,.-]*m[\s,.-]*i[\s,.-]*n|spell(?:ed)?)/i.test(tl)) {
         await driver.speakCallerTurn(PHRASES.confirmName);
         continue;
       }
@@ -1365,7 +1379,12 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
         continue;
       }
 
-      // 3. Digit-by-Digit Address Verification & Hard Pause Gate
+      // 3. Digit-by-Digit Address Verification & Hard Pause Gate (with 1 slow-digit retry if 8kHz ASR asks to repeat)
+      if (tracker.sentAddress && !tracker.addressDigitByDigitConfirmed && /(digit by digit|house number|street number|not pulling|didn'?t pull|repeat.*address|say.*number.*slow)/i.test(tl) && tracker.addressRetries < 1) {
+        tracker.addressRetries++;
+        await driver.speakCallerTurn(PHRASES.giveAddressSlowDigits);
+        continue;
+      }
       if (tracker.sentAddress && !tracker.addressDigitByDigitConfirmed && /(shady plum|10437|1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+(?:zero|oh)[, -]+four[, -]+three[, -]+seven)/i.test(tl)) {
         const hasGroupedNumber = /\b(ten thousand four hundred|ten forty[- ]?three)\b/i.test(tl);
         const hasDigitByDigit = /(?:1[, -]+0[, -]+4[, -]+3[, -]+7|one[, -]+(?:zero|oh)[, -]+four[, -]+three[, -]+seven|10437)/i.test(tl) && !hasGroupedNumber;
@@ -1520,13 +1539,29 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
   const mobileCalls = Array.isArray(mobileCallsRes?.data?.calls) ? mobileCallsRes.data.calls : [];
   const flow5MobileRec = mobileCalls.find(c => c.sid === callSid) || null;
   const resolvedName = flow5MobileRec?.contact_name || serverSessionMeta?.callerName || transcriptRes?.data?.firstName || suggestRes?.data?.contactName || '';
+  const resolvedCompany = String(flow5MobileRec?.company_name || flow5MobileRec?.companyName || serverSessionMeta?.companyName || transcriptRes?.data?.companyName || '').trim();
   const resolvedAddr = flow5MobileRec?.property_address || serverSessionMeta?.verifiedAddress || transcriptRes?.data?.propertyAddress || suggestRes?.data?.propertyAddress || '';
   const resolvedEmail = flow5MobileRec?.caller_email || serverSessionMeta?.callerEmail || '';
   const resolvedSms = flow5MobileRec?.suggested_sms || suggestRes?.data?.suggestedSms || '';
   const resolvedScope = flow5MobileRec?.service_scope || serverSessionMeta?.serviceScope || '';
   const resolvedStallCount = Number(flow5MobileRec?.silentToolStallCount ?? serverSessionMeta?.silentToolStallCount ?? logStallCount ?? 0);
-  const smsHasLeak = /(###|\*\*|---|DISC|Omni-Bird|QCI|Owl\/Eagle|Parrot|Dove|Inbound Roofing Call Dossier)/i.test(resolvedSms);
-  const smsMentionsGutter = /\bgutter/i.test(resolvedSms) && !/\b(roofing details|roof review|roofing call)\b/i.test(resolvedSms);
+  const smsHasLeak = /(###|\*\*|---|DISC|Omni-Bird|QCI|Owl\/Eagle|Parrot|Dove|Inbound Roofing Call Dossier|UNPHC|Utah Nonprofit Housing)/i.test(resolvedSms);
+  const smsMentionsGutterAndHeatCable = /\bgutter and heat cable details\b/i.test(resolvedSms) && !/\b(roofing details|roof review|roofing call)\b/i.test(resolvedSms);
+
+  const zeroTransfer =
+    !driver.marksReceived.some(m => m.name === 'transfer_handoff_complete') &&
+    !toolCalls.some(tc => tc.name === 'transfer_to_specialist') &&
+    !/\b(hold for just|while i (?:connect|get)|couldn'?t answer|it'?s honey back with you)\b/i.test(fullHoneyText) &&
+    !logSlice.some(l => /Screened Whisper transfer initiated|VIP Fast-Pass Authorized/.test(l));
+  const zeroUnphcAssumption =
+    !/unphc|utah nonprofit housing/i.test(resolvedCompany) &&
+    !/unphc|utah nonprofit housing/i.test(resolvedName) &&
+    !/\b(unphc|u[\s.-]*n[\s.-]*p[\s.-]*h[\s.-]*c|utah nonprofit housing)\b/i.test(fullHoneyText);
+
+  assert(
+    zeroTransfer && zeroUnphcAssumption,
+    `Flow 5 Joe Dominguez After-Hours 24/7 Quote Protection: ZERO UNPHC surname assumption (company="${resolvedCompany || 'NONE'}", zeroUnphc=${zeroUnphcAssumption}) & ZERO unrequested transfer (zeroTransfer=${zeroTransfer}, marks=${driver.marksReceived.length})`
+  );
 
   const leakyMobileRecs = mobileCalls.filter(c => {
     const s = String(c.suggested_sms || '');
@@ -1535,14 +1570,16 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
 
   const mobileApiOk = mobileCallsRes.status === 200;
   const recFoundOnMobileApi = Boolean(flow5MobileRec);
-  const nameOk = /\bjohn\b/i.test(resolvedName) && !/guest caller/i.test(resolvedName);
+  const nameOk = /^joe\s+dominguez$/i.test(String(resolvedName || '').trim()) && !/guest caller/i.test(resolvedName);
+  const companyOk = !/unphc|utah nonprofit housing/i.test(resolvedCompany);
   const addrOk = /10437/i.test(resolvedAddr) && /shady plum/i.test(resolvedAddr) && !/salt lake valley, ut/i.test(resolvedAddr);
   const emailOk = /^ned14@gmail\.com$/i.test(String(resolvedEmail || '').trim());
-  const smsOk = Boolean(resolvedSms) && resolvedSms.length <= 260 && !smsHasLeak && smsMentionsGutter;
+  const scopeOk = resolvedScope === 'gutters_and_heat_cable';
+  const smsOk = Boolean(resolvedSms) && resolvedSms.length <= 260 && !smsHasLeak && smsMentionsGutterAndHeatCable;
   const stallsOk = resolvedStallCount === 0;
   assert(
-    mobileApiOk && recFoundOnMobileApi && nameOk && addrOk && emailOk && smsOk && stallsOk && leakyMobileRecs.length === 0,
-    `Flow 5 Post-Call /api/mobile/calls Record Integrity: http=${mobileCallsRes.status}, found=${recFoundOnMobileApi}, name="${resolvedName}" (ok=${nameOk}), addr="${resolvedAddr}" (ok=${addrOk}), email="${resolvedEmail}" (ok=${emailOk}), scope="${resolvedScope}", silentToolStallCount=${resolvedStallCount}, suggested_sms=${resolvedSms.length}c (gutterAware&Clean=${smsOk}: "${resolvedSms}"), leakyMobileRecs=${leakyMobileRecs.length}`
+    mobileApiOk && recFoundOnMobileApi && nameOk && companyOk && addrOk && emailOk && scopeOk && smsOk && stallsOk && leakyMobileRecs.length === 0,
+    `Flow 5 Post-Call /api/mobile/calls Record Integrity: http=${mobileCallsRes.status}, found=${recFoundOnMobileApi}, name="${resolvedName}" (ok=${nameOk}), company="${resolvedCompany || 'NONE'}" (notUNPHC=${companyOk}), addr="${resolvedAddr}" (ok=${addrOk}), email="${resolvedEmail}" (ok=${emailOk}), scope="${resolvedScope}" (ok=${scopeOk}), silentToolStallCount=${resolvedStallCount}, suggested_sms=${resolvedSms.length}c (gutterAndHeatCable&Clean=${smsOk}: "${resolvedSms}"), leakyMobileRecs=${leakyMobileRecs.length}`
   );
 
   // Run 25/25 AQuA Audit on the real live multi-turn Flow 5 call (prefer server's native gemini-4-live outputTranscription when present so 8kHz client ASR D/B confusion never skews Holistic Goldfish)!
@@ -1555,7 +1592,7 @@ async function runFlow5GutterOnlyHeatCable({ baseUrl, wsUrl, ai, serverLogs, ass
     durationSec: Math.max(60, driver.getDurationSec()),
     silentToolStallCount: resolvedStallCount,
     isTransfer: false,
-    callerName: resolvedName || 'John McIntyre',
+    callerName: resolvedName || 'Joe Dominguez',
     propertyAddress: resolvedAddr || '10437 Shady Plum Way, South Jordan, UT',
     callerEmail: resolvedEmail || 'ned14@gmail.com',
     suggestedSms: resolvedSms

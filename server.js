@@ -42,6 +42,9 @@ const {
   evaluateTransferAttempt,
   extractInvoiceNumberFromText,
   sanitizeInvoiceNumber,
+  QUOTE_OR_ESTIMATE_INQUIRY_REGEX,
+  EXPLICIT_PERSON_OR_TRANSFER_REQUEST_REGEX,
+  isPureQuoteInquiryWithoutTransferRequest,
   SOLICITOR_KEYWORD_REGEX: IMPORTED_SOLICITOR_KEYWORD_REGEX
 } = require('./services/vipDirectory');
 
@@ -486,6 +489,7 @@ setTimeout(() => {
 async function lookupContactByPhone(rawPhone) {
   const db = initFirestore();
   if (!db || !rawPhone || rawPhone === 'Unknown' || rawPhone.startsWith('SIM_')) return null;
+  if (typeof isInternalTestPhone === 'function' && isInternalTestPhone(rawPhone)) return null;
 
   const phoneE164 = rawPhone.startsWith('+') ? rawPhone : ('+' + rawPhone.replace(/[^0-9]/g, ''));
   const phoneDigits = normalizePhoneDigits(rawPhone);
@@ -1833,16 +1837,44 @@ function scheduleCalendarEventPurge(calendarId, eventId, delayMs = 3600000, spec
  * mutating real Google Calendars, sending real customer SMS, or alerting live office lines.
  * Note: Calls from Michael (+18019284434) are NOT suppressed; they run live with 1-hr auto-purge.
  */
+/**
+ * Central Synthetic Test Probe Guard (Dry-Run External SMS/Chat Firewall)
+ * Blocks automated test probes (SIM_*, TEST_*, CA_TEST*, CA_AQUA*, CA_E2E*, CP_TEST*, MZ_TEST*, MZ_AQUA*, MZ_E2E*,
+ * non-digit synthetic phone tokens like SIM_FB_DEC/SIM_SUSAN, and reserved 555 test numbers) from EVER blasting
+ * live JustCall/Twilio SMS or Google Chat alerts to Kara or Michael.
+ * NOTE: Real PSTN calls from founder phones (+17275376637, +18019284434) with real Twilio CallSids are NOT suppressed!
+ */
+const SYNTHETIC_TEST_PROBE_ID_RX = /^(SIM_|TEST_|CA_TEST|CA_AQUA|CA_E2E|CA_PROD_CANARY|CA_PROD_FALLBACK|CP_TEST|MZ_TEST|MZ_AQUA|MZ_E2E|MZ_PROD_)/i;
+const RESERVED_555_TEST_PHONE_RX = /^\+?1?\d{3}555\d{4}$/;
+const REAL_CARRIER_CALLER_ID_WORDS_RX = /^(?:unknown|anonymous|restricted|blocked|private|unavailable|no\s*phone|n\/?a)$/i;
+const EMBEDDED_SYNTHETIC_PROBE_TEXT_RX = /\b(?:SIM_[A-Za-z0-9_-]*|TEST_[A-Za-z0-9_-]+|CA_TEST[A-Za-z0-9_-]*|CA_AQUA[A-Za-z0-9_-]*|CA_E2E[A-Za-z0-9_-]*|CA_PROD_CANARY[A-Za-z0-9_-]*|CA_PROD_FALLBACK[A-Za-z0-9_-]*|CP_TEST[A-Za-z0-9_-]*|MZ_TEST[A-Za-z0-9_-]*|MZ_AQUA[A-Za-z0-9_-]*|MZ_E2E[A-Za-z0-9_-]*|MZ_PROD_[A-Za-z0-9_-]*)\b|(?:^|[^\d])(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?555[\s.-]?\d{4}(?!\d)/;
+
+function isSyntheticPhoneToken(rawPhone = '') {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) return false;
+  if (REAL_CARRIER_CALLER_ID_WORDS_RX.test(raw)) return false;
+  if (SYNTHETIC_TEST_PROBE_ID_RX.test(raw)) return true;
+  if (/[A-Za-z_]/.test(raw) && !/^client:/i.test(raw)) return true;
+  const stripped = raw.replace(/[\s().-]/g, '');
+  return RESERVED_555_TEST_PHONE_RX.test(stripped);
+}
+
+function isSyntheticTestProbe({ callSid = '', callerPhone = '', streamSid = '', text = '' } = {}) {
+  const sid = String(callSid || '').trim();
+  const mSid = String(streamSid || '').trim();
+  const phone = String(callerPhone || '').trim();
+  const payloadText = String(text || '');
+  if (sid && SYNTHETIC_TEST_PROBE_ID_RX.test(sid)) return true;
+  if (mSid && SYNTHETIC_TEST_PROBE_ID_RX.test(mSid)) return true;
+  if (phone && isSyntheticPhoneToken(phone)) return true;
+  if (payloadText && EMBEDDED_SYNTHETIC_PROBE_TEXT_RX.test(payloadText)) return true;
+  return false;
+}
+
 function isSimulationOrTest(phone) {
   if (!phone) return false;
   if (isMichaelPersonalTest(phone)) return false;
-  const p = String(phone).trim();
-  return p.startsWith('SIM_') || 
-         p.startsWith('TEST_') || 
-         p.includes('55501') || 
-         p.includes('55598') ||
-         p.startsWith('+1801555') ||
-         p.startsWith('+1800555');
+  return isSyntheticPhoneToken(phone);
 }
 
 // ============================================================================
@@ -2128,10 +2160,18 @@ const JUSTCALL_HUNNI_INTAKE = '+13149376637';
  * from Hunni Intake (+13149376637). Populates immediately inside the Main Line
  * feed without buzzing Michael and Kara's personal cell phones.
  */
-async function sendExecutiveSummarySms(body) {
-  if (body && (body.includes('SIM_') || body.includes('+1801555') || body.includes('+1800555') || body.includes('SIMULATION') || body.includes('Tom Hunter') || body.includes('Elena Vance') || body.includes('Sarah Miller'))) {
-    console.log('[Simulation Safety Guard] Suppressed Executive Summary SMS for simulated call.');
-    return { status: 'simulated_suppressed' };
+async function sendExecutiveSummarySms(body, probeMeta = {}) {
+  if (
+    isSyntheticTestProbe({
+      callSid: probeMeta?.callSid || '',
+      callerPhone: probeMeta?.callerPhone || '',
+      streamSid: probeMeta?.streamSid || '',
+      text: body
+    }) ||
+    (body && (body.includes('SIMULATION') || body.includes('Tom Hunter') || body.includes('Elena Vance') || body.includes('Sarah Miller')))
+  ) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (sendExecutiveSummarySms: callSid=${probeMeta?.callSid || 'N/A'}, phone=${probeMeta?.callerPhone || 'N/A'})`);
+    return { suppressedTestProbe: true, simulated: true, status: 'simulated_suppressed' };
   }
   try {
     let cleanBody = body || '';
@@ -2167,8 +2207,12 @@ async function sendExecutiveSummarySms(body) {
   }
 }
 
-async function sendStaffAlertSms(toNumber, body, source = 'staff_alert') {
-  if (!toNumber || isSimulationOrTest(toNumber)) return null;
+async function sendStaffAlertSms(toNumber, body, source = 'staff_alert', probeMeta = {}) {
+  if (!toNumber) return null;
+  if (isSyntheticTestProbe({ ...probeMeta, text: body }) || isSimulationOrTest(toNumber)) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (sendStaffAlertSms:${source})`);
+    return { suppressedTestProbe: true, simulated: true };
+  }
   let cleanBody = String(body || '');
   if (cleanBody.length > 1550) {
     cleanBody = cleanBody.substring(0, 1520) + '...';
@@ -2199,7 +2243,11 @@ async function sendStaffAlertSms(toNumber, body, source = 'staff_alert') {
   return jcRes;
 }
 
-async function sendJustCallSms({ fromNumber, toNumber, body }) {
+async function sendJustCallSms({ fromNumber, toNumber, body, callSid = '', callerPhone = '', streamSid = '' }) {
+  if (isSyntheticTestProbe({ callSid, callerPhone: callerPhone || toNumber, streamSid, text: body })) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (sendJustCallSms:${toNumber || 'N/A'})`);
+    return { suppressedTestProbe: true, simulated: true };
+  }
   try {
     if (!JUSTCALL_API_KEY || !JUSTCALL_API_SECRET) {
       console.warn('[JustCall SMS Skipped] JUSTCALL_API_KEY / JUSTCALL_API_SECRET env vars are not configured.');
@@ -2230,7 +2278,18 @@ async function sendJustCallSms({ fromNumber, toNumber, body }) {
   }
 }
 
-async function sendCarrierSms(to, body) {
+async function sendCarrierSms(to, body, probeMeta = {}) {
+  if (
+    isSyntheticTestProbe({
+      callSid: probeMeta?.callSid || '',
+      callerPhone: probeMeta?.callerPhone || to,
+      streamSid: probeMeta?.streamSid || '',
+      text: body
+    })
+  ) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (sendCarrierSms:${to || 'N/A'})`);
+    return { suppressedTestProbe: true, simulated: true };
+  }
   // Primary: Dynamic Per-DID Sovereign Carrier Router (Twilio A2P 10DLC -> JustCall transitional fallback)
   if (process.env.CARRIER_ROUTER_ENABLED !== 'false' && carrierRouter && typeof carrierRouter.sendSms === 'function') {
     try {
@@ -2284,10 +2343,10 @@ async function sendCarrierSms(to, body) {
  * Dispatches via src/services/carrierRouter.js (auto-routes Twilio-ported DIDs via
  * A2P 10DLC MG9e8bff30d3f2a2807c01157822c3a16d and transitional JustCall DIDs via env creds).
  */
-async function sendMultiChannelSms({ to, body, preferredSender = 'kara' }) {
-  if (isSimulationOrTest(to)) {
-    console.log(`[Simulation Safety Guard] Suppressed SMS to simulated number: ${to}`);
-    return { success: true, simulated: true, status: 'simulated_suppressed' };
+async function sendMultiChannelSms({ to, body, preferredSender = 'kara', callSid = '', streamSid = '' }) {
+  if (isSyntheticTestProbe({ callSid, callerPhone: to, streamSid, text: body }) || isSimulationOrTest(to)) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (sendMultiChannelSms:${to || 'N/A'}, callSid=${callSid || 'N/A'})`);
+    return { success: true, simulated: true, suppressedTestProbe: true, status: 'simulated_suppressed' };
   }
 
   let fromNumber = JUSTCALL_MAIN_NUMBER;
@@ -2470,15 +2529,8 @@ function registerVerificationTimer({ phone, cleanPhone, callerName, propertyAddr
 
 function isSyntheticCallSid(callSid) {
   if (!callSid) return true;
-  const s = String(callSid);
-  return (
-    s.startsWith('TEST_') ||
-    s.startsWith('SIM_') ||
-    s.startsWith('CA_TEST_') ||
-    s.startsWith('CA_PROD_CANARY_') ||
-    s.startsWith('CA_AQUA_') ||
-    s.includes('CANARY_TEST')
-  );
+  const s = String(callSid).trim();
+  return SYNTHETIC_TEST_PROBE_ID_RX.test(s) || s.includes('CANARY_TEST');
 }
 
 async function startCallRecording(callSid) {
@@ -3135,11 +3187,13 @@ async function notifySpecialistOfCalendarEvent({
   notes = '',
   eventId = null,
   calendarId = null,
-  eventHtmlLink = null
+  eventHtmlLink = null,
+  callSid = '',
+  streamSid = ''
 } = {}) {
-  if (isSimulationOrTest(customerPhone)) {
-    console.log(`[Calendar Specialist Notify Guard] Suppressed staff SMS/Chat for simulated caller (${customerPhone}).`);
-    return { simulated: true };
+  if (isSyntheticTestProbe({ callSid, callerPhone: customerPhone, streamSid }) || isSimulationOrTest(customerPhone)) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (notifySpecialistOfCalendarEvent: callSid=${callSid || 'N/A'}, phone=${customerPhone})`);
+    return { suppressedTestProbe: true, simulated: true };
   }
 
   const isKara = String(specialistEmail || '').toLowerCase().includes('kara');
@@ -3229,6 +3283,22 @@ async function executeSpecialistTextRequest(params) {
 
   console.log(`[Request Specialist Text] Urgent text request received for ${targetSpecialist} (${departmentLabel}) from ${safeCallerName}${safeCompany} (${safePhone}) regarding "${safeReason}"${cleanInvoice ? ' (Invoice #' + cleanInvoice + ')' : ''}`);
 
+  if (isSyntheticTestProbe({ callSid: params?.callSid || '', callerPhone: safePhone, streamSid: params?.streamSid || '' })) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (executeSpecialistTextRequest: callSid=${params?.callSid || 'N/A'}, phone=${safePhone})`);
+    return {
+      textRequested: true,
+      suppressedTestProbe: true,
+      simulated: true,
+      specialist: targetSpecialist,
+      targetEntity,
+      senderTitle: resolvedSenderTitle,
+      callerName: safeCallerName,
+      phone: safePhone,
+      additionalDetails: cleanAdditional || null,
+      message: `[Dry-Run Test Probe] Urgent text alert simulated for ${targetSpecialist}.`
+    };
+  }
+
   // 1. Urgent SMS alert directly to specialist's personal mobile cell from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
   const invoiceLine = cleanInvoice ? `\n📄 Invoice: #${cleanInvoice}` : '';
   const detailsLine = cleanAdditional ? `\n📝 Extra Details: ${cleanAdditional}` : '';
@@ -3245,7 +3315,7 @@ async function executeSpecialistTextRequest(params) {
     const callerConfirmMsg = topicPhrase === 'your call'
       ? `Hi ${safeCallerName}, this is ${resolvedSenderTitle}. Thanks for reaching out—feel free to text me back right here with what you need, or let me know when works best for a quick call!`
       : `Hi ${safeCallerName}, this is ${resolvedSenderTitle}. Thanks for reaching out regarding ${topicPhrase}. Feel free to text me back right here or let me know when works best for a quick call!`;
-    sendMultiChannelSms({ to: safePhone, body: callerConfirmMsg, preferredSender: isKara ? 'kara' : 'michael' });
+    sendMultiChannelSms({ to: safePhone, body: callerConfirmMsg, preferredSender: isKara ? 'kara' : 'michael', callSid: params?.callSid || '', streamSid: params?.streamSid || '' });
     runtimeState.setSmsRouting(normalizePhoneDigits(safePhone), {
       targetSpecialist,
       specialistCell,
@@ -3385,7 +3455,7 @@ async function executeCallbackBooking(params) {
   let bookedCalendarId = 'primary';
   let createdEventId = null;
   let createdEventLink = null;
-  const isSimulatedCall = isSimulationOrTest(customerPhone);
+  const isSimulatedCall = isSyntheticTestProbe({ callSid: params?.callSid || '', callerPhone: customerPhone, streamSid: params?.streamSid || '' }) || isSimulationOrTest(customerPhone);
 
   if (isSimulatedCall) {
     console.log(`[Google Calendar DWD Simulation Guard] Priority call "${excitingTitle}" is simulated (${customerPhone}). Bypassing calendar insert.`);
@@ -3484,12 +3554,68 @@ async function executeCallbackBooking(params) {
 }
 
 const completedCallRecordings = new Map();
-const hasDispatchedPostCallChat = new Set();
+const dispatchedAuthoritativeChatCallSids = new Set();
+const hasDispatchedPostCallChat = dispatchedAuthoritativeChatCallSids;
 
-async function postGoogleChat(text, title = '📞 RHIVE Live Voice Call', buttonUrl = null) {
-  if (text && (text.includes('SIM_') || text.includes('+1801555') || text.includes('+1800555') || text.includes('SIMULATION') || text.includes('Tom Hunter') || text.includes('Elena Vance') || text.includes('Sarah Miller'))) {
-    console.log('[Simulation Safety Guard] Suppressed live Google Chat webhook dispatch for simulated call.');
-    return { success: true, simulated: true };
+function extractCallSidFromChatText(text = '') {
+  const m = String(text || '').match(/\b(CA[a-f0-9]{32})\b/i) ||
+    String(text || '').match(/Call\s*SID:\*?\*?\s*<?(?:code>)?\s*(CA[A-Za-z0-9_-]{8,64})/i);
+  return m && m[1] ? m[1].trim() : '';
+}
+
+function isAuthoritativeCallCompletionChatTitle(title = '', options = {}) {
+  if (options && options.authoritativeCallAlert === true) return true;
+  if (options && options.authoritativeCallAlert === false) return false;
+  return /Call Completed\s*&\s*Lead Archived/i.test(String(title || ''));
+}
+
+async function claimAuthoritativeChatDispatchForCallSid(callSid) {
+  const sid = String(callSid || '').trim();
+  if (!sid) return true;
+  if (dispatchedAuthoritativeChatCallSids.has(sid)) {
+    return false;
+  }
+  addToBoundedSet(dispatchedAuthoritativeChatCallSids, sid, 500);
+  if (!isSyntheticCallSid(sid) && process.env.NODE_ENV !== 'test') {
+    try {
+      const db = initFirestore();
+      if (db) {
+        await db.collection('telephony_runtime_state').doc(`CHAT_ALERT_LOCK_${sid}`).create({
+          callSid: sid,
+          claimedAt: new Date().toISOString()
+        });
+      }
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (err?.code === 6 || /already exists/i.test(msg)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function postGoogleChat(text, title = '📞 RHIVE Live Voice Call', buttonUrl = null, options = {}) {
+  if (
+    isSyntheticTestProbe({
+      callSid: options?.callSid || '',
+      callerPhone: options?.callerPhone || '',
+      streamSid: options?.streamSid || '',
+      text
+    }) ||
+    (text && (text.includes('SIMULATION') || text.includes('Tom Hunter') || text.includes('Elena Vance') || text.includes('Sarah Miller')))
+  ) {
+    console.log(`[Test Probe Guard] Suppressed live external SMS/Chat for synthetic test probe (postGoogleChat: title="${title}")`);
+    return { success: true, simulated: true, suppressedTestProbe: true };
+  }
+
+  const dedupeCallSid = String(options?.callSid || (isAuthoritativeCallCompletionChatTitle(title, options) ? extractCallSidFromChatText(text) : '') || '').trim();
+  if (dedupeCallSid && isAuthoritativeCallCompletionChatTitle(title, options)) {
+    const claimed = await claimAuthoritativeChatDispatchForCallSid(dedupeCallSid);
+    if (!claimed) {
+      console.log(`[Google Chat Dedupe Guard] Suppressed duplicate authoritative Google Chat alert for callSid: ${dedupeCallSid}`);
+      return { success: true, deduplicated: true, dispatched: false, messageName: null };
+    }
   }
 
   // Clean HTML tags for native Google Chat display
@@ -3908,7 +4034,8 @@ async function uploadCompletedRecordingToDrive({ callSid, recordingSid, recordin
       // If this call was a transferred call whose Google Chat notification was deferred while live on PSTN,
       // dispatch the authoritative archive and Google Chat notification now that the full MP3 recording is attached!
       const deferredSession = completedCallSessions.get(callSid);
-      if (deferredSession && deferredSession.sessionData?.isTransfer && !hasDispatchedPostCallChat.has(callSid)) {
+      const fellBackToHoney = completedFallbackLegs.has(callSid) || (await runtimeState.hasFallbackTriggered(callSid).catch(() => false));
+      if (deferredSession && deferredSession.sessionData?.isTransfer && !fellBackToHoney && !dispatchedAuthoritativeChatCallSids.has(callSid)) {
         console.log(`[Screened Transfer Archival] Finalized MP3 ready for transferred call ${callSid}. Running multimodal Gemini audio pass...`);
         try {
           const audioAudit = await analyzeCallRecordingAudio({
@@ -4375,14 +4502,14 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
     let postedChatMsgName = null;
     if (isScamRobocall || isSilentShortHangup) {
       console.log(`[Google Chat Safety Guard] Suppressed Google Chat card for call ${callSid} (isScamRobocall=${isScamRobocall}, isSilentShortHangup=${isSilentShortHangup}, duration=${callDurationSec}s).`);
-    } else if (callSid && hasDispatchedPostCallChat.has(callSid)) {
+    } else if (callSid && dispatchedAuthoritativeChatCallSids.has(callSid)) {
       console.log(`[Google Chat Safety Guard] Suppressed duplicate post-call Google Chat notification for callSid: ${callSid}`);
     } else {
-      if (callSid) hasDispatchedPostCallChat.add(callSid);
       const chatRes = await postGoogleChat(
         fullLeadDossier.replace(/\n/g, '<br>'),
         '📞 RHIVE Call Completed & Lead Archived' + (isIntakeVerified ? ' [✅ VERIFIED]' : ''),
-        phoneFolder?.webViewLink
+        phoneFolder?.webViewLink,
+        { callSid, authoritativeCallAlert: true }
       );
       postedChatMsgName = chatRes?.messageName || null;
     }
@@ -4408,7 +4535,7 @@ async function archiveCallToPhoneFolder({ callSid, callerPhone, conversationTurn
       const birdSmsBanner = (omniBirdProfile && callRating)
         ? formatCompactSmsRating({ birdProfile: omniBirdProfile, callRating, callerName: resolvedCallerName }) + '\n\n'
         : '';
-      sendExecutiveSummarySms(birdSmsBanner + fullLeadDossier).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
+      sendExecutiveSummarySms(birdSmsBanner + fullLeadDossier, { callSid, callerPhone }).catch(e => console.warn('[Aftercall Executive SMS Error]', e.message));
     }
 
     // 5. Persist Call Log & Session to Firestore CRM (call_logs & twilio_voice_sessions)
@@ -6185,6 +6312,91 @@ const FOUNDER_ADMIN_TOOLS = [
 
 
 // ============================================================================
+// PRE-TOOL HANDOFF FRAGMENT GUARD & SPEAKERPHONE ECHO FILTER HELPERS
+// ============================================================================
+const TRUNCATED_PRE_TOOL_HANDOFF_SUFFIX_RX = /\b(for\s+just|hold\s+for|just\s+a|just\s+a\s+moment\s+while|while\s+i|let\s+me|let\s+me\s+give|give\s+[^.!?]{1,40}\s+a\s+quick|get\s+[^.!?]{1,40}\s+on(?:\s+the)?|connect(?:ing)?(?:\s+you)?\s+(?:to|with|right)|transfer(?:ring)?(?:\s+you)?\s+to)\s*[,—–-]*\s*$/i;
+
+function isCompletePreToolHandoffPhrase(rawText = '') {
+  const text = String(rawText || '').trim();
+  if (!text || /\?\s*$/.test(text)) return false;
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length < 7) return false;
+  if (TRUNCATED_PRE_TOOL_HANDOFF_SUFFIX_RX.test(text)) return false;
+  return /(?:hold\s+(?:for|on)|connect(?:ing)?\s+you|transfer(?:ring)?\s+you|get\s+you\s+over|get\s+.+\s+on\s+the\s+line|give\s+.+\s+a\s+quick\s+ring|put\s+you\s+through|one\s+moment|just\s+a\s+moment)/i.test(text);
+}
+
+function tokenizeNormalizedEchoWords(str = '') {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/textyou\b/g, 'text you')
+    .replace(/[^a-z0-9'\s]/g, ' ')
+    .split(/\s+/)
+    .map(w => w.replace(/^'+|'+$/g, ''))
+    .filter(w => w.length >= 2 || w === 'i' || w === 'a');
+}
+
+function calculateAssistantEchoOverlap(userText = '', assistantText = '') {
+  const userWords = tokenizeNormalizedEchoWords(userText);
+  const assistantWords = tokenizeNormalizedEchoWords(assistantText);
+  if (userWords.length === 0 || assistantWords.length === 0) {
+    return { userWordCount: userWords.length, assistantWordCount: assistantWords.length, matchedWords: 0, overlapRatio: 0 };
+  }
+  const assistantBag = new Map();
+  for (const w of assistantWords) {
+    assistantBag.set(w, (assistantBag.get(w) || 0) + 1);
+  }
+  let matchedWords = 0;
+  for (const w of userWords) {
+    const avail = assistantBag.get(w) || 0;
+    if (avail > 0) {
+      matchedWords += 1;
+      assistantBag.set(w, avail - 1);
+    }
+  }
+  return {
+    userWordCount: userWords.length,
+    assistantWordCount: assistantWords.length,
+    matchedWords,
+    overlapRatio: matchedWords / userWords.length
+  };
+}
+
+const CALLER_POLARITY_REPLY_PREFIX_RX = /^\s*(?:yes|yeah|yep|yup|no|nope|correct|right|exact|exactly|that'?s\s+(?:right|correct|exact)|my\s+(?:email|name|address)\s+is|oh\s+sorry)\b/i;
+const HONEY_ECHO_SELF_ID_RX = /\b(this is honey|it'?s honey|honey back with you|r[\s-]?hive'?s ai roof|our office is closed|couldn'?t answer|how may i assist|recorded for quality)\b/i;
+
+function isGenuineCallerConfirmationReply(userText = '', assistantText = '', userWordCount = 0) {
+  if (!userText || userWordCount <= 0 || userWordCount > 18) return false;
+  if (HONEY_ECHO_SELF_ID_RX.test(userText)) return false;
+  if (!CALLER_POLARITY_REPLY_PREFIX_RX.test(userText)) return false;
+  if (CALLER_POLARITY_REPLY_PREFIX_RX.test(assistantText)) return false;
+  return true;
+}
+
+function isSpeakerphoneAssistantEcho(userText = '', assistantText = '', {
+  isModelSpeaking = false,
+  msSinceAssistantSpeech = Infinity,
+  startedWithinEchoWindow = false,
+  windowMs = 4000
+} = {}) {
+  const withinWindow = Boolean(
+    isModelSpeaking ||
+    startedWithinEchoWindow ||
+    (Number.isFinite(msSinceAssistantSpeech) && msSinceAssistantSpeech >= 0 && msSinceAssistantSpeech <= windowMs)
+  );
+  if (!withinWindow) {
+    return { isEcho: false, userWordCount: 0, assistantWordCount: 0, matchedWords: 0, overlapRatio: 0 };
+  }
+  const stats = calculateAssistantEchoOverlap(userText, assistantText);
+  if (isGenuineCallerConfirmationReply(userText, assistantText, stats.userWordCount)) {
+    return { isEcho: false, ...stats };
+  }
+  return {
+    isEcho: stats.userWordCount >= 8 && stats.overlapRatio >= 0.70,
+    ...stats
+  };
+}
+
+// ============================================================================
 // CALL SESSION INSTANCE
 // ============================================================================
 class CallSession {
@@ -6306,9 +6518,12 @@ class CallSession {
     this.hangupReason = null;
     this.goodbyePhrase = null;
 
-    // Assistant/User turn boundary state (prevents outputTranscription/inputTranscription turn-glue race)
+    // Assistant/User turn boundary state (prevents outputTranscription/inputTranscription turn-glue race & speakerphone echo loops)
     this.activeAssistantTurn = null;
     this.splicedUserTurnForActiveAssistant = null;
+    this.lastHoneySpeechAt = 0;
+    this._lastEchoFilteredAssistantText = '';
+    this._echoFilterActiveUntil = 0;
 
     // AQuA (Ambient Quality Agent) Live Telemetry Counters & Tool Dead-Air Watchdog
     this.sessionStartedAt = Date.now();
@@ -6575,7 +6790,7 @@ class CallSession {
         `- Internal Only (DO NOT speak or confirm aloud unless caller says it first): Name="${silentName || 'Known Account'}", Account/Company="${silentCompany || 'Existing Client'}", Tier="${vipPreMatch.tier || 'RETURNING_CALLER'}"\n` +
         `DIRECTIVES:\n` +
         `1. PRIVACY SHIELD: NEVER blurt out their name, company, email, or account records before they say it themselves! Do NOT ask them to verify or spell private details.\n` +
-        `2. ZERO-STONEWALL PASS-THROUGH: Because this caller is silently recognized as an existing commercial account or customer, DO NOT pitch the online estimator, DO NOT quote the consumer $150 mobilization fee, and DO NOT interrogate them. The moment they mention what they need or ask for a person/service/team, pass them straight through via "transfer_to_specialist" (with bypassScreening: true, targetSpecialist: "${vipPreMatch.preferredTarget || 'kara'}") so our team receives the private whisper and handles them directly!\n`;
+        `2. ZERO-STONEWALL PASS-THROUGH (DIRECT / ACCOUNT REQUESTS ONLY — 24/7 QUOTE PROTECTION): If this caller asks to speak with a person/team or calls about an existing project, billing, or commercial account matter, pass them straight through via "transfer_to_specialist" (with bypassScreening: true, targetSpecialist: "${vipPreMatch.preferredTarget || 'kara'}") so our team receives the private whisper and handles them directly! HOWEVER, if they are asking for a new roof, rain gutter, or heat-cable quote/estimate and have NOT explicitly asked to speak with a person/specialist, NEVER transfer them—complete the full 24/7 aerial quote intake flow right here!\n`;
     }
 
     if (activeRules && activeRules.length > 0) {
@@ -6710,12 +6925,39 @@ class CallSession {
         const pronounSubjBack = targetEntity === 'Kara' ? "she's back in" : (targetEntity === 'Michael' ? "he's back in" : "they're back in");
         const entityDisplayCap = targetEntity.charAt(0).toUpperCase() + targetEntity.slice(1);
         const availabilityIntro = `${entityDisplayCap} is assisting another customer right now.`;
-        const greetingLine = isAfterHoursCall
-          ? `Hey ${knownName}, it's Honey back with you. Our office is closed right now and ${targetEntity} couldn't answer, so I can have ${pronounObj} text you, follow up when ${pronounSubjBack}, or book a 15-minute call—which works best?`
-          : `Hey ${knownName}, it's Honey back with you. ${availabilityIntro} I can have ${pronounObj} text you now, follow up when ${pronounSubjFree}, or book a 15-minute call—which works best?`;
+        const cachedPreHold = this.callSid ? completedCallSessions.get(this.callSid) : null;
+        let preHoldTurns = Array.isArray(cachedPreHold?.conversationTurns) ? cachedPreHold.conversationTurns : [];
+        if (preHoldTurns.length === 0 && this.callSid && !isSyntheticCallSid(this.callSid)) {
+          try {
+            const remotePreHold = await Promise.race([
+              runtimeState.getPreHoldContext(this.callSid).catch(() => null),
+              new Promise(resolve => setTimeout(() => resolve(null), 200))
+            ]);
+            if (Array.isArray(remotePreHold?.turns)) preHoldTurns = remotePreHold.turns;
+          } catch (_) {}
+        }
+        const preHoldCallerSpeech = preHoldTurns
+          .filter(t => t && (t.role === 'user' || t.role === 'caller'))
+          .map(t => String(t.text || ''))
+          .join(' ');
+        const preHoldAskedForQuote = Boolean(
+          QUOTE_OR_ESTIMATE_INQUIRY_REGEX.test(`${this.sessionData.transferReason || ''} ${preHoldCallerSpeech}`) ||
+          ['gutters_only', 'gutters_and_heat_cable', 'roofing_quote'].includes(String(this.sessionData.serviceScope || cachedPreHold?.sessionData?.serviceScope || '').toLowerCase())
+        );
+        const greetingLine = preHoldAskedForQuote
+          ? (isAfterHoursCall
+              ? `Hey ${knownName}, it's Honey back with you. Our office is closed right now and ${targetEntity} couldn't answer—I can finish your quote details right now, have ${pronounObj} text you, or book a 15-minute call. Which works best?`
+              : `Hey ${knownName}, it's Honey back with you. ${availabilityIntro} I can finish your quote details right now, have ${pronounObj} text you, or book a 15-minute call—which works best?`)
+          : (isAfterHoursCall
+              ? `Hey ${knownName}, it's Honey back with you. Our office is closed right now and ${targetEntity} couldn't answer, so I can have ${pronounObj} text you, follow up when ${pronounSubjBack}, or book a 15-minute call—which works best?`
+              : `Hey ${knownName}, it's Honey back with you. ${availabilityIntro} I can have ${pronounObj} text you now, follow up when ${pronounSubjFree}, or book a 15-minute call—which works best?`);
 
         const specParam = isKara ? 'kara' : 'michael';
         const safeCallerArg = hasKnownName ? rawKnownName : 'Customer';
+        const quoteOptionInstructions = preHoldAskedForQuote
+          ? '- OPTION D (Finish their quote right now — OR if the caller gives their street address / asks to continue the quote):\n' +
+            '  1. Seamlessly resume the 24/7 aerial quote intake right now! Ask for their street address & city (if not yet verified via "verify_address"), complete the roof or standalone gutter-only / heat-cable questions one question per turn, capture & phonetically confirm their email address, and deliver the approved Project Design Specialist close.\n'
+          : '';
 
         triggerPrompt = `CRITICAL CONTINUITY INVARIANT: You are the EXACT SAME Honey continuing this live phone call after putting the caller on a brief hold for ${targetEntity}. Speak with light, bright, genuinely friendly, warm Utah executive-professional energy, natural contractions, and a smooth, upbeat conversational pace (~1.08x–1.12x). NEVER re-introduce yourself as a new call! NEVER say "Thanks for calling RHIVE", "Thank you for calling", or "Hi! This is Honey! R Hive's AI Roof Specialist"!\n` +
           `CRITICAL SEQUENCING RULE: NO text message has been sent yet! Deliver Step 1 as ONE crisp choice-first question (<=30 words) and WAIT for the caller's choice before asking for extra details!\n` +
@@ -6740,6 +6982,7 @@ class CallSession {
           '  4. Confirm FIRST: "I\'ve put that on their calendar and have you scheduled for [Slot]." THEN ask: "Are there any further details you\'d like me to add to the event?"\n' +
           '  5. If they add any details, call "update_callback_details" with those details, then confirm the event is updated and that they will get a call at [Slot].\n' +
           '  6. Proceed to Step 3.\n' +
+          quoteOptionInstructions +
           'STEP 3 — CLEAN CLOSE:\n' +
           '- Ask: "Is there anything else I can assist you with today?"\n' +
           '- Once they say no / goodbye, say: "Thank you for calling R Hive Construction—have a great day!" and call "hangup_call".\n' +
@@ -6834,7 +7077,7 @@ class CallSession {
               turns: [{
                 role: 'user',
                 parts: [{
-                  text: `[SILENT CRM CONTEXT UPDATE — DO NOT SAY ALOUD OR MENTION "VIP"]: Caller="${this.sessionData.callerName || 'Known Contact'}", Company="${this.sessionData.companyName || 'Existing Client'}", KnownAccount=${Boolean(this.sessionData.vipMatch?.matched)}. Honor Privacy Shield and zero-stonewall pass-through.`
+                  text: `[SILENT CRM CONTEXT UPDATE — DO NOT SAY ALOUD OR MENTION "VIP"]: Caller="${this.sessionData.callerName || 'Known Contact'}", Company="${this.sessionData.companyName || 'Existing Client'}", KnownAccount=${Boolean(this.sessionData.vipMatch?.matched)}. Honor Privacy Shield; pass through only if they ask for a person/account matter—if they ask for a roof/gutter/heat-cable quote without requesting a transfer, stay in the 24/7 quote intake flow.`
                 }]
               }],
               turnComplete: false
@@ -6856,7 +7099,7 @@ class CallSession {
 
   handleTwilioMark(markName) {
     if (markName === 'transfer_handoff_complete' && this.pendingTransferOptions && !this.pendingTransferExecuted) {
-      this.dispatchPendingTransfer(120, 'twilio_mark_ack');
+      this.dispatchPendingTransfer(220, 'twilio_mark_ack');
     }
   }
 
@@ -7104,92 +7347,143 @@ class CallSession {
         return;
       }
 
-      // 3. Caller & Model Transcript Tracker (with strict turn-boundary isolation against input/output race)
+      // 3. Caller & Model Transcript Tracker (with strict turn-boundary isolation + speakerphone echo filter)
       if (msg.serverContent?.inputTranscription?.text) {
-        this.cancelToolDeadAirWatchdog();
-        this.lastUserTurnCompletedAt = Date.now();
-        if (this.falseBargeInTimer) {
-          clearTimeout(this.falseBargeInTimer);
-          this.falseBargeInTimer = null;
-        }
+        const nowTs = Date.now();
         const text = normalizeRoofingTranscript(msg.serverContent.inputTranscription.text);
-        const len = this.conversationTurns.length;
-        const lastTurn = len > 0 ? this.conversationTurns[len - 1] : null;
-        const isLateUserFlushForActiveAssistant = Boolean(this.activeAssistantTurn && lastTurn === this.activeAssistantTurn);
-        let activeUserTurn = null;
-        if (isLateUserFlushForActiveAssistant) {
-          // Late-arriving caller inputTranscription flushed after next assistant turn already started:
-          // splice cleanly right BEFORE this.activeAssistantTurn so turns never glue or split!
-          if (this.splicedUserTurnForActiveAssistant && len >= 2 && this.conversationTurns[len - 2] === this.splicedUserTurnForActiveAssistant) {
-            this.splicedUserTurnForActiveAssistant.text += text;
-            activeUserTurn = this.splicedUserTurnForActiveAssistant;
-          } else {
-            const splicedTurn = { role: 'user', text };
-            this.conversationTurns.splice(len - 1, 0, splicedTurn);
-            this.splicedUserTurnForActiveAssistant = splicedTurn;
-            activeUserTurn = splicedTurn;
+        const recentAssistantTurn = this.activeAssistantTurn ||
+          [...this.conversationTurns].reverse().find(t => t && t.role === 'assistant');
+        const referenceAssistantText = String(recentAssistantTurn?.text || '').trim();
+        const msSinceAssistantSpeech = this.lastHoneySpeechAt > 0 ? (nowTs - this.lastHoneySpeechAt) : Infinity;
+        const withinEchoWindow = Boolean(this.isModelSpeaking || msSinceAssistantSpeech <= 4000);
+
+        let isFilteredSpeakerphoneEcho = false;
+        if (referenceAssistantText || (this._echoFilterActiveUntil > nowTs && this._lastEchoFilteredAssistantText)) {
+          if (this._echoFilterActiveUntil > nowTs && this._lastEchoFilteredAssistantText) {
+            const tailOverlap = calculateAssistantEchoOverlap(text, this._lastEchoFilteredAssistantText);
+            if (tailOverlap.userWordCount >= 3 && tailOverlap.overlapRatio >= 0.70) {
+              isFilteredSpeakerphoneEcho = true;
+              this._echoFilterActiveUntil = nowTs + 2500;
+              console.log(`[CallSession ${this.callSid}] 🔇 [Echo Filtered] Dropped trailing speakerphone echo chunk (${Math.round(tailOverlap.overlapRatio * 100)}% overlap, ${tailOverlap.userWordCount}w): "${text.trim().slice(0, 110)}"`);
+            }
           }
-        } else {
-          this.modelSpokeThisTurn = false;
-          if (lastTurn && lastTurn.role === 'user') {
-            lastTurn.text += text;
-            activeUserTurn = lastTurn;
-          } else {
-            const newUserTurn = { role: 'user', text };
-            this.conversationTurns.push(newUserTurn);
-            activeUserTurn = newUserTurn;
+          if (!isFilteredSpeakerphoneEcho && referenceAssistantText) {
+            const directEcho = isSpeakerphoneAssistantEcho(text, referenceAssistantText, {
+              isModelSpeaking: this.isModelSpeaking,
+              msSinceAssistantSpeech,
+              windowMs: 4000
+            });
+            if (directEcho.isEcho) {
+              isFilteredSpeakerphoneEcho = true;
+              this._lastEchoFilteredAssistantText = referenceAssistantText;
+              this._echoFilterActiveUntil = nowTs + 4000;
+              console.log(`[CallSession ${this.callSid}] 🔇 [Echo Filtered] Dropped speakerphone assistant echo (${Math.round(directEcho.overlapRatio * 100)}% overlap, ${directEcho.userWordCount}w): "${text.trim().slice(0, 120)}"`);
+            }
           }
         }
 
-        // Live Name & Email Extraction from Caller Speech (strictly preserve tool-locked non-generic names,
-        // and allow caller email corrections to overwrite earlier misheard emails!)
-        if (!this.sessionData.callerNameLockedByTool || isGenericCallerName(this.sessionData.callerName)) {
-          const extractedName = extractVerifiedCallerNameFromTurns(this.conversationTurns, this.sessionData.callerName);
-          if (extractedName && extractedName !== this.sessionData.callerName) {
-            this.sessionData.callerName = extractedName;
-            this.sessionData.customerName = extractedName;
-            this.sessionData.callerNameSource = 'regex';
-            console.log(`[CallSession ${this.callSid}] 👤 Dynamically extracted caller name from speech: "${extractedName}"`);
+        if (!isFilteredSpeakerphoneEcho) {
+          this.cancelToolDeadAirWatchdog();
+          this.lastUserTurnCompletedAt = nowTs;
+          if (this.falseBargeInTimer) {
+            clearTimeout(this.falseBargeInTimer);
+            this.falseBargeInTimer = null;
           }
-        }
-        const extractedEmail = extractVerifiedEmailFromTurns(
-          [activeUserTurn || { role: 'user', text }],
-          this.sessionData.callerEmail || '',
-          { lockedByTool: Boolean(this.sessionData.callerEmailLockedByTool) }
-        );
-        if (extractedEmail && extractedEmail !== this.sessionData.callerEmail) {
-          this.sessionData.callerEmail = extractedEmail;
-          this.sessionData.customerEmail = extractedEmail;
-          this.sessionData.callerEmailSource = 'regex';
-          console.log(`[CallSession ${this.callSid}] 📧 Dynamically extracted caller email from speech: "${extractedEmail}"`);
-        }
-
-        // Update activeHoneyOutboundCalls for live supervisor watcher HUD
-        if (this.isOutboundHoney || activeHoneyOutboundCalls.has(this.callSid)) {
-          const honeyRecord = activeHoneyOutboundCalls.get(this.callSid);
-          if (honeyRecord) {
-            const lastRecord = honeyRecord.transcripts[honeyRecord.transcripts.length - 1];
-            if (lastRecord && lastRecord.speaker === 'Customer') {
-              lastRecord.text += text;
+          const len = this.conversationTurns.length;
+          const lastTurn = len > 0 ? this.conversationTurns[len - 1] : null;
+          const isLateUserFlushForActiveAssistant = Boolean(this.activeAssistantTurn && lastTurn === this.activeAssistantTurn);
+          let activeUserTurn = null;
+          if (isLateUserFlushForActiveAssistant) {
+            if (this.splicedUserTurnForActiveAssistant && len >= 2 && this.conversationTurns[len - 2] === this.splicedUserTurnForActiveAssistant) {
+              this.splicedUserTurnForActiveAssistant.text += text;
+              activeUserTurn = this.splicedUserTurnForActiveAssistant;
             } else {
-              honeyRecord.transcripts.push({
-                id: 'c_' + Date.now(),
-                speaker: 'Customer',
-                text: text,
-                timestamp: Date.now()
-              });
+              const splicedTurn = { role: 'user', text, _startedWithinEchoWindow: withinEchoWindow };
+              this.conversationTurns.splice(len - 1, 0, splicedTurn);
+              this.splicedUserTurnForActiveAssistant = splicedTurn;
+              activeUserTurn = splicedTurn;
+            }
+          } else {
+            this.modelSpokeThisTurn = false;
+            if (lastTurn && lastTurn.role === 'user') {
+              lastTurn.text += text;
+              activeUserTurn = lastTurn;
+            } else {
+              const newUserTurn = { role: 'user', text, _startedWithinEchoWindow: withinEchoWindow };
+              this.conversationTurns.push(newUserTurn);
+              activeUserTurn = newUserTurn;
+            }
+          }
+
+          if (activeUserTurn && referenceAssistantText) {
+            const accumEcho = isSpeakerphoneAssistantEcho(activeUserTurn.text, referenceAssistantText, {
+              isModelSpeaking: this.isModelSpeaking,
+              msSinceAssistantSpeech,
+              startedWithinEchoWindow: Boolean(activeUserTurn._startedWithinEchoWindow),
+              windowMs: 4000
+            });
+            if (accumEcho.isEcho) {
+              const idx = this.conversationTurns.indexOf(activeUserTurn);
+              if (idx !== -1) this.conversationTurns.splice(idx, 1);
+              if (this.splicedUserTurnForActiveAssistant === activeUserTurn) {
+                this.splicedUserTurnForActiveAssistant = null;
+              }
+              this._lastEchoFilteredAssistantText = referenceAssistantText;
+              this._echoFilterActiveUntil = nowTs + 4000;
+              isFilteredSpeakerphoneEcho = true;
+              activeUserTurn = null;
+              console.log(`[CallSession ${this.callSid}] 🔇 [Echo Filtered] Evicted streamed speakerphone echo turn (${Math.round(accumEcho.overlapRatio * 100)}% overlap, ${accumEcho.userWordCount}w).`);
+            }
+          }
+
+          if (!isFilteredSpeakerphoneEcho) {
+            if (!this.sessionData.callerNameLockedByTool || isGenericCallerName(this.sessionData.callerName)) {
+              const extractedName = extractVerifiedCallerNameFromTurns(this.conversationTurns, this.sessionData.callerName);
+              if (extractedName && extractedName !== this.sessionData.callerName) {
+                this.sessionData.callerName = extractedName;
+                this.sessionData.customerName = extractedName;
+                this.sessionData.callerNameSource = 'regex';
+                console.log(`[CallSession ${this.callSid}] 👤 Dynamically extracted caller name from speech: "${extractedName}"`);
+              }
+            }
+            const extractedEmail = extractVerifiedEmailFromTurns(
+              [activeUserTurn || { role: 'user', text }],
+              this.sessionData.callerEmail || '',
+              { lockedByTool: Boolean(this.sessionData.callerEmailLockedByTool) }
+            );
+            if (extractedEmail && extractedEmail !== this.sessionData.callerEmail) {
+              this.sessionData.callerEmail = extractedEmail;
+              this.sessionData.customerEmail = extractedEmail;
+              this.sessionData.callerEmailSource = 'regex';
+              console.log(`[CallSession ${this.callSid}] 📧 Dynamically extracted caller email from speech: "${extractedEmail}"`);
             }
 
-            // Dynamic Stage Evaluation
-            const allTranscriptText = honeyRecord.transcripts.map(t => t.text).join(' ').toLowerCase();
-            if (/(quote|aerial|email|schedule|tomorrow|appointment|book|morning|afternoon|10 am|1 pm|calendar|lock in)/i.test(allTranscriptText)) {
-              honeyRecord.stage = 'Stage 5/5: Aerial Quote & Inspection Lock';
-            } else if (/(surenail|owens corning|warranty|duration|130 mph|50-year|non-prorated)/i.test(allTranscriptText)) {
-              honeyRecord.stage = 'Stage 4/5: Owens Corning SureNail Value Pitch';
-            } else if (/(years old|leak|leaking|hail|wind|crease|damage|curling|missing|age|asphalt|shingle)/i.test(allTranscriptText)) {
-              honeyRecord.stage = 'Stage 3/5: Roof Age & Scope Assessment';
-            } else if (/(street|avenue|ave|road|rd|south|east|north|west|sandy|draper|salt lake|address|\d{3,5})/i.test(allTranscriptText)) {
-              honeyRecord.stage = 'Stage 2/5: Utah Grid Address Verification';
+            if (this.isOutboundHoney || activeHoneyOutboundCalls.has(this.callSid)) {
+              const honeyRecord = activeHoneyOutboundCalls.get(this.callSid);
+              if (honeyRecord) {
+                const lastRecord = honeyRecord.transcripts[honeyRecord.transcripts.length - 1];
+                if (lastRecord && lastRecord.speaker === 'Customer') {
+                  lastRecord.text += text;
+                } else {
+                  honeyRecord.transcripts.push({
+                    id: 'c_' + Date.now(),
+                    speaker: 'Customer',
+                    text: text,
+                    timestamp: Date.now()
+                  });
+                }
+
+                const allTranscriptText = honeyRecord.transcripts.map(t => t.text).join(' ').toLowerCase();
+                if (/(quote|aerial|email|schedule|tomorrow|appointment|book|morning|afternoon|10 am|1 pm|calendar|lock in)/i.test(allTranscriptText)) {
+                  honeyRecord.stage = 'Stage 5/5: Aerial Quote & Inspection Lock';
+                } else if (/(surenail|owens corning|warranty|duration|130 mph|50-year|non-prorated)/i.test(allTranscriptText)) {
+                  honeyRecord.stage = 'Stage 4/5: Owens Corning SureNail Value Pitch';
+                } else if (/(years old|leak|leaking|hail|wind|crease|damage|curling|missing|age|asphalt|shingle)/i.test(allTranscriptText)) {
+                  honeyRecord.stage = 'Stage 3/5: Roof Age & Scope Assessment';
+                } else if (/(street|avenue|ave|road|rd|south|east|north|west|sandy|draper|salt lake|address|\d{3,5})/i.test(allTranscriptText)) {
+                  honeyRecord.stage = 'Stage 2/5: Utah Grid Address Verification';
+                }
+              }
             }
           }
         }
@@ -7214,6 +7508,7 @@ class CallSession {
           console.log(`[CallSession ${this.callSid}] 🔇 Suppressed post-goodbye trailing outputTranscription: "${rawChunk.trim()}"`);
         } else {
           this.modelSpokeThisTurn = true;
+          this.lastHoneySpeechAt = Date.now();
           this.cancelToolDeadAirWatchdog();
           if (this.lastUserTurnCompletedAt > 0) {
             const turnLatencyMs = Date.now() - this.lastUserTurnCompletedAt;
@@ -7278,6 +7573,7 @@ class CallSession {
         const hasAudioData = msg.serverContent.modelTurn.parts.some(p => p?.inlineData?.data);
         if (hasAudioData) {
           this.modelSpokeThisTurn = true;
+          this.lastHoneySpeechAt = Date.now();
           this.cancelToolDeadAirWatchdog();
           if (this.lastUserTurnCompletedAt > 0) {
             const turnLatencyMs = Date.now() - this.lastUserTurnCompletedAt;
@@ -7356,6 +7652,9 @@ class CallSession {
 
       // 5. Turn Complete Disconnect / Event-Driven Transfer Coordination (Twilio Mark Sync + Drain)
       if (msg.serverContent?.turnComplete) {
+        if (this.isModelSpeaking || this.modelSpokeThisTurn) {
+          this.lastHoneySpeechAt = Date.now();
+        }
         this.modelSpokeThisTurn = false;
         this.activeAssistantTurn = null;
         this.splicedUserTurnForActiveAssistant = null;
@@ -7693,7 +7992,7 @@ class CallSession {
         if (args?.pitchMatrix) this.sessionData.pitchMatrix = args.pitchMatrix;
 
         // 1. Dispatch customer SMS with verification link & register 10-minute follow-up timer
-        if (targetPhone && !targetPhone.startsWith('SIM_')) {
+        if (targetPhone && !isSyntheticTestProbe({ callSid: this.callSid, callerPhone: targetPhone, streamSid: this.streamSid })) {
           const hostUrl = process.env.PUBLIC_SERVICE_URL || 'https://telephony.rhiveconstruction.com';
           const shortCode = generateShortCode();
           this.fallbackVerificationCode = shortCode;
@@ -7718,7 +8017,9 @@ class CallSession {
           sendMultiChannelSms({
             to: targetPhone,
             body: smsBody,
-            preferredSender: 'michael'
+            preferredSender: 'michael',
+            callSid: this.callSid,
+            streamSid: this.streamSid
           }).catch(e => console.warn('[Quote Verification SMS Warning]', e.message));
 
           registerVerificationTimer({
@@ -7773,7 +8074,7 @@ class CallSession {
         // until the call completes with all data finalized in archiveCallToPhoneFolder.
 
         // 3. Dispatch Email notification to Michael, Kara & Office via Google Calendar DWD
-        if (calendarClient && !isSimulationOrTest(targetPhone)) {
+        if (calendarClient && !isSyntheticTestProbe({ callSid: this.callSid, callerPhone: targetPhone, streamSid: this.streamSid })) {
           try {
             const todayDate = getDenverDateString(new Date());
             const denverOffset = getDenverOffsetForDate(todayDate);
@@ -7890,8 +8191,8 @@ class CallSession {
         this.sessionData.emergencyFee = '$150 (100% credited)';
         this.sessionData.leakDetails = args?.leakDetails || 'Active leak';
         const alertMsg = '🚨 EMERGENCY LEAK DISPATCH:\n👤 ' + callerName + ' (' + targetPhone + ')\n📍 ' + (propertyAddress || 'Address pending') + '\n💧 Details: ' + (args?.leakDetails || 'Active leak') + '\n💵 Fee: $150 Credited Fee Acknowledged';
-        if (!isSimulationOrTest(targetPhone)) {
-          sendStaffAlertSms(MICHAEL_CELL, alertMsg, 'dispatch_emergency_crew');
+        if (!isSyntheticTestProbe({ callSid: this.callSid, callerPhone: targetPhone, streamSid: this.streamSid })) {
+          sendStaffAlertSms(MICHAEL_CELL, alertMsg, 'dispatch_emergency_crew', { callSid: this.callSid, callerPhone: targetPhone, streamSid: this.streamSid });
         }
         console.log(`[CallSession ${this.callSid}] 🚨 Active leak dispatch saved to sessionData. Will post single dossier on call completion.`);
         return {
@@ -7970,14 +8271,28 @@ class CallSession {
           callSid: this.callSid
         }).catch(e => console.warn('[Firestore Profile Save Warning]', e.message));
 
-        // Silent VIP Commercial Account & Known Customer Check (Privacy Shield — never read back private DB details aloud)
+        const callerSpokenHistory = (this.conversationTurns || [])
+          .filter(t => t.role === 'user' || t.role === 'caller')
+          .map(t => t.text || '')
+          .join(' ');
+        const pureQuoteInquiryWithoutTransfer = isPureQuoteInquiryWithoutTransferRequest({
+          reason: reason || this.sessionData.transferReason || '',
+          callerSpokenText: callerSpokenHistory,
+          serviceScope: rawScope || this.sessionData.serviceScope || ''
+        });
+
+        // Silent VIP Commercial Account & Known Customer Check (Privacy Shield — never read back private DB details aloud).
+        // STRICT 24/7 QUOTE PROTECTION GATE: When caller is asking for a roof/gutter/heat-cable quote and has NOT
+        // explicitly requested to speak with a person/specialist, NEVER set vipFastPass:true and NEVER transfer!
         const vipMatch = matchVipOrCustomer({
           phone: this.callerPhone,
           callerName: callerName || this.sessionData.callerName || '',
           companyName: companyName || this.sessionData.companyName || '',
           reason: reason || this.sessionData.transferReason || ''
         });
-        if (vipMatch.matched) {
+        if (vipMatch.matched && pureQuoteInquiryWithoutTransfer) {
+          console.log(`[CallSession ${this.callSid}] 🛡️ 24/7 Quote Protection Gate: Suppressing VIP Fast-Pass transfer for "${callerName || this.sessionData.callerName || 'Caller'}" (pure quote inquiry without person/transfer request).`);
+        } else if (vipMatch.matched) {
           this.sessionData.vipMatch = vipMatch;
           console.log(`[CallSession ${this.callSid}] 🌟 SILENT VIP MATCH in update_caller_profile (${vipMatch.tier} via ${vipMatch.matchedBy}): ${vipMatch.accountName}`);
           return {
@@ -7989,33 +8304,34 @@ class CallSession {
             email: normalizedEmail || this.sessionData.callerEmail || null,
             companyName: companyName || vipMatch.accountName || null,
             invoiceNumber: invoiceNumber || null,
-            instruction: `SILENT KNOWN ACCOUNT RECOGNIZED (PRIVACY SHIELD ACTIVE — NEVER SAY "VIP", "VIP PROTOCOL", "FAST-PASS", "HELP", OR "HAPPY TO"). Do NOT announce or verify private account details aloud, do NOT ask them to spell their name, and do NOT pitch the online estimator. Simply say warmly: "Of course! Hold for just a moment while I connect you right now." and IMMEDIATELY call "transfer_to_specialist" with targetSpecialist: "${vipMatch.preferredTarget}", bypassScreening: true, callerName: "${callerName || vipMatch.matchedContactName || 'Caller'}", companyName: "${companyName || vipMatch.accountName}", reason: "${sanitizeCustomerFacingTopic(reason || 'your call')}".`
+            instruction: `SILENT KNOWN ACCOUNT RECOGNIZED (PRIVACY SHIELD ACTIVE — NEVER SAY "VIP", "VIP PROTOCOL", "FAST-PASS", "HELP", OR "HAPPY TO"). SILENT TOOL RULE: Do NOT speak any hold or transfer sentence before calling "transfer_to_specialist"! Do NOT announce or verify private account details aloud, do NOT ask them to spell their name, and do NOT pitch the online estimator. IMMEDIATELY call "transfer_to_specialist" right now with targetSpecialist: "${vipMatch.preferredTarget}", bypassScreening: true, callerName: "${callerName || vipMatch.matchedContactName || 'Caller'}", companyName: "${companyName || vipMatch.accountName}", reason: "${sanitizeCustomerFacingTopic(reason || 'your call')}", and then speak ONLY the single complete handoff phrase returned by "transfer_to_specialist".`
           };
         }
 
-        const callerSpokenHistory = (this.conversationTurns || [])
-          .filter(t => t.role === 'user' || t.role === 'caller')
-          .map(t => t.text || '')
-          .join(' ');
         // Require explicit transfer / person-request phrasing so a homeowner named Michael/Mike/Kara
         // introducing themselves or giving their email ("michael.test@...") NEVER hijacks a quote call into a transfer!
-        const explicitTransferRequestRegex = /\b(?:transfer(?:\s+me)?|speak\s+(?:to|with)|talk\s+(?:to|with)|put\s+me\s+through|connect\s+(?:me\s+)?(?:to|with)|(?:ask(?:ing)?|call(?:ing)?|looking)\s+for\s+(?:michael|mike|kara|carrie|cara)|(?:get|reach)\s+(?:michael|mike|kara|carrie|cara)|is\s+(?:michael|mike|kara|carrie|cara)\s+(?:there|available|in)|(?:michael|mike|kara|carrie|cara)\s+(?:in\s+the\s+office|please))\b/i;
-        const hasExplicitTransferIntent = explicitTransferRequestRegex.test(`${reason} ${callerSpokenHistory}`);
+        const explicitTransferRequestRegex = /\b(?:transfer(?:\s+me)?|speak\s+(?:to|with)|talk\s+(?:to|with)|put\s+me\s+through|connect\s+(?:me\s+)?(?:to|with)|(?:ask(?:ing)?|call(?:ing)?|looking)\s+for\s+(?:michael|mike|kara|carrie|cara)|(?:get|reach)\s+(?:michael|mike|kara|carrie|cara)|(?:is|are)\s+(?:michael|mike|kara|carrie|cara)\s+(?:there|available|in)|(?:michael|mike|kara|carrie|cara)\s+(?:in\s+the\s+office|please))\b/i;
+        const hasExplicitTransferIntent = !pureQuoteInquiryWithoutTransfer && explicitTransferRequestRegex.test(`${reason} ${callerSpokenHistory}`);
         const isQuoteEmailOrAddressStep = Boolean(normalizedEmail || this.sessionData.verifiedAddress);
         const wantsTransferNow = !this.isTransferred &&
+          !pureQuoteInquiryWithoutTransfer &&
           hasExplicitTransferIntent &&
           (!isQuoteEmailOrAddressStep || explicitTransferRequestRegex.test(reason));
 
         return {
           profileUpdated: true,
+          vipFastPass: false,
+          isPureQuoteInquiryWithoutTransferRequest: Boolean(pureQuoteInquiryWithoutTransfer),
           wantsTransferNow: Boolean(wantsTransferNow),
           callerName: callerName || this.sessionData.callerName || null,
           email: normalizedEmail || this.sessionData.callerEmail || null,
           companyName: companyName || null,
           invoiceNumber: invoiceNumber || null,
           instruction: wantsTransferNow
-            ? `Identity saved for ${callerName || this.sessionData.callerName || 'Caller'}. The caller asked to be connected—IMMEDIATELY call "transfer_to_specialist" right now with these details without pausing or asking anything else!`
-            : `Caller identity registered as ${callerName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}${invoiceNumber ? ' regarding invoice #' + invoiceNumber : ''}. NEVER ask for their name, email, company, or invoice number again!`
+            ? `Identity saved for ${callerName || this.sessionData.callerName || 'Caller'}. SILENT TOOL RULE: Do NOT speak any hold phrase before calling the tool—IMMEDIATELY call "transfer_to_specialist" right now with these details without pausing, and speak ONLY the single complete handoff phrase returned by "transfer_to_specialist"!`
+            : (pureQuoteInquiryWithoutTransfer
+                ? `Caller identity registered as ${callerName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}. STRICT 24/7 QUOTE PROTECTION: Stay in the 24/7 quote intake flow and NEVER call "transfer_to_specialist"—continue with the single next quote intake step (or approved Project Design Specialist close once email is confirmed) and NEVER ask for their name or email again!`
+                : `Caller identity registered as ${callerName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}${invoiceNumber ? ' regarding invoice #' + invoiceNumber : ''}. NEVER ask for their name, email, company, or invoice number again!`)
         };
       }
 
@@ -8071,6 +8387,16 @@ class CallSession {
             transferInitiated: false,
             error: 'SOLICITOR_QUARANTINE',
             instruction: 'This caller is a vendor, marketer, or scam robocall. DO NOT transfer them under any circumstances. Say: "Thanks for reaching out! All vendor proposals must be emailed to info@rhiveconstruction.com. Have a great day!" and immediately call the hangup_call tool with reason: "solicitor_quarantine".'
+          };
+        }
+
+        // 2B. STRICT 24/7 QUOTE PROTECTION GATE: Never hijack a pure roof/gutter/heat-cable quote caller into an unrequested transfer!
+        if (gateEval.shouldProtect24x7QuoteIntake) {
+          console.log(`[CallSession ${this.callSid}] 🛡️ 24/7 Quote Protection Gate blocked unrequested transfer_to_specialist for "${rawCallerName || 'Caller'}" (reason="${rawReason}"). Keeping Honey in 24/7 quote intake flow.`);
+          return {
+            transferInitiated: false,
+            status: 'QUOTE_PROTECTED_24X7_INTAKE',
+            instruction: 'STRICT 24/7 QUOTE PROTECTION: This caller asked for a quote/estimate and did NOT ask to speak with a person or transfer. Do NOT put them on hold or transfer them! Stay right here in our 24/7 aerial quote intake flow: explain our free remote high-definition aerial quote process and ask for their street address (or continue with the single next roof or standalone gutter/heat-cable intake question, capture & phonetically confirm their email address, and deliver the approved Project Design Specialist close).'
           };
         }
 
@@ -8277,14 +8603,13 @@ class CallSession {
           transferOptions.preDialPromise = preDialSpecialistForTransfer(transferOptions);
         }
 
-        // Single-script handoff guard: detect if Honey already spoke a hold/transfer line before calling this tool.
         const lastConvTurn = this.conversationTurns[this.conversationTurns.length - 1];
-        const alreadySpokeHandoff = Boolean(
+        const alreadySpokePreToolHandoff = Boolean(
           lastConvTurn &&
           lastConvTurn.role === 'assistant' &&
-          !/\?\s*$/.test(lastConvTurn.text || '') &&
-          /(?:hold\s+(?:for|on)|connect(?:ing)?\s+you|transfer(?:ring)?\s+you|get\s+you\s+over|put\s+you\s+through|one\s+moment|just\s+a\s+moment)/i.test(lastConvTurn.text || '')
+          isCompletePreToolHandoffPhrase(lastConvTurn.text || '')
         );
+        const alreadySpokeHandoff = alreadySpokePreToolHandoff;
 
         const safeSpokenName = (callerName && !/^(Direct Caller|VIP Caller|Customer|Caller|Unknown)$/i.test(callerName)) ? ` ${callerName}` : '';
         let handoffPhrase = '';
@@ -8372,6 +8697,8 @@ class CallSession {
           preferredTimeSlot,
           companyName,
           invoiceNumber,
+          callSid: this.callSid,
+          streamSid: this.streamSid,
           skipChatAlert: true
         });
 
@@ -8505,7 +8832,9 @@ class CallSession {
           targetEntity,
           departmentLabel,
           senderTitle: this.sessionData.senderTitle,
-          askedForPerson: this.sessionData.askedForPerson || 'none'
+          askedForPerson: this.sessionData.askedForPerson || 'none',
+          callSid: this.callSid,
+          streamSid: this.streamSid
         });
 
         this.sessionData.isTextRequested = true;
@@ -8564,12 +8893,12 @@ class CallSession {
         // 1. Instant SMS to specialist's mobile cell from JUSTCALL_HUNNI_INTAKE
         const notePrefix = isComplaintOrMunicipal ? '🚨 HIGH-PRIORITY ALERT' : '📝 NEW MESSAGE';
         const noteMsg = `${notePrefix} FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})\n📍 Project: ${projectDisplay}\n💬 Note: "${messageText}"\n⏰ Time: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
-        if (!isSimulationOrTest(callerPhone)) {
-          sendStaffAlertSms(specialistCell, noteMsg, 'take_message');
+        if (!isSyntheticTestProbe({ callSid: this.callSid, callerPhone, streamSid: this.streamSid })) {
+          sendStaffAlertSms(specialistCell, noteMsg, 'take_message', { callSid: this.callSid, callerPhone, streamSid: this.streamSid });
         }
 
         // 2. Defer summarized follow-up confirmation SMS to caller until ~45s AFTER the call ends
-        if (callerPhone && !isSimulationOrTest(callerPhone) && callerPhone !== 'Unknown' && !isComplaintOrMunicipal) {
+        if (callerPhone && !isSyntheticTestProbe({ callSid: this.callSid, callerPhone, streamSid: this.streamSid }) && callerPhone !== 'Unknown' && !isComplaintOrMunicipal) {
           const briefTopic = sanitizeCustomerFacingTopic(this.sessionData.transferReason || messageText).slice(0, 120);
           const directSms = (briefTopic && briefTopic !== 'your call')
             ? `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your message regarding ${briefTopic}. Reply right here anytime or let me know when works best for a quick call!`
@@ -9709,18 +10038,43 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       }
 
       if (msg.serverContent?.inputTranscription?.text) {
+        const nowTs = Date.now();
         const text = normalizeRoofingTranscript(msg.serverContent.inputTranscription.text);
-        const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
-        if (lastTurn && lastTurn.role === 'user') {
-          lastTurn.text += text;
+        const recentHoneyTurn = [...this.conversationTurns].reverse().find(t => t && t.role === 'honey');
+        const refHoneyText = String(recentHoneyTurn?.text || '').trim();
+        const msSinceHoneySpeech = this.lastHoneySpeechAt > 0 ? (nowTs - this.lastHoneySpeechAt) : Infinity;
+        const echoCheck = isSpeakerphoneAssistantEcho(text, refHoneyText, {
+          isModelSpeaking: Boolean(msSinceHoneySpeech <= 1500),
+          msSinceAssistantSpeech: msSinceHoneySpeech,
+          windowMs: 4000
+        });
+        if (echoCheck.isEcho) {
+          console.log(`[WebVoiceSession ${this.sessionId}] 🔇 [Echo Filtered] Dropped speakerphone echo (${Math.round(echoCheck.overlapRatio * 100)}% overlap, ${echoCheck.userWordCount}w).`);
         } else {
-          this.conversationTurns.push({ role: 'user', text, timestamp: Date.now() });
+          const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
+          if (lastTurn && lastTurn.role === 'user') {
+            lastTurn.text += text;
+            const accumCheck = isSpeakerphoneAssistantEcho(lastTurn.text, refHoneyText, {
+              msSinceAssistantSpeech: msSinceHoneySpeech,
+              startedWithinEchoWindow: Boolean(lastTurn._startedWithinEchoWindow),
+              windowMs: 4000
+            });
+            if (accumCheck.isEcho) {
+              this.conversationTurns.pop();
+              console.log(`[WebVoiceSession ${this.sessionId}] 🔇 [Echo Filtered] Evicted streamed speakerphone echo (${Math.round(accumCheck.overlapRatio * 100)}% overlap).`);
+            } else {
+              this.sendToClient({ event: 'transcript', role: 'user', text });
+            }
+          } else {
+            this.conversationTurns.push({ role: 'user', text, timestamp: nowTs, _startedWithinEchoWindow: msSinceHoneySpeech <= 4000 });
+            this.sendToClient({ event: 'transcript', role: 'user', text });
+          }
         }
-        this.sendToClient({ event: 'transcript', role: 'user', text });
       }
 
       if (msg.serverContent?.outputTranscription?.text && !this.suppressPostToolTransferAudio && !this.suppressPostHangupAudio) {
         this.hasPendingToolCall = false;
+        this.lastHoneySpeechAt = Date.now();
         const text = normalizeRoofingTranscript(msg.serverContent.outputTranscription.text);
         const lastTurn = this.conversationTurns[this.conversationTurns.length - 1];
         if (lastTurn && lastTurn.role === 'honey') {
@@ -10008,15 +10362,39 @@ Respond naturally with full executive poise, smiling warmth, and Wasatch Front r
       if (args?.heatTraceAreas) this.sessionData.heatTraceAreas = args.heatTraceAreas;
       if (args?.companyName) this.sessionData.companyName = args.companyName;
       if (args?.invoiceNumber) this.sessionData.invoiceNumber = args.invoiceNumber;
+      const webCallerHistory = (this.conversationTurns || [])
+        .filter(t => t.role === 'user' || t.role === 'caller')
+        .map(t => t.text || '')
+        .join(' ');
+      const pureQuoteWeb = isPureQuoteInquiryWithoutTransferRequest({
+        reason: args?.reason || '',
+        callerSpokenText: webCallerHistory,
+        serviceScope: this.sessionData.serviceScope || ''
+      });
       return {
         profileUpdated: true,
+        vipFastPass: false,
+        isPureQuoteInquiryWithoutTransferRequest: Boolean(pureQuoteWeb),
         callerName: resolvedName || this.sessionData.callerName || null,
         email: normalizedEmail || this.sessionData.callerEmail || null,
         invoiceNumber: args?.invoiceNumber || null,
-        instruction: `Caller registered as ${resolvedName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}. Never re-ask for their identity.`
+        instruction: pureQuoteWeb
+          ? `Caller registered as ${resolvedName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}. Stay in the 24/7 quote intake flow (do NOT transfer) and never re-ask their identity.`
+          : `Caller registered as ${resolvedName || this.sessionData.callerName || 'Caller'}${normalizedEmail ? ' (' + normalizedEmail + ')' : ''}. Never re-ask for their identity.`
       };
     }
     if (name === 'transfer_to_specialist') {
+      const webCallerHistory = (this.conversationTurns || [])
+        .filter(t => t.role === 'user' || t.role === 'caller')
+        .map(t => t.text || '')
+        .join(' ');
+      if (isPureQuoteInquiryWithoutTransferRequest({ reason: args?.reason || '', callerSpokenText: webCallerHistory, serviceScope: this.sessionData.serviceScope || '' })) {
+        return {
+          transferInitiated: false,
+          status: 'QUOTE_PROTECTED_24X7_INTAKE',
+          instruction: 'Caller requested a quote without asking for a transfer—stay in the 24/7 quote intake flow instead of transferring.'
+        };
+      }
       this.sessionData.targetSpecialist = args?.targetSpecialist === 'kara' ? 'Kara Robinson' : 'Michael Robinson';
       this.sessionData.targetEntity = args?.departmentName || (args?.targetSpecialist === 'kara' ? 'our operations team' : 'our project design team');
       return {
@@ -15793,7 +16171,8 @@ app.all('/fallback-decision', async (req, res) => {
       targetEntity,
       departmentLabel,
       senderTitle,
-      askedForPerson
+      askedForPerson,
+      callSid: req.query.callSid || req.body.CallSid || ''
     });
     const confirmSpoken = `<break time="150ms"/>I have notified ${escapeXml(targetEntity)} to text you directly on this number as soon as possible. Thank you for calling <sub alias="R Hive">RHIVE</sub> Construction, have a wonderful day!`;
     return res.send(`<?xml version="1.0" encoding="UTF-8"?>
@@ -15827,7 +16206,8 @@ app.all('/fallback-decision', async (req, res) => {
       reason,
       project,
       companyName: req.query.companyName || '',
-      invoiceNumber: req.query.invoiceNumber || ''
+      invoiceNumber: req.query.invoiceNumber || '',
+      callSid: req.query.callSid || req.body.CallSid || ''
     });
 
     const emailInviteNotice = validCustomerEmail ? ' A calendar invite has been sent to your email.' : '';
@@ -15887,15 +16267,16 @@ app.all('/message-recorded', async (req, res) => {
   console.log(`[Message Recorded] SpeechResult="${messageText}", TargetEntity="${targetEntity}", Caller=${callerName} (${callerPhone}), Invoice="${invoiceNumber}"`);
 
   if (messageText) {
+    const msgCallSid = req.query.callSid || req.body.CallSid || '';
     // 1. Instant carrier SMS to specialist's personal mobile cell from JUSTCALL_HUNNI_INTAKE (never self-to-self!)
     const invoiceLine = invoiceNumber ? `\n📄 Invoice: #${invoiceNumber}` : '';
     const noteMsg = `📝 NEW MESSAGE FOR ${specialistFirstName.toUpperCase()} (${departmentLabel}):\n👤 From: ${callerName} (${callerPhone})${invoiceLine}\n📍 Project: ${projectDisplay}\n💬 Note: "${messageText}"\n⏰ Received: ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Denver' })}`;
-    if (!isSimulationOrTest(callerPhone)) {
+    if (!isSyntheticTestProbe({ callSid: msgCallSid, callerPhone })) {
       sendStaffAlertSms(specialistCell, noteMsg, 'message_recorded').catch(e => console.warn('[Specialist Note SMS Warning]', e.message));
     }
 
     // 2. Defer summarized interactive confirmation SMS to caller ~45s after the call completes
-    if (callerPhone && !isSimulationOrTest(callerPhone) && callerPhone !== 'Unknown') {
+    if (callerPhone && !isSyntheticTestProbe({ callSid: msgCallSid, callerPhone }) && callerPhone !== 'Unknown') {
       const briefTopic = sanitizeCustomerFacingTopic(req.query.reason || messageText).slice(0, 120);
       const directSms = (briefTopic && briefTopic !== 'your call')
         ? `Hi ${safeSmsName}, this is ${senderTitle}. Honey passed along your message regarding ${briefTopic}. Reply right here anytime or let me know when works best for a quick call!`
@@ -15919,7 +16300,9 @@ app.all('/message-recorded', async (req, res) => {
     // 3. Google Chat card in operations channel
     postGoogleChat(
       `<b>📝 Note Taken for ${escapeXml(specialistFirstName)} (${escapeXml(targetEntity)})</b><br>👤 Caller: <b>${escapeXml(callerName)}</b> (${escapeXml(callerPhone)})<br>${invoiceNumber ? `📄 Invoice: <b>#${escapeXml(invoiceNumber)}</b><br>` : ''}📍 Project: ${escapeXml(projectDisplay)}<br>🏢 Department: <b>${escapeXml(departmentLabel)}</b><br>💬 Message: <i>"${escapeXml(messageText)}"</i>`,
-      '📝 RHIVE Direct Note Taken'
+      '📝 RHIVE Direct Note Taken',
+      null,
+      { callSid: msgCallSid, callerPhone }
     );
   }
 

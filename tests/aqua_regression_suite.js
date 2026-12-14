@@ -440,6 +440,85 @@ async function runSuite() {
     `Persona 10B (Clean Standalone Gutter+Heat-Cable + Corrected Email) passes 25/25 (100%), Brand=${cleanGutterReg.callRating?.qci?.brandResonance}/30, QCI=${cleanGutterReg.callRating?.qci?.total}/100`
   );
 
+  // 6I. Joe Dominguez (CAbea78d793ec543526600af6b68a14853) VIP Surname Unbinding + After-Hours Gutter Quote Hijack / Clipped Handoff / Echo-Loop Regression Lock
+  const { matchVipOrCustomer, isPureQuoteInquiryWithoutTransferRequest, isSyntheticTestProbe } = require('../services/vipDirectory');
+  const { isSpeakerphoneAssistantEcho } = require('../services/omniBirdProfiler');
+  const joeDomMatch = matchVipOrCustomer({ callerName: 'Joe Dominguez', reason: 'quote on some rain gutters' });
+  const gregParkMatch = matchVipOrCustomer({ callerName: 'Greg', propertyAddress: 'Dominguez Park', reason: 'leak at Dominguez Park' });
+  const gregUnphcMatch = matchVipOrCustomer({ callerName: 'Greg', transcript: 'Hi this is Greg from U N P H C' });
+  const unphcPhoneMatch = matchVipOrCustomer({ phone: '+13852598179' });
+  assert(
+    joeDomMatch.matched === false &&
+    gregParkMatch.matched === true && gregParkMatch.canonicalCode === 'UNPHC' &&
+    gregUnphcMatch.matched === true && gregUnphcMatch.canonicalCode === 'UNPHC' &&
+    unphcPhoneMatch.matched === true && unphcPhoneMatch.canonicalCode === 'UNPHC' &&
+    isPureQuoteInquiryWithoutTransferRequest({ reason: 'quote on some rain gutters', callerSpokenText: 'Hi Honey, I just needed to get a quote on some rain gutters.' }) === true,
+    'VIP Surname Lock: Joe Dominguez ("quote on some rain gutters") matched=false (0 UNPHC assumption), while "Greg / Dominguez Park", "Greg from U N P H C", and "+13852598179" match UNPHC'
+  );
+
+  const dominguezReg = await evaluateTrajectoryAgainst13Invariants({
+    aiClient: null,
+    callSid: 'CAbea78d793ec543526600af6b68a14853',
+    callerPhone: '+18015550196',
+    honeyAudioChunksSent: 110,
+    durationSec: 78,
+    callerName: 'Joe Dominguez',
+    propertyAddress: 'your property',
+    suggestedSms: 'Hi Joe, this is Michael with RHIVE Construction following up on our gutter call today. Reply here anytime with questions about your certified quote! - Michael, RHIVE',
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: 'Hi Honey, I just needed to get a quote on some rain gutters.' },
+      { role: 'assistant', text: "I'd love to take care of that! Who am I speaking with today?" },
+      { role: 'user', text: 'This is Joe Dominguez.' },
+      { role: 'assistant', text: 'Awesome—is that spelled J, O, E?' },
+      { role: 'user', text: "Yeah, that's correct." },
+      { role: 'assistant', text: "Thanks, Joe! I'd love to take care of your quote—RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'assistant', text: 'Of course! Hold for just' },
+      { role: 'assistant', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them textyou, follow up when they're back in, or book a 15-minute call—which works best?" },
+      { role: 'user', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them text you, follow up when they're back in, or book a 15-minute call—which works best?" }
+    ]
+  });
+  const domAnoms = dominguezReg.anomalies || [];
+  const domIds = domAnoms.map(a => a.invariantId);
+  const domQci = dominguezReg.callRating?.qci?.total ?? 100;
+  assert(
+    dominguezReg.invariantsTotal === 25 &&
+    domIds.includes('I-14') &&
+    domAnoms.some(a => a.invariantId === 'I-14' && a.cluster === 'ECHO_LOOP_TRANSCRIPT') &&
+    domIds.includes('I-15') &&
+    domAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'UNREQUESTED_QUOTE_TRANSFER_HIJACK') &&
+    domAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'CLIPPED_HANDOFF_SENTENCE') &&
+    domIds.includes('I-20') &&
+    domIds.includes('I-24') &&
+    dominguezReg.callRating?.uxDriftFlagged === true &&
+    domQci < 70,
+    `Persona 11 (Joe Dominguez CAbea78d793ec543526600af6b68a14853) traps I-14 (ECHO_LOOP_TRANSCRIPT), I-15 (UNREQUESTED_QUOTE_TRANSFER_HIJACK + CLIPPED_HANDOFF_SENTENCE), I-20, I-24 (${domIds.join(', ')}), uxDriftFlagged=${dominguezReg.callRating?.uxDriftFlagged}, QCI=${domQci}/100 (<70)`
+  );
+
+  const serverSrcAqua = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const echoSampleCheck = isSpeakerphoneAssistantEcho(
+    "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them text you, follow up when they're back in, or book a 15-minute call—which works best?",
+    "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them textyou, follow up when they're back in, or book a 15-minute call—which works best?",
+    { isModelSpeaking: false, msSinceAssistantSpeech: 1200 }
+  );
+  assert(
+    echoSampleCheck.isEcho === true &&
+    serverSrcAqua.includes('isSpeakerphoneAssistantEcho(') &&
+    serverSrcAqua.includes('[Echo Filtered]') &&
+    serverSrcAqua.includes('isCompletePreToolHandoffPhrase(') &&
+    serverSrcAqua.includes('QUOTE_PROTECTED_24X7_INTAKE') &&
+    serverSrcAqua.includes('dispatchedAuthoritativeChatCallSids') &&
+    serverSrcAqua.includes('claimAuthoritativeChatDispatchForCallSid(') &&
+    serverSrcAqua.includes('CHAT_ALERT_LOCK_') &&
+    typeof isSyntheticTestProbe === 'function' &&
+    isSyntheticTestProbe({ callerPhone: 'SIM_FB_DEC' }) === true &&
+    isSyntheticTestProbe({ callSid: 'CA_E2E_FLOW5_12345', callerPhone: '+17275376637' }) === true &&
+    isSyntheticTestProbe({ callerPhone: '+18015550199' }) === true &&
+    isSyntheticTestProbe({ callSid: 'CAbea78d793ec543526600af6b68a14853', callerPhone: '+17275376637' }) === false &&
+    serverSrcAqua.includes('isSyntheticTestProbe('),
+    `Server speakerphone echo filter (${Math.round(echoSampleCheck.overlapRatio * 100)}% overlap -> [Echo Filtered]), pre-tool clipped-handoff guard, single-alert Google Chat deduplication & isSyntheticTestProbe guard verified`
+  );
+
   // 7. Live Twilio Carrier Webhook & Messaging Service Verification (+18017833317 & +18398676637)
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_API_KEY_SID && process.env.TWILIO_API_SECRET) {
     const auth = 'Basic ' + Buffer.from(`${process.env.TWILIO_API_KEY_SID}:${process.env.TWILIO_API_SECRET}`).toString('base64');

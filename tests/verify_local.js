@@ -91,8 +91,11 @@ async function runTests() {
     stdio: 'pipe'
   });
 
+  const serverStdoutLog = [];
   serverProc.stdout.on('data', d => {
-    const s = d.toString().trim();
+    const raw = d.toString();
+    serverStdoutLog.push(raw);
+    const s = raw.trim();
     if (s.includes('RUNNING ON PORT') || s.includes('READY')) {
       console.log('  [Server]', s);
     }
@@ -1540,6 +1543,202 @@ async function runTests() {
       guttersOnlyNoHeatScope.serviceScope === 'gutters_only' &&
       guttersOnlyNoHeatScope.smsDetailPhrase === 'your gutter details',
       `Clean Standalone Gutter+Heat-Cable call scores ${cleanInsight.invariantsPassed}/${cleanInsight.invariantsTotal} AQuA (100%), Brand=${cleanInsight.callRating?.qci?.brandResonance}/30 (0 false RHIVE penalty), QCI=${cleanInsight.callRating?.qci?.total}/100, serviceScope=${cleanInsight.serviceScope}, smsDetailPhrase=("${cleanGutterScope.smsDetailPhrase}" / "${guttersOnlyNoHeatScope.smsDetailPhrase}")`
+    );
+
+    // 8F. Joe Dominguez (CAbea78d793ec543526600af6b68a14853) Permanent Regression Locks:
+    //     1) Bare surname "Dominguez" NEVER assumes UNPHC, while Greg/Dominguez Park/U N P H C/+13852598179 still match UNPHC
+    //     2) 24/7 Quote Protection Gate blocks unrequested quote transfer hijack
+    //     3) Verbatim CAbea78d793ec543526600af6b68a14853 fails I-14 (ECHO_LOOP_TRANSCRIPT), I-15 (UNREQUESTED_QUOTE_TRANSFER_HIJACK + CLIPPED_HANDOFF_SENTENCE), I-20, I-24, uxDriftFlagged=true, QCI < 70
+    //     4) Speakerphone echo filter, single-alert Google Chat dedupe & synthetic test-probe SMS/Chat suppression in server.js
+    const { isPureQuoteInquiryWithoutTransferRequest } = require('../services/vipDirectory');
+    const { isSpeakerphoneAssistantEcho, detectEchoLoopTranscript } = require('../services/omniBirdProfiler');
+
+    const joeDominguezMatch = matchVipOrCustomer({ callerName: 'Joe Dominguez', reason: 'quote on some rain gutters' });
+    const joeDominguezTranscriptMatch = matchVipOrCustomer({
+      callerName: 'Joe Dominguez',
+      reason: 'quote on some rain gutters',
+      transcript: 'Hi Honey, I just needed to get a quote on some rain gutters. This is Joe Dominguez.'
+    });
+    const gregDominguezParkMatch = matchVipOrCustomer({
+      callerName: 'Greg',
+      companyName: 'Utah Nonprofit Housing Corporation',
+      propertyAddress: 'Dominguez Park',
+      reason: 'leak at Dominguez Park'
+    });
+    const gregUnphcSpokenMatch = matchVipOrCustomer({
+      callerName: 'Greg',
+      transcript: 'Hi this is Greg from U N P H C'
+    });
+    const unphcKnownPhoneMatch = matchVipOrCustomer({ phone: '+13852598179' });
+
+    const httpJoeVipRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/vip-match`, {
+      callerName: 'Joe Dominguez',
+      reason: 'quote on some rain gutters',
+      transcript: 'Hi Honey, I just needed to get a quote on some rain gutters. This is Joe Dominguez.'
+    });
+    const httpGregVipRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/vip-match`, {
+      callerName: 'Greg',
+      propertyAddress: 'Dominguez Park',
+      transcript: 'Hi this is Greg from U N P H C about Dominguez Park'
+    });
+
+    const quoteProtectEval = evaluateTransferAttempt({
+      callerPhone: '+13852598179',
+      stirVerstat: 'TN-Validation-Passed-A',
+      screeningAttempts: 0,
+      args: { callerName: 'Joe Dominguez', reason: 'quote on some rain gutters' },
+      callerSpokenText: 'Hi Honey, I just needed to get a quote on some rain gutters.',
+      sessionData: {}
+    });
+
+    assert(
+      joeDominguezMatch.matched === false &&
+      joeDominguezTranscriptMatch.matched === false &&
+      httpJoeVipRes.status === 200 &&
+      httpJoeVipRes.data.matched === false &&
+      gregDominguezParkMatch.matched === true &&
+      gregDominguezParkMatch.canonicalCode === 'UNPHC' &&
+      gregUnphcSpokenMatch.matched === true &&
+      gregUnphcSpokenMatch.canonicalCode === 'UNPHC' &&
+      unphcKnownPhoneMatch.matched === true &&
+      unphcKnownPhoneMatch.canonicalCode === 'UNPHC' &&
+      httpGregVipRes.status === 200 &&
+      httpGregVipRes.data.matched === true &&
+      httpGregVipRes.data.canonicalCode === 'UNPHC' &&
+      isPureQuoteInquiryWithoutTransferRequest({
+        reason: 'quote on some rain gutters',
+        callerSpokenText: 'Hi Honey, I just needed to get a quote on some rain gutters.'
+      }) === true &&
+      isPureQuoteInquiryWithoutTransferRequest({
+        reason: 'speak to Kara about gutter invoice',
+        callerSpokenText: 'Can I speak with Kara?'
+      }) === false &&
+      quoteProtectEval.shouldProtect24x7QuoteIntake === true,
+      'Joe Dominguez ("quote on some rain gutters") has ZERO UNPHC assumption (matched=false) & 24/7 Quote Protection active, while "Greg / Dominguez Park", "Greg from U N P H C", and "+13852598179" still match UNPHC'
+    );
+
+    const joeDominguezVerbatimTurns = [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: 'Hi Honey, I just needed to get a quote on some rain gutters.' },
+      { role: 'assistant', text: "I'd love to take care of that! Who am I speaking with today?" },
+      { role: 'user', text: 'This is Joe Dominguez.' },
+      { role: 'assistant', text: 'Awesome—is that spelled J, O, E?' },
+      { role: 'user', text: "Yeah, that's correct." },
+      { role: 'assistant', text: "Thanks, Joe! I'd love to take care of your quote—RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'assistant', text: 'Of course! Hold for just' },
+      { role: 'assistant', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them textyou, follow up when they're back in, or book a 15-minute call—which works best?" },
+      { role: 'user', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them text you, follow up when they're back in, or book a 15-minute call—which works best?" }
+    ];
+    const dominguezAquaRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/aqua-audit`, {
+      callSid: 'CAbea78d793ec543526600af6b68a14853',
+      callerPhone: '+18015550196',
+      honeyAudioChunksSent: 110,
+      durationSec: 78,
+      turns: joeDominguezVerbatimTurns,
+      callerName: 'Joe Dominguez',
+      propertyAddress: 'your property',
+      suggestedSms: 'Hi Joe, this is Michael with RHIVE Construction following up on our gutter call today. Reply here anytime with questions about your certified quote! - Michael, RHIVE'
+    });
+    const dominguezDecRes = await axios.post(`http://localhost:${TEST_PORT}/api/telephony/decisions-audit`, {
+      callSid: 'CAbea78d793ec543526600af6b68a14853',
+      callerPhone: '+18015550196',
+      honeyAudioChunksSent: 110,
+      durationSec: 78,
+      turns: joeDominguezVerbatimTurns,
+      callerName: 'Joe Dominguez',
+      propertyAddress: 'your property'
+    });
+    const domAnoms = dominguezAquaRes.data.insight?.anomalies || [];
+    const domIds = domAnoms.map(a => a.invariantId);
+    const domDecIds = (dominguezDecRes.data.audit?.violations || []).map(v => v.id);
+    const domQci = dominguezAquaRes.data.insight?.callRating?.qci?.total ?? 100;
+    const domDrift = Boolean(dominguezAquaRes.data.insight?.callRating?.uxDriftFlagged);
+    assert(
+      dominguezAquaRes.status === 200 &&
+      dominguezDecRes.status === 200 &&
+      domIds.includes('I-14') &&
+      domAnoms.some(a => a.invariantId === 'I-14' && a.cluster === 'ECHO_LOOP_TRANSCRIPT') &&
+      domIds.includes('I-15') &&
+      domAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'UNREQUESTED_QUOTE_TRANSFER_HIJACK') &&
+      domAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'CLIPPED_HANDOFF_SENTENCE') &&
+      domIds.includes('I-20') &&
+      domIds.includes('I-24') &&
+      domDecIds.includes('I-14') &&
+      domDecIds.includes('I-15') &&
+      domDecIds.includes('I-20') &&
+      domDecIds.includes('I-24') &&
+      domDrift === true &&
+      domQci < 70,
+      `Verbatim Joe Dominguez (CAbea78d793ec543526600af6b68a14853) fails I-14 (ECHO_LOOP_TRANSCRIPT), I-15 (UNREQUESTED_QUOTE_TRANSFER_HIJACK + CLIPPED_HANDOFF_SENTENCE), I-20 & I-24 in AQuA (${domIds.join(', ')}) & Decisions (${domDecIds.join(', ')}), uxDriftFlagged=${domDrift}, QCI=${domQci}/100 (<70)`
+    );
+
+    const echoHit = isSpeakerphoneAssistantEcho(
+      "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them text you, follow up when they're back in, or book a 15-minute call—which works best?",
+      "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them textyou, follow up when they're back in, or book a 15-minute call—which works best?",
+      { isModelSpeaking: false, msSinceAssistantSpeech: 1400 }
+    );
+    const echoOutsideWindow = isSpeakerphoneAssistantEcho(
+      "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer.",
+      "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer.",
+      { isModelSpeaking: false, msSinceAssistantSpeech: 6500 }
+    );
+    const echoGenuineCaller = isSpeakerphoneAssistantEcho(
+      "It's 10437 Shady Plum Way in South Jordan, Utah, and I just need new rain gutters.",
+      "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer.",
+      { isModelSpeaking: true, msSinceAssistantSpeech: 200 }
+    );
+    const echoAffirmativeAnswer = isSpeakerphoneAssistantEcho(
+      'Yes, it is still the original single layer of shingles.',
+      'I see your home was built in 2014, so still the original single layer of shingles, right?',
+      { isModelSpeaking: false, msSinceAssistantSpeech: 800 }
+    );
+    const echoLoopAffirmativeCheck = detectEchoLoopTranscript({
+      turns: [
+        { role: 'assistant', text: 'I see your home was built in 2014, so still the original single layer of shingles, right?' },
+        { role: 'user', text: 'Yes, it is still the original single layer of shingles.' }
+      ]
+    });
+    assert(
+      echoHit.isEcho === true &&
+      echoHit.userWordCount >= 8 &&
+      echoHit.overlapRatio >= 0.70 &&
+      echoOutsideWindow.isEcho === false &&
+      echoGenuineCaller.isEcho === false &&
+      echoAffirmativeAnswer.isEcho === false &&
+      echoLoopAffirmativeCheck.detected === false &&
+      serverSrc.includes('isSpeakerphoneAssistantEcho(') &&
+      serverSrc.includes('lastHoneySpeechAt') &&
+      serverSrc.includes('[Echo Filtered]') &&
+      serverSrc.includes('isCompletePreToolHandoffPhrase(') &&
+      serverSrc.includes('QUOTE_PROTECTED_24X7_INTAKE') &&
+      serverSrc.includes('dispatchedAuthoritativeChatCallSids') &&
+      serverSrc.includes('claimAuthoritativeChatDispatchForCallSid(') &&
+      serverSrc.includes('CHAT_ALERT_LOCK_') &&
+      serverSrc.includes('[Google Chat Dedupe Guard]'),
+      `Speakerphone echo filter (overlap=${Math.round(echoHit.overlapRatio * 100)}%, [Echo Filtered]), pre-tool clipped-handoff guard (isCompletePreToolHandoffPhrase), 24/7 quote protection & single-alert Google Chat deduplication (dispatchedAuthoritativeChatCallSids + CHAT_ALERT_LOCK_) verified in server.js`
+    );
+
+    // 8G. Synthetic Test Probe Live SMS/Chat Suppression Guard (SIM_FB_DEC / CA_E2E_* / +18015550199 NEVER blast live SMS to Kara/Michael)
+    const { isSyntheticTestProbe } = require('../services/vipDirectory');
+    const e2eProbeDecRes = await axios.post(
+      `http://localhost:${TEST_PORT}/fallback-decision?target=Kara+Robinson&targetEntity=Operations&callerName=ProbeCaller&callerPhone=%2B18015550199&callSid=CA_E2E_PROBE_SUPPRESS_1`,
+      { Digits: '3' }
+    );
+    await new Promise(r => setTimeout(r, 150));
+    const combinedServerStdout = serverStdoutLog.join('\n');
+    assert(
+      typeof isSyntheticTestProbe === 'function' &&
+      isSyntheticTestProbe({ callerPhone: 'SIM_FB_DEC' }) === true &&
+      isSyntheticTestProbe({ callSid: 'CA_E2E_FLOW5_12345', callerPhone: '+17275376637' }) === true &&
+      isSyntheticTestProbe({ callerPhone: '+18015550199' }) === true &&
+      isSyntheticTestProbe({ callSid: 'CAbea78d793ec543526600af6b68a14853', callerPhone: '+17275376637' }) === false &&
+      isSyntheticTestProbe({ callSid: 'CAbea78d793ec543526600af6b68a14853', callerPhone: '+18019284434' }) === false &&
+      e2eProbeDecRes.status === 200 &&
+      serverSrc.includes('isSyntheticTestProbe(') &&
+      serverSrc.includes('[Test Probe Guard]') &&
+      combinedServerStdout.includes('[Test Probe Guard]') &&
+      !/\[Staff Alert SMS\] Dispatched via/i.test(combinedServerStdout),
+      'isSyntheticTestProbe hard dry-run guard suppresses live JustCall/Twilio/Chat dispatches for SIM_FB_DEC, CA_E2E_*, and +18015550199 probes while allowing real PSTN calls from founder lines'
     );
   } catch (e) {
     assert(false, 'V5.0/V6.0 AQuA / Goldfish / Live Honey Audio test error: ' + e.message);

@@ -243,6 +243,11 @@ async function verifyProduction() {
   const prodDriveMatch = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/vip-match`, {
     companyName: 'Wadman Corp'
   });
+  const prodJoeDominguezNoMatch = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/vip-match`, {
+    callerName: 'Joe Dominguez',
+    reason: 'quote on some rain gutters',
+    transcript: 'Hi Honey, I just needed to get a quote on some rain gutters. This is Joe Dominguez.'
+  });
   assert(
     prodVipDir.status === 200 &&
     prodVipDir.data.piiRedacted === true &&
@@ -251,8 +256,47 @@ async function verifyProduction() {
     prodGregMatch.data.matched === true &&
     prodGregMatch.data.canonicalCode === 'UNPHC' &&
     prodGregMatch.data.privacyShield === true &&
-    prodDriveMatch.data.matched === true,
-    `Production VIP Directory (PII redacted publicly) synced ${prodVipDir.data.commercialDriveFoldersCount} Commercial Drive folders + ${prodVipDir.data.residentialDriveFoldersCount} Residential folders + ${prodVipDir.data.googleContactsCount} Contacts (UNPHC & Wadman Corp Silent Fast-Pass verified)`
+    prodDriveMatch.data.matched === true &&
+    prodJoeDominguezNoMatch.status === 200 &&
+    prodJoeDominguezNoMatch.data.matched === false,
+    `Production VIP Directory (PII redacted publicly) synced ${prodVipDir.data.commercialDriveFoldersCount} Commercial Drive folders + ${prodVipDir.data.residentialDriveFoldersCount} Residential folders + ${prodVipDir.data.googleContactsCount} Contacts (UNPHC & Wadman Corp Silent Fast-Pass verified; Joe Dominguez bare surname matched=false)`
+  );
+
+  const prodDominguezAudit = await axios.post(`https://${CLOUD_RUN_HOST}/api/telephony/aqua-audit`, {
+    callSid: 'CA_TEST_PROD_DOMINGUEZ_AUDIT',
+    callerPhone: '+18015550196',
+    honeyAudioChunksSent: 110,
+    durationSec: 78,
+    callerName: 'Joe Dominguez',
+    propertyAddress: 'your property',
+    turns: [
+      { role: 'assistant', text: "Hi! This is Honey, RHIVE's AI Roof Specialist. This call is recorded for quality. How may I assist you today?" },
+      { role: 'user', text: 'Hi Honey, I just needed to get a quote on some rain gutters.' },
+      { role: 'assistant', text: "I'd love to take care of that! Who am I speaking with today?" },
+      { role: 'user', text: 'This is Joe Dominguez.' },
+      { role: 'assistant', text: 'Awesome—is that spelled J, O, E?' },
+      { role: 'user', text: "Yeah, that's correct." },
+      { role: 'assistant', text: "Thanks, Joe! I'd love to take care of your quote—RHIVE puts certified quotes together remotely using high-definition aerial imagery so nobody disrupts your home. What street address are we looking at?" },
+      { role: 'assistant', text: 'Of course! Hold for just' },
+      { role: 'assistant', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them textyou, follow up when they're back in, or book a 15-minute call—which works best?" },
+      { role: 'user', text: "Hey Joe Dominguez, it's Honey back with you. Our office is closed right now and our operations team couldn't answer, so I can have them text you, follow up when they're back in, or book a 15-minute call—which works best?" }
+    ]
+  });
+  const prodDomAnoms = prodDominguezAudit.data?.insight?.anomalies || [];
+  const prodDomIds = prodDomAnoms.map(a => a.invariantId);
+  const prodDomQci = prodDominguezAudit.data?.insight?.callRating?.qci?.total ?? 100;
+  assert(
+    prodDominguezAudit.status === 200 &&
+    prodDomIds.includes('I-14') &&
+    prodDomAnoms.some(a => a.invariantId === 'I-14' && a.cluster === 'ECHO_LOOP_TRANSCRIPT') &&
+    prodDomIds.includes('I-15') &&
+    prodDomAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'UNREQUESTED_QUOTE_TRANSFER_HIJACK') &&
+    prodDomAnoms.some(a => a.invariantId === 'I-15' && a.cluster === 'CLIPPED_HANDOFF_SENTENCE') &&
+    prodDomIds.includes('I-20') &&
+    prodDomIds.includes('I-24') &&
+    prodDominguezAudit.data?.insight?.callRating?.uxDriftFlagged === true &&
+    prodDomQci < 70,
+    `Production POST /api/telephony/aqua-audit catches verbatim Joe Dominguez I-14/I-15/I-20/I-24 (${prodDomIds.join(', ')}), uxDriftFlagged=true, QCI=${prodDomQci}/100 (<70)`
   );
 
   // 5C. V2.0 Security Lock + Gemini 3.8 Flash TTS Whisper + Nightly Sweep
@@ -267,7 +311,7 @@ async function verifyProduction() {
     { timeout: 14000 }
   );
   const flashDecisionHelloRes = await axios.post(
-    `https://${CLOUD_RUN_HOST}/screen-decision?target=Kara+Robinson&callerName=Greg&companyName=UNPHC&reason=roof+inspection&conf=RHIVE_FLASH_TTS_TEST&callSid=CA_PROD_FLASH_CHECK`,
+    `https://${CLOUD_RUN_HOST}/screen-decision?target=Kara+Robinson&callerName=Greg&companyName=UNPHC&reason=roof+inspection&conf=RHIVE_FLASH_TTS_TEST&callSid=CA_TEST_PROD_FLASH_CHECK`,
     { SpeechResult: 'Hello?' },
     { timeout: 14000 }
   );
@@ -352,9 +396,9 @@ async function verifyProduction() {
     `Live https://telephony.rhiveconstruction.com/v/testverify redirects clean HTTP 302 -> ${prodVLink.headers.location} (never /dialer login)`
   );
 
-  const openingWss = await runWssAudioCheck('MZ_PROD_CANARY_TEST', 'CA_PROD_CANARY_TEST', {
+  const openingWss = await runWssAudioCheck('MZ_TEST_PROD_CANARY', 'CA_TEST_PROD_CANARY', {
     caller: '+18015550199',
-    callSid: 'CA_PROD_CANARY_TEST',
+    callSid: 'CA_TEST_PROD_CANARY',
     agentType: 'intake',
     selection: 'direct_switchboard',
     selectionLabel: 'direct executive switchboard',
@@ -362,9 +406,9 @@ async function verifyProduction() {
   });
   assert(openingWss.frames >= 25, `LIVE PRODUCTION Honey (wss://${CLOUD_RUN_HOST}/media-stream) synthesized ${openingWss.frames} G.711u RTP audio frames (TTFA: ${openingWss.ttfaMs}ms)!`);
 
-  const fallbackWss = await runWssAudioCheck('MZ_PROD_FALLBACK_TEST', 'CA_PROD_FALLBACK_TEST', {
+  const fallbackWss = await runWssAudioCheck('MZ_TEST_PROD_FALLBACK', 'CA_TEST_PROD_FALLBACK', {
     caller: '+18015550199',
-    callSid: 'CA_PROD_FALLBACK_TEST',
+    callSid: 'CA_TEST_PROD_FALLBACK',
     agentType: 'intake',
     selection: 'transfer_fallback_michael',
     selectionLabel: 'Michael busy fallback',

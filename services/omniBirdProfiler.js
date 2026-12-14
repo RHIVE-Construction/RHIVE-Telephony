@@ -575,6 +575,134 @@ function detectDeadAirStall({
   };
 }
 
+function tokenizeNormalizedEchoWords(str = '') {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/textyou\b/g, 'text you')
+    .replace(/[^a-z0-9'\s]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.replace(/^'+|'+$/g, ''))
+    .filter((w) => w.length >= 2 || w === 'i' || w === 'a');
+}
+
+function calculateAssistantEchoOverlap(userText = '', assistantText = '') {
+  const userWords = tokenizeNormalizedEchoWords(userText);
+  const assistantWords = tokenizeNormalizedEchoWords(assistantText);
+  if (userWords.length === 0 || assistantWords.length === 0) {
+    return { userWordCount: userWords.length, assistantWordCount: assistantWords.length, matchedWords: 0, overlapRatio: 0 };
+  }
+  const assistantBag = new Map();
+  for (const w of assistantWords) {
+    assistantBag.set(w, (assistantBag.get(w) || 0) + 1);
+  }
+  let matchedWords = 0;
+  for (const w of userWords) {
+    const avail = assistantBag.get(w) || 0;
+    if (avail > 0) {
+      matchedWords += 1;
+      assistantBag.set(w, avail - 1);
+    }
+  }
+  return {
+    userWordCount: userWords.length,
+    assistantWordCount: assistantWords.length,
+    matchedWords,
+    overlapRatio: matchedWords / userWords.length
+  };
+}
+
+const CALLER_POLARITY_REPLY_PREFIX_RX = /^\s*(?:yes|yeah|yep|yup|no|nope|correct|right|exact|exactly|that'?s\s+(?:right|correct|exact)|my\s+(?:email|name|address)\s+is|oh\s+sorry)\b/i;
+const HONEY_ECHO_SELF_ID_RX = /\b(this is honey|it'?s honey|honey back with you|r[\s-]?hive'?s ai roof|our office is closed|couldn'?t answer|how may i assist|recorded for quality)\b/i;
+
+function isGenuineCallerConfirmationReply(userText = '', assistantText = '', userWordCount = 0) {
+  if (!userText || userWordCount <= 0 || userWordCount > 18) return false;
+  if (HONEY_ECHO_SELF_ID_RX.test(userText)) return false;
+  if (!CALLER_POLARITY_REPLY_PREFIX_RX.test(userText)) return false;
+  if (CALLER_POLARITY_REPLY_PREFIX_RX.test(assistantText)) return false;
+  return true;
+}
+
+function isSpeakerphoneAssistantEcho(userText = '', assistantText = '', {
+  isModelSpeaking = false,
+  msSinceAssistantSpeech = 0,
+  startedWithinEchoWindow = false,
+  windowMs = 4000
+} = {}) {
+  const withinWindow = Boolean(
+    isModelSpeaking ||
+    startedWithinEchoWindow ||
+    (Number.isFinite(msSinceAssistantSpeech) && msSinceAssistantSpeech >= 0 && msSinceAssistantSpeech <= windowMs)
+  );
+  if (!withinWindow) {
+    return { isEcho: false, userWordCount: 0, assistantWordCount: 0, matchedWords: 0, overlapRatio: 0 };
+  }
+  const stats = calculateAssistantEchoOverlap(userText, assistantText);
+  if (isGenuineCallerConfirmationReply(userText, assistantText, stats.userWordCount)) {
+    return { isEcho: false, ...stats };
+  }
+  return {
+    isEcho: stats.userWordCount >= 8 && stats.overlapRatio >= 0.70,
+    ...stats
+  };
+}
+
+function detectEchoLoopTranscript({
+  callerLines = [],
+  transcript = [],
+  conversationTranscript = [],
+  turns = []
+} = {}) {
+  const effectiveTranscript = (Array.isArray(turns) && turns.length > 0) || (typeof turns === 'string' && turns.trim())
+    ? turns
+    : transcript;
+  const normalized = normalizeConversationInput({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript
+  });
+
+  const echoTurns = [];
+  const echoCallerTurnIndices = new Set();
+  const reasons = [];
+
+  for (let i = 1; i < normalized.turns.length; i++) {
+    const cur = normalized.turns[i];
+    const prev = normalized.turns[i - 1];
+    if (cur.speaker !== 'caller' || prev.speaker !== 'agent') continue;
+    const stats = calculateAssistantEchoOverlap(cur.text, prev.text);
+    if (isGenuineCallerConfirmationReply(cur.text, prev.text, stats.userWordCount)) continue;
+    if (stats.userWordCount >= 8 && stats.overlapRatio >= 0.70) {
+      const overlapPct = Math.round(stats.overlapRatio * 100);
+      echoCallerTurnIndices.add(i);
+      echoTurns.push({
+        turnIndex: i + 1,
+        userWordCount: stats.userWordCount,
+        overlapRatio: stats.overlapRatio,
+        overlapPct,
+        sample: String(cur.text || '').slice(0, 140)
+      });
+      reasons.push(`Turn ${i + 1} user turn (${stats.userWordCount}w) echoed ${overlapPct}% of preceding Honey turn: "${String(cur.text || '').slice(0, 110)}"`);
+    }
+  }
+
+  const nonEchoCallerTurns = normalized.turns
+    .filter((t, idx) => t.speaker === 'caller' && !echoCallerTurnIndices.has(idx))
+    .map((t) => t.text);
+
+  return {
+    detected: echoTurns.length > 0,
+    echoTurns,
+    reasons,
+    nonEchoCallerTurns,
+    nonEchoCallerText: nonEchoCallerTurns.join(' ').trim()
+  };
+}
+
+const CLIPPED_HANDOFF_SENTENCE_RX = /\b(hold\s+for\s+just(?:\s+a)?|just\s+a\s+moment\s+while(?:\s+i)?|let\s+me\s+give\s+[^.!?]{1,45}\s+a\s+quick|while\s+i\s+(?:connect|get|transfer)|hold\s+on\s+while(?:\s+i)?)\s*[,—–-]*\s*$/i;
+const QUOTE_INTENT_AUDIT_RX = /\b(quote|quotes|quoting|estimate|estimates|rain\s+gutters?|new\s+gutters?|gutter\s+(?:replacement|quote|estimate)|gutters?\s+only|roof\s+(?:replacement|quote|estimate)|replace\s+(?:my|our|the)\s+(?:roof|gutters?)|new\s+roof|heat\s*cable|heat\s*tape|heat\s*trace)\b/i;
+const EXPLICIT_TRANSFER_AUDIT_RX = /\b(speak\s+(?:to|with)|talk\s+(?:to|with)|transfer(?:\s+me)?|connect\s+(?:me(?:\s+(?:to|with))?|(?:to|with))|put\s+me\s+through|live\s+person|real\s+person|representative|human|(?:is|are)\s+(?:michael|mike|kara|cara|carrie)\s+(?:there|in|available|around)|(?:ask(?:ing)?|call(?:ing)?|looking)\s+for\s+(?:michael|mike|kara|cara|carrie)|(?:get|reach)\s+(?:michael|mike|kara|cara|carrie)|(?:michael|mike|kara|cara|carrie)\s+(?:in\s+the\s+office|please))\b/i;
+const TRANSFER_OR_FALLBACK_AGENT_EVIDENCE_RX = /\b(hold\s+for\s+just|while\s+i\s+(?:connect|get\s+.+\s+on\s+the\s+line)|transfer(?:ring)?\s+you|put\s+you\s+through|give\s+(?:our\s+[\w\s]+\s+team|kara|michael)\s+a\s+quick(?:\s+ring)?|it'?s\s+honey\s+back\s+with\s+you|(?:our\s+operations\s+team|our\s+project\s+design\s+team|our\s+accounting\s+department|kara|michael)\s+couldn'?t\s+answer)\b/i;
+
 /**
  * Canonical deterministic call-quality signal extractor shared across
  * omniBirdProfiler, aquaGoldfishLoop, and decisionsAuditor (I-01, I-12, I-14, I-20, I-24, I-25).
@@ -638,6 +766,12 @@ function analyzeCallQualitySignals({
     sessionData,
     callSummary
   });
+  const echoLoop = detectEchoLoopTranscript({
+    callerLines,
+    transcript: effectiveTranscript,
+    conversationTranscript
+  });
+  const clippedHandoffTurn = agentTurns.find((t) => CLIPPED_HANDOFF_SENTENCE_RX.test(String(t || '').trim())) || null;
 
   // I-01 / I-12: Same-turn multi-question & name-spelling + aerial/address stacking
   const stackedNameTurn = agentTurns.find((t) => NAME_SPELLING_TURN_RX.test(t) && STACKED_ADDRESS_OR_AERIAL_RX.test(t)) || null;
@@ -788,10 +922,7 @@ function analyzeCallQualitySignals({
     /\b(all the information|complete your certified quote|project design specialist|anything else i can assist|thank you for calling|have a great day)\b/i.test(agentText) ||
     lateSlotsCoveredCount >= 2;
 
-  // Call classification (exclude transfers, solicitors, active leaks, storm claims for replacement slots, and short calls)
-  const isTransferCall =
-    Boolean(isTransfer || telemetry.isTransfer || callSummary?.isTradeOrAdmin) ||
-    (lateSlotsCoveredCount === 0 && /\b(connect you with|transfer(?:ring)? you|get (?:michael|kara) on the line|put you through|speak (?:to|with) (?:michael|kara))\b/i.test(combinedText));
+  // Call classification (exclude legitimate requested transfers, solicitors, active leaks, storm claims for replacement slots, and short calls)
   const isSolicitorCall =
     Boolean(isScamRobocall || callSummary?.isSolicitor) ||
     /\b(google business profile|business listing specialist|cold sales pitch|exclusive roofing leads|seo services|lead generation|solicitations)\b/i.test(combinedText) ||
@@ -799,11 +930,39 @@ function analyzeCallQualitySignals({
   const isActiveLeakCall =
     /\b(active(?:ly)? leak(?:ing)?|leaking (?:inside|right now|into)|water (?:coming|dripping|pouring) (?:in|through)|emergency tarp)\b/i.test(callerText) &&
     !/\b(no|not|isn'?t|neither|without)\b[^.!?\n]{0,20}\b(active\s+)?leak/i.test(callerText);
+  const nonEchoCallerSpeech = echoLoop.detected ? echoLoop.nonEchoCallerText : callerText;
+  const callerAskedForQuote =
+    QUOTE_INTENT_AUDIT_RX.test(`${nonEchoCallerSpeech} ${sessionData?.transferReason || ''}`) ||
+    ['gutters_only', 'gutters_and_heat_cable', 'roofing_quote'].includes(String(sessionData?.serviceScope || callSummary?.serviceScope || '').toLowerCase());
+  const callerAskedForPersonOrTransfer =
+    EXPLICIT_TRANSFER_AUDIT_RX.test(`${nonEchoCallerSpeech} ${sessionData?.transferReason || ''}`) ||
+    Boolean(sessionData?.askedForPerson && sessionData.askedForPerson !== 'none');
+  const honeyInitiatedTransferOrHold = Boolean(
+    isTransfer ||
+    telemetry.isTransfer ||
+    sessionData?.isTransfer ||
+    sessionData?.wasTransferredBeforeFallback ||
+    callSummary?.isTradeOrAdmin ||
+    clippedHandoffTurn ||
+    TRANSFER_OR_FALLBACK_AGENT_EVIDENCE_RX.test(agentText)
+  );
+  const unrequestedQuoteTransferHijack = Boolean(
+    !isSolicitorCall &&
+    !isActiveLeakCall &&
+    callerAskedForQuote &&
+    !callerAskedForPersonOrTransfer &&
+    honeyInitiatedTransferOrHold
+  );
+  const rawIsTransferCall =
+    Boolean(isTransfer || telemetry.isTransfer || callSummary?.isTradeOrAdmin) ||
+    (lateSlotsCoveredCount === 0 && /\b(connect you with|transfer(?:ring)? you|get (?:michael|kara) on the line|put you through|speak (?:to|with) (?:michael|kara))\b/i.test(combinedText));
+  const isTransferCall = !unrequestedQuoteTransferHijack && rawIsTransferCall;
   const isStormCall =
     /\b(storm damage|hail damage|wind damage|insurance claim|file(?:d)? a claim|adjuster)\b/i.test(callerText) &&
     !/\b(no|not|isn'?t|neither|without)\b[^.!?\n]{0,20}\b(storm|hail|wind|insurance)\b/i.test(callerText);
   const isResidentialQuoteContext = /\b(roof|quote|replacement|shingle|solar|skylight|gutter|heat\s*cable|soffit|aerial)\b/i.test(combinedText);
   const meetsCompletedCallLength =
+    unrequestedQuoteTransferHijack ||
     callerTurns.length >= 5 ||
     (effectiveDurationSec >= 45 && agentTurns.length >= 5) ||
     (effectiveDurationSec >= 45 && callerTurns.length >= 3 && hasQuoteCloseOrLateIntake);
@@ -908,6 +1067,11 @@ function analyzeCallQualitySignals({
     deadAirStallDetected: deadAirStall.detected,
     deadAirStallReasons: deadAirStall.reasons,
     silentToolStallCount: deadAirStall.silentToolStallCount,
+    echoLoopDetected: echoLoop.detected,
+    echoLoopTurns: echoLoop.echoTurns,
+    echoLoopReasons: echoLoop.reasons,
+    clippedHandoffTurn,
+    unrequestedQuoteTransferHijack,
     metadataIntegrity: {
       failed: metadataIssues.length > 0,
       smsFailed,
@@ -1182,6 +1346,14 @@ function rateCallPerformance({
     signalToNoise -= 10;
     deductions.push(`Signal (-10): Dead-air unresponsive agent stall detected (${qualitySignals.deadAirStallReasons[0] || 'stall'}) (I-14)`);
   }
+  if (qualitySignals.echoLoopDetected) {
+    signalToNoise -= 12;
+    deductions.push(`Signal (-12): Speakerphone assistant-echo loop captured as caller speech (${qualitySignals.echoLoopReasons[0] || 'ECHO_LOOP_TRANSCRIPT'}) (I-14)`);
+  }
+  if (qualitySignals.unrequestedQuoteTransferHijack) {
+    signalToNoise -= 12;
+    deductions.push('Signal (-12): Unrequested transfer hijacked a 24/7 quote inquiry without caller requesting a person (UNREQUESTED_QUOTE_TRANSFER_HIJACK, I-15)');
+  }
   const falseRecoveries = Number(telemetry.falseBargeInRecoveredCount || telemetry.false_barge_in_recovered_count || 0);
   if (falseRecoveries >= 2) {
     const pen = Math.min(12, falseRecoveries * 3);
@@ -1221,10 +1393,18 @@ function rateCallPerformance({
     brandResonance -= 8;
     deductions.push('Brand (-8): suggested_sms leaked Markdown/internal psychometrics or exceeded 320 chars (I-25)');
   }
+  if (qualitySignals.clippedHandoffTurn) {
+    brandResonance -= 6;
+    deductions.push(`Brand (-6): Clipped mid-sentence pre-tool handoff ("${String(qualitySignals.clippedHandoffTurn).slice(0, 60)}") (CLIPPED_HANDOFF_SENTENCE, I-15)`);
+  }
   brandResonance = Math.max(0, brandResonance);
 
   // 3. QCI: Psychometric Safety (30 pts)
   let psychometricSafety = 30;
+  if (qualitySignals.unrequestedQuoteTransferHijack) {
+    psychometricSafety -= 10;
+    deductions.push('Safety (-10): Unrequested hold/transfer hijack disrupted caller 24/7 quote experience (I-15)');
+  }
   const coachingSignal = frustration.signals.find((s) => s.label === 'caller_coaching_or_pacing_correction');
   if (frustration.frustrated) {
     const basePen = Math.round(frustration.score * 0.35);
@@ -1259,12 +1439,16 @@ function rateCallPerformance({
 
   // 4. Listening & Timing (0-100)
   const cutOffSignal = frustration.signals.find((s) => s.label === 'caller_cut_off_or_interrupted');
-  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0) - (coachingSignal ? 18 : 0) - (qualitySignals.hasStackedTurn ? 10 : 0) - (qualitySignals.deadAirStallDetected ? 22 : 0);
+  let listeningScore = 100 - (falseRecoveries * 15) - (cutOffSignal ? 20 : 0) - (coachingSignal ? 18 : 0) - (qualitySignals.hasStackedTurn ? 10 : 0) - (qualitySignals.deadAirStallDetected ? 22 : 0) - (qualitySignals.echoLoopDetected ? 25 : 0) - (qualitySignals.clippedHandoffTurn ? 15 : 0);
   listeningScore = Math.max(10, Math.min(100, listeningScore));
 
-  // 5. Consultative Walkthrough Score (0-100; skip aerial-walkthrough penalty on direct trade/office transfers)
+  // 5. Consultative Walkthrough Score (0-100; skip aerial-walkthrough penalty on legitimate requested transfers, NEVER on unrequested quote hijacks)
   let walkthroughScore = 100;
-  const isTransferCall = Boolean(telemetry.isTransfer || callSummary?.isTradeOrAdmin);
+  const isTransferCall = !qualitySignals.unrequestedQuoteTransferHijack && Boolean(telemetry.isTransfer || callSummary?.isTradeOrAdmin);
+  if (qualitySignals.unrequestedQuoteTransferHijack) {
+    walkthroughScore -= 25;
+    deductions.push('Walkthrough (-25): Quote intake aborted by unrequested transfer/hold hijack (I-15)');
+  }
   const explainedAerial = /aerial|satellite|remote|without stepping|overhead|high-definition/i.test(normalized.agentText);
   const residentialIntake = !isTransferCall && /storm|leak|roof|quote|gutter|skylight|icicles|address/i.test(`${agentLower} ${callerLower}`);
   if (residentialIntake && normalized.agentTurns.length >= 4 && !explainedAerial) {
@@ -1335,6 +1519,9 @@ function rateCallPerformance({
     qualitySignals.hasStackedTurn ||
     qualitySignals.gotItCount >= 3 ||
     qualitySignals.deadAirStallDetected ||
+    qualitySignals.echoLoopDetected ||
+    Boolean(qualitySignals.clippedHandoffTurn) ||
+    qualitySignals.unrequestedQuoteTransferHijack ||
     qualitySignals.gutterOnlyRoofBloatQuestions.length > 0 ||
     qualitySignals.unconfirmedEmailCorrection ||
     (qualitySignals.isCompletedResidentialQuote && !qualitySignals.emailCaptured) ||
@@ -1419,6 +1606,10 @@ module.exports = {
   normalizeUniqueDiscPercentages,
   detectCallServiceScope,
   detectDeadAirStall,
+  tokenizeNormalizedEchoWords,
+  calculateAssistantEchoOverlap,
+  isSpeakerphoneAssistantEcho,
+  detectEchoLoopTranscript,
   detectCallerFrustration,
   analyzeCallQualitySignals,
   analyzeOmniBirdCallProfile,

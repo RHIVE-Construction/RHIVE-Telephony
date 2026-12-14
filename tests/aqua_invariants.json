@@ -98,14 +98,14 @@
       "id": "I-14",
       "name": "2.5s Greeting Shield, 240ms Sustained Barge-In & 1.5s False-Interruption Recovery",
       "anchor": "server.js#CallSession.handleInboundAudio",
-      "mustRule": "Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), auto-resume warmly within 1.5s if a transient static spike causes a false barge-in, and never leave dead-air unresponsive stalls after tool calls or caller turns (silentToolStallCount === 0, zero mid-call \"can you hear me\"/\"are you there\", zero back-to-back repeated caller phrases).",
+      "mustRule": "Honey must shield her opening 2.5s greeting from carrier clicks, gate sub-threshold audio to digital silence while speaking (2200 energy x 12 frames / 240ms), auto-resume warmly within 1.5s if a transient static spike causes a false barge-in, filter out speakerphone assistant-echo loops (>=8 words echoing >=70% of the immediately preceding assistant turn), and never leave dead-air unresponsive stalls after tool calls or caller turns (silentToolStallCount === 0, zero mid-call \"can you hear me\"/\"are you there\", zero back-to-back repeated caller phrases).",
       "failureCluster": "FALSE_BARGE_IN_OR_GREETING_CUTOFF"
     },
     {
       "id": "I-15",
       "name": "Live Transfer Ring-Ring Bridge, Zero Conference Beep & Single-Session Continuity",
       "anchor": "server.js#executeScreenedTransfer, /screen-decision & /transfer-fallback",
-      "mustRule": "On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep=\"false\"); on return from hold, keep ambient=\"none\" and resume as the same Honey (\"Hey [Name], it's Honey back with you—thanks for holding!\") — NEVER re-introduce as a new call.",
+      "mustRule": "On specialist accept, play crisp ring-ring audio (transfer_ring_bridge.wav) before silent conference join (beep=\"false\"); never hijack a roof, gutter, or heat-cable quote inquiry into an unrequested transfer unless the caller explicitly asks to speak with a person/specialist; never clip a pre-tool handoff phrase mid-sentence; and on return from hold, keep ambient=\"none\" and resume as the same Honey (\"Hey [Name], it's Honey back with you—thanks for holding!\") — NEVER re-introduce as a new call.",
       "failureCluster": "TRANSFER_BRIDGE_OR_FALLBACK_CONTINUITY_DRIFT"
     },
     {
@@ -168,7 +168,7 @@
       "id": "I-24",
       "name": "Mandatory Voice Email Capture Gate on Residential Quotes",
       "anchor": "prompts/honeyIntake.js (STEP 8) & services/aquaGoldfishLoop.js",
-      "mustRule": "On every completed residential quote call (duration >=45s or >=5 caller turns, excluding transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller's email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing, and whenever the caller corrects any letter or part of their email mid-call, Honey must phonetically re-confirm the corrected email and wait for explicit confirmation before calling update_caller_profile or closing.",
+      "mustRule": "On every completed residential quote call (duration >=45s or >=5 caller turns, or any quote call hijacked into an unrequested transfer, excluding legitimate requested transfers, solicitors, active leaks, and short calls), Honey must explicitly ask for the caller's email address with phonetic spellback confirmation (or trigger Flag & Skip verification SMS after failed spelling) before closing, and whenever the caller corrects any letter or part of their email mid-call, Honey must phonetically re-confirm the corrected email and wait for explicit confirmation before calling update_caller_profile or closing.",
       "failureCluster": "MISSING_VOICE_EMAIL_CAPTURE"
     },
     {
